@@ -707,7 +707,7 @@ export default function ExtensionsPage() {
                     onChange={(e) => setCreateForm((f) => ({ ...f, runtime: e.target.value }))}
                     placeholder="bash"
                   />
-                  <p className="text-xs text-[var(--color-text-tertiary)] mt-1">如 bash/python3/node</p>
+                  <p className="text-xs text-[var(--color-text-tertiary)] mt-1">如 bash/tjs 或自定义别名（python3/node 需在运行时配置中提供）</p>
                 </div>
                 <div>
                   <label className="text-sm font-medium text-[var(--color-text-primary)]">图标</label>

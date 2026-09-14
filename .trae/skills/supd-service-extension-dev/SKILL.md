@@ -65,7 +65,7 @@ description: "supd服务与扩展开发指南。当用户要求开发、修改�
 │       ├── README.md                   # 必需：中文维护手册（概述、逻辑、开发信息、部署注意、变更记录）
 │       ├── <entry>                     # 必需：meta.yaml 的 entry 指向此相对路径
 │       └── env.yaml                    # 可选
-└── runtimes/                           # 可选：直接子文件名即 runtime 别名
+└── runtimes/                           # 可选：直接子文件名即 runtime 别名（只接受顶层可执行 ELF/shebang；WASM/.so 放子目录，详见 01_service_spec.md §内置 runtime）
 ```
 
 - **运行时发现规则**：源码扫描 `services/*/service.yaml`、`services/*/extensions/*/meta.yaml`、`runtimes/*`，全局扩展按 `config.yaml.extension_dirs` 扫描（默认 `extensions/`，支持相对 `<baseDir>` 或绝对目录）；服务级扩展由目录位置关联服务。

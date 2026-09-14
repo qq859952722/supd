@@ -14,7 +14,7 @@ import (
 // RuntimeListResponse 运行时列表响应
 type RuntimeListResponse struct {
 	Runtimes []RuntimeEntry `json:"runtimes"`
-	Default  string         `json:"default"` // bash
+	Default  string         `json:"default"` // 默认值（空：不强制默认）
 }
 
 // RuntimeEntry 运行时条目
@@ -41,7 +41,7 @@ func (s *Server) handleListRuntimes(w http.ResponseWriter, r *http.Request) {
 
 	respondJSON(w, http.StatusOK, RuntimeListResponse{
 		Runtimes: entries,
-		Default:  "bash",
+		Default:  "",
 	})
 }
 
@@ -77,7 +77,8 @@ func (s *Server) handleUploadRuntime(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.runtimeProvider.UploadRuntime(safeName, data); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		// 保留 provider 返回的错误码（分类失败为 INVALID_REQUEST=400，避免降级为 500）
+		respondProviderError(w, err)
 		return
 	}
 

@@ -404,12 +404,7 @@ export function ServiceDetail() {
         }
       }
     }
-    // 兜底：API 无结果时显示内置运行时
-    if (opts.length === 1) {
-      for (const r of ['bash', 'sh', 'python3', 'node']) {
-        opts.push({ value: r, label: r })
-      }
-    }
+    // 运行时列表来自 API（不再内置 bash/sh/python3/node 兜底）
     // 当前值不在列表中时追加
     if (extForm?.runtime && !seen.has(extForm.runtime)) {
       opts.push({ value: extForm.runtime, label: extForm.runtime })
@@ -460,7 +455,7 @@ export function ServiceDetail() {
       name: '',
       version: '1.0.0',
       description: '',
-      runtime: 'bash',
+      runtime: '',
       entry: 'run.sh',
       timeout_seconds: 600,
       identityMode: 'user',

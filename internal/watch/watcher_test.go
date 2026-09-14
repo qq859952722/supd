@@ -350,10 +350,11 @@ func TestShouldWatchDir_Whitelist(t *testing.T) {
 		// 根目录 - 监控（config.yaml）
 		{"root dir", baseDir, true},
 
-		// 容器目录 - 监控（捕获新服务/扩展创建）
+		// 容器目录 - 监控（捕获新服务/扩展/runtime 创建）
 		{"env container", baseDir + "/env", true},
 		{"services container", baseDir + "/services", true},
 		{"extensions container", baseDir + "/extensions", true},
+		{"runtimes container", baseDir + "/runtimes", true},
 
 		// 服务目录 - 监控（service.yaml, env.yaml）
 		{"service dir", baseDir + "/services/web-demo", true},

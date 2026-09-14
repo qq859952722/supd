@@ -472,6 +472,99 @@ func TestDiscoverRuntimes_Normal(t *testing.T) {
 	}
 }
 
+// TestDiscoverRuntimes_StrictFilter 验证严格过滤：wasm/.so/文本/不可执行/点前缀均不注册
+func TestDiscoverRuntimes_StrictFilter(t *testing.T) {
+	dir := createTestDir(t)
+	defer os.RemoveAll(dir)
+
+	runtimesDir := filepath.Join(dir, "runtimes")
+	if err := os.MkdirAll(runtimesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 合法 shebang：应注册
+	if err := os.WriteFile(filepath.Join(runtimesDir, "ok-sh"), []byte("#!/bin/sh\necho hi\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 无执行位：不注册
+	if err := os.WriteFile(filepath.Join(runtimesDir, "noexec"), []byte("#!/bin/sh\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// 普通文本：不注册
+	if err := os.WriteFile(filepath.Join(runtimesDir, "plain.txt"), []byte("hello\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// WASM magic：不注册
+	if err := os.WriteFile(filepath.Join(runtimesDir, "z.wasm"), []byte("\x00asm\x01\x00\x00\x00"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 点前缀：不注册
+	if err := os.WriteFile(filepath.Join(runtimesDir, ".DS_Store"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runtimesDir, ".supd-tmp-x"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewDiscovery(dir, filepath.Join(dir, "log"))
+	result := d.Scan()
+
+	if len(result.Runtimes) != 1 {
+		t.Fatalf("expected exactly 1 runtime, got %d (%v)", len(result.Runtimes), result.Runtimes)
+	}
+	if _, ok := result.Runtimes["ok-sh"]; !ok {
+		t.Error("ok-sh should be registered")
+	}
+	for _, bad := range []string{"noexec", "plain.txt", "z.wasm", ".DS_Store", ".supd-tmp-x"} {
+		if _, ok := result.Runtimes[bad]; ok {
+			t.Errorf("invalid runtime %q should not be registered", bad)
+		}
+	}
+}
+
+// TestDiscoverRuntimes_FileAndDirSymlink 验证文件 symlink 注册、目录/悬空 symlink 拒绝
+func TestDiscoverRuntimes_FileAndDirSymlink(t *testing.T) {
+	dir := createTestDir(t)
+	defer os.RemoveAll(dir)
+
+	runtimesDir := filepath.Join(dir, "runtimes")
+	if err := os.MkdirAll(runtimesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(runtimesDir, "real")
+	if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 文件 symlink：注册（alias=symlink 名）
+	if err := os.Symlink(target, filepath.Join(runtimesDir, "link-rt")); err != nil {
+		t.Fatal(err)
+	}
+	// 目录 symlink：拒绝
+	sub := filepath.Join(dir, "pkg")
+	if err := os.Mkdir(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sub, filepath.Join(runtimesDir, "dir-link")); err != nil {
+		t.Fatal(err)
+	}
+	// 悬空 symlink：拒绝
+	if err := os.Symlink(filepath.Join(runtimesDir, "nonexistent"), filepath.Join(runtimesDir, "broken")); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewDiscovery(dir, filepath.Join(dir, "log"))
+	result := d.Scan()
+
+	if _, ok := result.Runtimes["link-rt"]; !ok {
+		t.Error("file symlink should be registered")
+	}
+	for _, bad := range []string{"dir-link", "broken"} {
+		if _, ok := result.Runtimes[bad]; ok {
+			t.Errorf("invalid symlink %q should not be registered", bad)
+		}
+	}
+}
+
 func TestDiscoverServiceExtensions_Normal(t *testing.T) {
 	// REQ-F-025: 服务级扩展发现
 	dir := createTestDir(t)

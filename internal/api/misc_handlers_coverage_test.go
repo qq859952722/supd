@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
@@ -351,6 +353,43 @@ func TestListRuntimes(t *testing.T) {
 	}
 }
 
+// TestUploadRuntime
+func TestUploadRuntime_RealProvider_InvalidContent(t *testing.T) {
+	server := newMiscServer(t)
+	// 用真实 provider（写临时目录）+ 合法/非法内容，验证错误码映射不降级为 500
+	server.runtimeProvider = &ConfigRuntimeProvider{Config: &config.Config{}, BaseDir: t.TempDir()}
+
+	// 非法 wasm → 400 INVALID_REQUEST（而非 500）
+	req := httptest.NewRequest(http.MethodPost, "/api/runtimes/upload?name=evil.wasm", bytesBody("\x00asm\x01\x00\x00\x00"))
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("wasm upload: expected 400, got %d (body: %s)", rec.Code, rec.Body.String())
+	}
+	var e struct{ Error struct{ Code string } }
+	json.Unmarshal(rec.Body.Bytes(), &e)
+	if e.Error.Code != "INVALID_REQUEST" {
+		t.Errorf("wasm upload error code = %q, want INVALID_REQUEST", e.Error.Code)
+	}
+
+	// 合法 shebang → 201，且落盘权限 0755
+	req = httptest.NewRequest(http.MethodPost, "/api/runtimes/upload?name=goodrt", bytesBody("#!/bin/sh\necho hi\n"))
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("good shebang upload: expected 201, got %d (body: %s)", rec.Code, rec.Body.String())
+	}
+	baseDir := server.runtimeProvider.(*ConfigRuntimeProvider).BaseDir
+	info, err := os.Stat(filepath.Join(baseDir, "runtimes", "goodrt"))
+	if err != nil {
+		t.Fatalf("runtime file not created: %v", err)
+	}
+	if info.Mode().Perm() != 0755 {
+		t.Errorf("runtime perm = %v, want 0755", info.Mode().Perm())
+	}
+}
+
+// TestUploadRuntime
 func TestUploadRuntime(t *testing.T) {
 	server := newMiscServer(t)
 	req := httptest.NewRequest(http.MethodPost, "/api/runtimes/upload?name=node", bytesBody("binary"))

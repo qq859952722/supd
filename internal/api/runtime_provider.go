@@ -1,12 +1,26 @@
 package api
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/supdorg/supd/internal/config"
+	supderrors "github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/watch"
 )
+
+// syncDir 打开目录并 fsync，确保 rename 元数据落盘（Linux 支持）。
+// 失败仅返回错误，由调用方决定是否忽略。
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
 
 // --- RuntimeProvider 适配器 ---
 
@@ -40,16 +54,72 @@ func (p *ConfigRuntimeProvider) ListRuntimes() []RuntimeInfo {
 	return result
 }
 
+// UploadRuntime 原子上传运行时二进制。
+//
+// 运行时优化方案 §3.7：
+//   - 校验 name 为简单文件名（拒绝路径穿越）；
+//   - 严格格式分类（必须是 Linux ELF 可执行文件或合法 shebang，WASM/.so/文本拒绝）；
+//   - 使用运行目录内 `.supd-tmp-*` 临时文件（0600，点前缀使并发发现不误注册），
+//     写入 → 分类 → chmod 0755 → fsync → rename 原子替换 → 目录 fsync；
+//   - 失败不破坏已存在的旧文件，并清理临时文件。
+//
+// 分类失败返回 INVALID_REQUEST（400）；服务端 I/O 错误返回 INTERNAL_ERROR。
 func (p *ConfigRuntimeProvider) UploadRuntime(name string, data []byte) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return supderrors.NewServiceError(supderrors.ErrInvalidRequest,
+			"invalid runtime name: must be a simple filename without path separators")
+	}
+
 	rtDir := filepath.Join(p.BaseDir, "runtimes")
 	if err := os.MkdirAll(rtDir, 0755); err != nil {
-		return err
+		return fmt.Errorf("create runtimes dir: %w", err)
 	}
+
+	// 严格格式分类（不要求执行位，后续统一 chmod 0755）
+	if err := config.ClassifyRuntimeBytes(data); err != nil {
+		return supderrors.NewServiceError(supderrors.ErrInvalidRequest,
+			"uploaded content is not a startable runtime: "+err.Error())
+	}
+
+	// 原子写：临时文件在运行目录内，避免写出 runtimes/ 且避免半成品被并发发现。
+	tmp, err := os.CreateTemp(rtDir, ".supd-tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp runtime file: %w", err)
+	}
+	tmpName := tmp.Name()
+	// 失败清理临时文件
+	commit := false
+	defer func() {
+		if !commit {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp runtime file: %w", err)
+	}
+	if err := tmp.Chmod(0755); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp runtime file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp runtime file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp runtime file: %w", err)
+	}
+
 	rtPath := filepath.Join(rtDir, name)
-	if err := os.WriteFile(rtPath, data, 0755); err != nil {
-		return err
+	if err := os.Rename(tmpName, rtPath); err != nil {
+		return fmt.Errorf("rename runtime file: %w", err)
 	}
-	return os.Chmod(rtPath, 0755)
+	commit = true
+
+	// 目录 fsync 确保 rename 元数据落盘（Linux 支持；失败仅记录）。
+	_ = syncDir(rtDir)
+	return nil
 }
 
 func (p *ConfigRuntimeProvider) DeleteRuntime(name string) error {

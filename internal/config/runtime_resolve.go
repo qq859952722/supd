@@ -7,15 +7,17 @@ import (
 	"github.com/supdorg/supd/internal/errors"
 )
 
-// RegisterBuiltin 注册4个内置默认运行时。
-// REQ-F-028: 内置默认 — bash=/bin/bash, sh=/bin/sh, python3=PATH查找, node=PATH查找
+// RegisterBuiltin 注册内置默认运行时。
+// REQ-F-028: 内置默认 — bash=/bin/bash, sh=/bin/sh
 // 优先级最低，被 config 和 scan 覆盖
+//
+// 变更（运行时优化方案 §3.1）：移除内置 python3/node（极简容器不预装它们，
+// 每次校验会误报 WARN）；如需使用，请经 config.yaml.runtimes 显式声明或放入
+// <baseDir>/runtimes/ 由扫描发现。
 func RegisterBuiltin(registry *RuntimeRegistry) {
 	builtins := map[string]string{
-		"bash":    "/bin/bash",
-		"sh":      "/bin/sh",
-		"python3": "python3", // PATH 查找
-		"node":    "node",    // PATH 查找
+		"bash": "/bin/bash",
+		"sh":   "/bin/sh",
 	}
 	for alias, path := range builtins {
 		// 内置优先级最低，如果已存在更高优先级的条目则跳过

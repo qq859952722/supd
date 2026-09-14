@@ -1016,16 +1016,21 @@ cargo build --target wasm32-wasip1 --release
 
 ### 11.4 WASM 文件部署
 
-WASM 文件部署到 supd 的运行时目录 `<workdir>/runtimes/`（Docker 默认 `workdir=/etc/supd`，即 `/etc/supd/runtimes/`；本地开发为 `test_workdir/runtimes/`）：
+> **重要（运行时优化方案）**：自相关版本起，`runtimes/` 自动扫描与上传接口**只接受 Linux ELF 可执行文件或合法 shebang 脚本**。`.wasm` 不是可直接启动的原生运行时，因此：
+> - 上传 `.wasm` 到 `POST /api/runtimes/upload` 会被拒绝（400 `INVALID_REQUEST`）；
+> - 放在 `runtimes/` 顶层不会被注册为运行时，也不会产生警告。
 
-1. **构建时内置**：在 Dockerfile 中 `COPY` 或 `curl` 下载到 `/etc/supd/runtimes/`
-2. **运行时上传**：通过 supd API `POST /api/runtimes/upload?name=tool.wasm` 上传（存储到 `<workdir>/runtimes/`，权限 0755）
-3. **直接复制**：`docker cp tool.wasm <container>:/etc/supd/runtimes/tool.wasm`
-4. **API 列出/删除**：`GET /api/runtimes` 列出全部运行时；`DELETE /api/runtimes/{name}` 删除上传的文件（仅能删除 `scan` 来源，不能删除 `builtin`/`config` 声明的别名）
+WASM 作为**被加载的工具资产**部署（它由 `tjs` 等运行时通过 `tjs:wasi` 加载，而非被 supd 直接启动），应放在扩展自身目录或 `runtimes/` 的子目录（子目录不参与自动发现不会误注册）：
+
+1. **扩展随包部署**：放入扩展目录，用相对入口/绝对路径读取（推荐，见 §11.5）
+2. **共享子目录**：放入 `/etc/supd/runtimes/wasm/*.wasm`（子目录不参与自动发现），扩展脚本用绝对路径读取
+3. **直接复制**：`docker cp tool.wasm <container>:/etc/supd/runtimes/wasm/tool.wasm`
+
+`GET /api/runtimes` 列出全部运行时；`DELETE /api/runtimes/{name}` 删除上传的运行时文件。
 
 ### 11.5 WASM 调用注意事项
 
-- **路径约定**：共享 WASM 工具放在 `/etc/supd/runtimes/<name>.wasm`；扩展私有工具也可随扩展部署，并用绝对路径读取
+- **路径约定**：共享 WASM 工具放扩展目录或 `runtimes/wasm/` 子目录（**不要**放 `runtimes/` 顶层——不会被扫描注册）；扩展私有工具随扩展部署，用绝对路径读取。
 - **stdin/stdout/stderr**：默认使用宿主 fd 0/1/2。`console.log('::result:: ...')` 是扩展脚本向 supd 上报结果的协议，不是 WASI stdout 的自动转换
 - **文件系统访问**：WASI 采用能力模型，`preopens` 默认为空。必须只映射工具实际需要的宿主目录，不能把宿主进程可访问的全部文件系统视为自动可见
 - **退出码**：tjs v26.6.0 默认 `returnOnExit: true`，`wasi.start(instance)` 返回退出码。必须检查返回值；设置 `returnOnExit: false` 会让当前 tjs 进程直接按该代码退出

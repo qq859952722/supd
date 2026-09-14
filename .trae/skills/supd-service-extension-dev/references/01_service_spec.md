@@ -190,11 +190,9 @@ musl 链接的二进制**并非不能用于 Debian 底包**：Debian 默认不�
 > |---|---|---|
 > | `bash` | `/bin/bash` | 内置默认 |
 > | `sh` | `/bin/sh` | 内置默认 |
-> | `python3` | `python3`（PATH 查找后转为绝对路径） | 内置默认 |
-> | `node` | `node`（PATH 查找后转为绝对路径） | 内置默认 |
 > | `tjs` | 由 Dockerfile 安装到 `/usr/local/bin/tjs` | 通过 scan 注册，详见 `06_tjs_runtime_guide.md` |
 >
-> 注：`python`（无 `3`）不是内置别名，应使用 `python3`；其他别名可通过 `config.yaml` 的 `runtimes:` 段或 `runtimes/` 目录扩展。
+> 注：`python3`、`node` 不再内置（极简容器默认不预装，避免误报不可用警告）；如需使用，请在 `config.yaml` 的 `runtimes:` 段声明，或将可执行文件放入 `runtimes/` 由扫描发现。以 `python`（无 `3`）作为别名时同样需显式声明。`runtimes/` 自动扫描只接受顶层直接子项中"普通文件（或有效文件符号链接）+ 可执行位 + Linux ELF 可执行文件/合法 shebang"的候选，WASM、`.so`、普通数据文件、点前缀文件（含 `.supd-tmp-*`）不注册；复杂运行时请把完整环境放子目录、仅在顶层暴露可执行入口。
 
 | 字段 | 类型 | 默认值 | 说明与约束 |
 |---|---|---|---|

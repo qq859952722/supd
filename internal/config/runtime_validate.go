@@ -77,11 +77,18 @@ func ValidateAll(registry *RuntimeRegistry) {
 	for _, entry := range registry.entries {
 		ValidateRuntime(entry)
 		if !entry.Available {
-			slog.Warn("runtime is not available; users of this alias will fail to start",
-				"alias", entry.Alias,
-				"path", entry.Path,
-				"source", string(entry.Source),
-			)
+			// 运行时优化方案 §3.5：对同一不可用项去重，避免 API 轮询等高频路径
+			// 反复打印同一条 WARN。
+			if warnRuntimeOnce(entry) {
+				slog.Warn("runtime is not available; users of this alias will fail to start",
+					"alias", entry.Alias,
+					"path", entry.Path,
+					"source", string(entry.Source),
+				)
+			}
+		} else {
+			// 恢复可用：清除去重记录，后续再不可用时可重新告警。
+			clearRuntimeWarn(entry)
 		}
 	}
 	detectAliasCycles(registry)

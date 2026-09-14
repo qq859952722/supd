@@ -377,10 +377,10 @@ func shouldWatchDir(baseDir, path string) bool {
 		return false
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
-	// 容器目录监控（捕获新服务/扩展创建）
+	// 容器目录监控（捕获新服务/扩展/runtime 创建）
 	if len(parts) == 1 {
 		switch parts[0] {
-		case "env", "services", "extensions":
+		case "env", "services", "extensions", "runtimes":
 			return true
 		}
 	}

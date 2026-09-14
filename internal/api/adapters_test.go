@@ -1260,6 +1260,77 @@ func TestConfigRuntimeProvider_ListRuntimes(t *testing.T) {
 	}
 }
 
+// TestConfigRuntimeProvider_UploadRuntime_Invalid 验证非法内容上传失败且不污染目录。
+func TestConfigRuntimeProvider_UploadRuntime_Invalid(t *testing.T) {
+	baseDir := t.TempDir()
+	p := &ConfigRuntimeProvider{Config: &config.Config{}, BaseDir: baseDir}
+
+	// 非法 name（路径穿越）
+	if err := p.UploadRuntime("../evil", []byte("#!/bin/sh\n")); err == nil {
+		t.Error("expected error for path traversal name")
+	}
+	if _, err := os.Lstat(filepath.Join(baseDir, "evil")); !os.IsNotExist(err) {
+		t.Error("path traversal should not create file outside runtimes/")
+	}
+
+	// 分类失败：文本
+	if err := p.UploadRuntime("plain", []byte("just text\n")); err == nil {
+		t.Error("expected error for plain text upload")
+	}
+	// 分类失败：wasm
+	if err := p.UploadRuntime("x.wasm", []byte("\x00asm\x01\x00\x00\x00")); err == nil {
+		t.Error("expected error for wasm upload")
+	}
+	// 均不应产生目标文件
+	for _, n := range []string{"plain", "x.wasm"} {
+		if _, err := os.Lstat(filepath.Join(baseDir, "runtimes", n)); !os.IsNotExist(err) {
+			t.Errorf("%s should not exist after failed upload", n)
+		}
+	}
+	// 无临时文件残留（点前缀文件应被清理）
+	entries, _ := os.ReadDir(filepath.Join(baseDir, "runtimes"))
+	for _, e := range entries {
+		if len(e.Name()) > 0 && e.Name()[0] == '.' {
+			t.Errorf("temp file %s should be cleaned up", e.Name())
+		}
+	}
+}
+
+// TestConfigRuntimeProvider_UploadRuntime_AtomicReplace 验证原子替换：非法版本不破坏旧版本。
+func TestConfigRuntimeProvider_UploadRuntime_AtomicReplace(t *testing.T) {
+	baseDir := t.TempDir()
+	p := &ConfigRuntimeProvider{Config: &config.Config{}, BaseDir: baseDir}
+
+	good := []byte("#!/bin/sh\necho good\n")
+	if err := p.UploadRuntime("rt", good); err != nil {
+		t.Fatalf("initial upload: %v", err)
+	}
+	rtPath := filepath.Join(baseDir, "runtimes", "rt")
+
+	// 非法覆盖：应失败并保留旧内容
+	if err := p.UploadRuntime("rt", []byte("\x00asm\x01\x00\x00\x00")); err == nil {
+		t.Error("expected error overriding with wasm")
+	}
+	got, _ := os.ReadFile(rtPath)
+	if string(got) != string(good) {
+		t.Errorf("old runtime content changed after failed override: %q", got)
+	}
+
+	// 合法覆盖：内容完整更新
+	newContent := []byte("#!/bin/sh\necho new\n")
+	if err := p.UploadRuntime("rt", newContent); err != nil {
+		t.Fatalf("good override: %v", err)
+	}
+	got, _ = os.ReadFile(rtPath)
+	if string(got) != string(newContent) {
+		t.Errorf("runtime content not updated: %q", got)
+	}
+	info, _ := os.Stat(rtPath)
+	if info.Mode().Perm() != 0755 {
+		t.Errorf("runtime perm = %v, want 0755", info.Mode().Perm())
+	}
+}
+
 // --- CoreExtensionProvider 测试 ---
 
 // helper：构建一个带 Enabled=true 的 ExtensionMeta

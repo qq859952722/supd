@@ -119,7 +119,7 @@ func createDefaultConfig(path string) error {
 #   - 标注【需重启】的字段必须重启 supd 才能生效
 #   - 服务级配置（services/*/service.yaml）单独热重载
 #
-# 规格参考：docs/需求规格说明_v1.5.md §1.4（REQ-D-006）
+# 规格参考：docs/需求规格说明_v1.6.md §1.4（REQ-D-006）
 # =============================================================================
 
 # settings — supd 自身运行参数
@@ -206,7 +206,7 @@ extension_dirs:
 # runtimes — 运行时映射
 # key:   runtime 名称（meta.yaml 中 runtime 字段引用）
 # value: 可执行文件绝对路径
-# 内置：bash（默认）/ python / python3 / node / sh
+# 内置：bash（默认）/ sh；其余别名（如 python3、node）需在此声明或放入 runtimes/ 由扫描发现
 # 也可通过 `+"`supd runtimes install`"+` 安装自定义 runtime
 #
 # tjs（txiki.js）：官方 Docker 镜像内置的轻量 JavaScript 运行时（~3MB 静态二进制）

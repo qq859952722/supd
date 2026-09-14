@@ -13,16 +13,14 @@ import (
 
 // --- RegisterBuiltin 测试 ---
 
-// TestRegisterBuiltin 注册4个内置运行时
+// TestRegisterBuiltin 注册2个内置运行时（bash/sh）
 func TestRegisterBuiltin(t *testing.T) {
 	registry := NewRuntimeRegistry()
 	RegisterBuiltin(registry)
 
 	expected := map[string]string{
-		"bash":    "/bin/bash",
-		"sh":      "/bin/sh",
-		"python3": "python3",
-		"node":    "node",
+		"bash": "/bin/bash",
+		"sh":   "/bin/sh",
 	}
 
 	for alias, path := range expected {
@@ -39,8 +37,31 @@ func TestRegisterBuiltin(t *testing.T) {
 		}
 	}
 
-	if len(registry.entries) != 4 {
-		t.Errorf("registry has %d entries, want 4", len(registry.entries))
+	if len(registry.entries) != 2 {
+		t.Errorf("registry has %d entries, want 2", len(registry.entries))
+	}
+	// 变更：python3/node 不再内置
+	for _, absent := range []string{"python3", "node"} {
+		if _, ok := registry.entries[absent]; ok {
+			t.Errorf("builtin runtime %q should not be registered", absent)
+		}
+	}
+}
+
+// TestRegisterBuiltin_PythonNodeViaConfig 验证 python3/node 可经 config 显式提供
+func TestRegisterBuiltin_PythonNodeViaConfig(t *testing.T) {
+	registry := NewRuntimeRegistry()
+	RegisterBuiltin(registry)
+	configRuntimes := map[string]string{
+		"python3": "/usr/bin/python3",
+		"node":    "/usr/local/bin/node",
+	}
+	RegisterFromConfig(registry, configRuntimes)
+	for _, alias := range []string{"python3", "node"} {
+		entry, ok := registry.entries[alias]
+		if !ok || entry.Source != RuntimeSourceConfig {
+			t.Errorf("runtime %q should be config-registered, got %#v", alias, entry)
+		}
 	}
 }
 
@@ -253,8 +274,8 @@ func TestListReturnsAll(t *testing.T) {
 	RegisterBuiltin(registry)
 
 	list := List(registry)
-	if len(list) != 4 {
-		t.Fatalf("List() returned %d entries, want 4", len(list))
+	if len(list) != 2 {
+		t.Fatalf("List() returned %d entries, want 2", len(list))
 	}
 
 	// 验证按别名排序
@@ -546,15 +567,15 @@ func TestBuildRegistryScanDoesNotOverrideConfig(t *testing.T) {
 	}
 }
 
-// TestBuildRegistryEmptyInputs 空输入时只有内置运行时
+// TestBuildRegistryEmptyInputs 空输入时只有内置运行时（bash/sh，python3/node 已移除）
 func TestBuildRegistryEmptyInputs(t *testing.T) {
 	registry := BuildRegistry(nil, nil)
 
-	if len(registry.entries) != 4 {
-		t.Errorf("registry has %d entries, want 4", len(registry.entries))
+	if len(registry.entries) != 2 {
+		t.Errorf("registry has %d entries, want 2", len(registry.entries))
 	}
 
-	for _, alias := range []string{"bash", "sh", "python3", "node"} {
+	for _, alias := range []string{"bash", "sh"} {
 		entry, ok := registry.entries[alias]
 		if !ok {
 			t.Errorf("builtin %q not found", alias)
@@ -562,6 +583,11 @@ func TestBuildRegistryEmptyInputs(t *testing.T) {
 		}
 		if entry.Source != RuntimeSourceBuiltin {
 			t.Errorf("%q source = %q, want %q", alias, entry.Source, RuntimeSourceBuiltin)
+		}
+	}
+	for _, alias := range []string{"python3", "node"} {
+		if _, ok := registry.entries[alias]; ok {
+			t.Errorf("builtin %q should not be present", alias)
 		}
 	}
 

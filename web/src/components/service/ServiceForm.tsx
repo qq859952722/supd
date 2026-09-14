@@ -707,12 +707,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
         }
       }
     }
-    // 兜底：API 无结果时显示内置运行时
-    if (opts.length === 1) {
-      for (const r of ['bash', 'sh', 'python3', 'node']) {
-        opts.push({ value: r, label: r })
-      }
-    }
+    // 运行时列表来自 API（不再内置 bash/sh/python3/node 兜底）
     // 当前值不在列表中时追加（如自定义路径）
     if (form.runtime && !seen.has(form.runtime)) {
       opts.push({ value: form.runtime, label: form.runtime })

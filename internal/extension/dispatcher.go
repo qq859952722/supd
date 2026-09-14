@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -586,6 +587,21 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 //  2. 当前全局扩展私有 env（由发现结果提供真实路径）
 //  3. 服务 env（services/<svc>/env.yaml）
 //  4. 当前服务级扩展私有 env（由发现结果提供真实路径）
+//
+// loadOptionalEnvFile 加载可选 env.yaml：文件不存在时静默跳过（不 WARN），
+// 存在但读取/解析失败时输出 WARN 并返回 nil。
+// 运行时优化方案 §1.2：缺失的 env 文件是正常的缺省情况，不视为问题。
+func loadOptionalEnvFile(path string) *config.EnvFile {
+	ef, err := config.LoadEnv(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("load env file failed", "path", path, "error", err)
+		}
+		return nil
+	}
+	return ef
+}
+
 func (d *Dispatcher) buildMergedEnv(tc TriggerContext) []string {
 	var layers []*config.EnvFile
 
@@ -613,18 +629,14 @@ func (d *Dispatcher) buildMergedEnv(tc TriggerContext) []string {
 		}
 	}
 	for _, path := range paths {
-		if ef, err := config.LoadEnv(path); err != nil {
-			slog.Warn("load env file failed", "path", path, "error", err)
-		} else {
+		if ef := loadOptionalEnvFile(path); ef != nil {
 			layers = append(layers, ef)
 		}
 	}
 
 	// Layer 2: 当前全局扩展私有 env。
 	if !tc.ServiceLevel && tc.ExtensionEnvPath != "" {
-		if ef, err := config.LoadEnv(tc.ExtensionEnvPath); err != nil {
-			slog.Warn("load env file failed", "path", tc.ExtensionEnvPath, "error", err)
-		} else {
+		if ef := loadOptionalEnvFile(tc.ExtensionEnvPath); ef != nil {
 			layers = append(layers, ef)
 		}
 	}
@@ -632,18 +644,14 @@ func (d *Dispatcher) buildMergedEnv(tc TriggerContext) []string {
 	// Layer 3: 服务 env。
 	if tc.ServiceLevel && tc.ServiceName != "" {
 		svcEnvPath := filepath.Join(d.baseDir, "services", tc.ServiceName, "env.yaml")
-		if ef, err := config.LoadEnv(svcEnvPath); err != nil {
-			slog.Warn("load env file failed", "path", svcEnvPath, "error", err)
-		} else {
+		if ef := loadOptionalEnvFile(svcEnvPath); ef != nil {
 			layers = append(layers, ef)
 		}
 	}
 
 	// Layer 4: 当前服务级扩展私有 env。
 	if tc.ServiceLevel && tc.ExtensionEnvPath != "" {
-		if ef, err := config.LoadEnv(tc.ExtensionEnvPath); err != nil {
-			slog.Warn("load env file failed", "path", tc.ExtensionEnvPath, "error", err)
-		} else {
+		if ef := loadOptionalEnvFile(tc.ExtensionEnvPath); ef != nil {
 			layers = append(layers, ef)
 		}
 	}

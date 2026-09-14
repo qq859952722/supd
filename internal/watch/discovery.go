@@ -247,7 +247,16 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 }
 
 // discoverRuntimes 运行时发现
-// REQ-F-025: 扫描 baseDir/runtimes/ 目录，每个直接子文件视为运行时二进制
+// REQ-F-025: 扫描 baseDir/runtimes/ 目录，每个合法的直接子项视为运行时二进制
+//
+// 严格过滤（运行时优化方案 §3.3）：只有同时满足以下条件的顶层直接子项才被注册：
+//   - 普通文件或指向普通文件的有效 symlink（目录/目录 symlink/悬空 symlink 等拒绝）；
+//   - 具有执行位；
+//   - Linux ELF 可执行文件或合法 shebang 脚本（经 config.ClassifyRuntimeFile 判定）；
+//   - 非点前缀文件（.supd-tmp-*、.DS_Store 等临时/隐藏文件不参与）。
+//
+// WASM、shared object、普通数据文件等既不注册也不产生 WARN（至多 DEBUG），
+// 从而避免误注册与误报运行时不可用警告。
 func (d *Discovery) discoverRuntimes(result *DiscoveryResult) {
 	runtimesDir := filepath.Join(d.baseDir, "runtimes")
 
@@ -264,14 +273,19 @@ func (d *Discovery) discoverRuntimes(result *DiscoveryResult) {
 	}
 
 	for _, entry := range entries {
-		// REQ-F-025: 每个文件（非目录）视为运行时，文件名即运行时名
-		if entry.IsDir() {
+		// 目录不注册；点前缀文件（隐藏/临时文件）不注册
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
 
-		rtName := entry.Name()
-		rtPath := filepath.Join(runtimesDir, rtName)
-		result.Runtimes[rtName] = rtPath
+		rtPath := filepath.Join(runtimesDir, entry.Name())
+		// 严格分类：仅普通可执行文件 / ELF / 合法 shebang 才注册
+		if err := config.ClassifyRuntimeFile(rtPath); err != nil {
+			// 无效候选（wasm/.so/文本/不可执行等）静默跳过，不产生 WARN
+			continue
+		}
+
+		result.Runtimes[entry.Name()] = rtPath
 	}
 }
 

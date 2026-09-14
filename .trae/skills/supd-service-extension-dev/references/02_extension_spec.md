@@ -52,7 +52,7 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 | `version` | string | 必填 | 扩展版本号，必须匹配 `^[0-9]+\.[0-9]+\.[0-9]+$`（如 `"1.0.0"`） |
 | `description` | string | `""` | 扩展功能描述 |
 | `enabled` | bool | `true` | 是否启用该扩展 |
-| `runtime` | string | `""` | 可选运行时别名（如 `bash`, `sh`, `python3`, `node`, `tjs`）；非空时由解释器执行 entry |
+| `runtime` | string | `""` | 可选运行时别名（内置仅 `bash`, `sh`；`python3`、`node` 需在运行时配置中提供，其余自定义别名同理）；非空时由解释器执行 entry |
 
 > **启动期运行时保障（自 v0.1.2）**：系统在服务与扩展启动前已完成 `config.yaml` 声明运行时及扫描运行时的预加载，因此在 `pre_start` 阶段（`supd_lifecycle` 与 `service_lifecycle`）即可直接使用 `runtime: tjs` 等配置运行时。
 | `entry` | string | 必填 | 入口文件相对扩展自身目录（`meta.yaml` 所在目录）的路径（如 `run.sh` / `run.js`）；也支持绝对路径；`runtime` 为空时须具备执行权限，非空时只要求文件可读 |
@@ -237,7 +237,7 @@ echo '正常打印执行日志'
 - [ ] `version` 匹配 `^[0-9]+\.[0-9]+\.[0-9]+$`（三段数字，如 `1.0.0`）
 - [ ] `entry` 为相对扩展自身目录的路径或绝对路径且文件存在（无独立 `..` 路径段、无 shell 元字符、无冗余分隔符）；`runtime` 为空时已具备执行权限
 - [ ] `timeout_seconds` > 0 且不超过 config.yaml 生效的硬上限（默认 1800）
-- [ ] 需要解释器时配置合适的 `runtime` 别名（`bash`/`sh`/`python3`/`node`/`tjs` 或自定义）；直接执行入口时可省略
+- [ ] 需要解释器时配置合适的 `runtime` 别名（内置 `bash`/`sh`，或显式配置的别名如 `tjs`/自定义；`python3`、`node` 需在运行时配置中提供）；直接执行入口时可省略
 - [ ] 触发器 `service_lifecycle.event` 仅使用 `pre_start`/`post_ready`/`on_failure`/`pre_stop`
 - [ ] 触发器 `supd_lifecycle.event` 仅使用 `pre_start`/`post_ready`/`pre_shutdown`
 - [ ] `actions[].id` 唯一（重复 id 校验报错）；`actions[].label` 必填（非空字符串）

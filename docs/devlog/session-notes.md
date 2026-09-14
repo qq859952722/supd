@@ -2,7 +2,7 @@
 
 > 跨会话上下文传递。Agent 新会话启动时首先阅读本文件（主索引）+ `blockers.md`。
 > 历史日志已压缩归档至 `archive/notes-20260721-20260901-source.md`（**仅保留 supd 仓库源码/文档调整**；对 188/190 服务器的远程运维操作不记录于开发日志）。
-> 业务规则唯一权威来源：`docs/需求规格说明_v1.5.md`。偏差台账见 `deviations.md`，阻断见 `blockers.md`。核心机制备忘见 `notes/core-mechanisms.md`。
+> 业务规则唯一权威来源：`docs/需求规格说明_v1.6.md`。偏差台账见 `deviations.md`，阻断见 `blockers.md`。核心机制备忘见 `notes/core-mechanisms.md`。
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.1.3（补充服务级扩展 SUPD_SERVICE_DIR 注入增强；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.1.4（运行时与环境日志优化；版本升级见 `version-upgrade-guide.md`）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -92,10 +92,34 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 09-10 | 第八轮操作中心UX深度优化、扩展跳转、响应者弹窗与底部防遮挡 | 卡片紧凑重构（高减近40%/4列网格）、直达全局扩展编辑页、透出操作ID与Action、响应者弹窗+直达服务扩展Tab（自动激活页签）、pb-20彻底解决底部遮挡；Playwright 23项端到端测试100% PASS | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
 | 09-10 | 第九轮修复启动期生命周期扩展运行时注册缺陷 + v0.1.2 发布 | 修复 `run.go` 在 `bootstrap.Run` 之前未向调度器提前注册配置与扫描运行时的缺陷，解决 pre_start 阶段自定义运行时 RUNTIME_NOT_FOUND；补充集成回归测试；升级发布 v0.1.2 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
 | 09-10 | 第十轮服务级扩展 SUPD_SERVICE_DIR 注入增强与服务环境适配 + v0.1.3 发布 | 修复 Dispatcher 在调度服务生命周期事件扩展时未计算并注入 `SUPD_SERVICE_DIR` 环境变量的缺陷（对齐规格 §2.2.5 与 Skill 文档）；补充环境变量集成回归测试；构建产物嵌入最新前端；升级发布 v0.1.3 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-13 | 运行时与环境日志优化方案定稿 | 190 实例 WARN 归因后定稿：builtin 收敛 bash/sh、env.yaml 缺失全链路静默、runtimes/ 严格扫描（ELF/shebang 分类+点前缀排除）、上传原子化+400 映射、watcher 补 runtimes、WARN 去重、前端去 builtin 兜底；v1 方案经 12 项独立审计修正为 v2.0 落盘 `tmp/运行时与环境日志优化-最终实施方案.md`；**未修改源码**，实施待下发 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
+| 09-13 | 运行时与环境日志优化-实施完成 | 按方案 §七 全量实施：新增分类器(`runtime_candidate.go`)+WARN 去重(`runtime_dedup.go`)、builtin 收敛 bash/sh、env 缺失静默、上传原子化+400、watcher 补 runtimes、前端去兜底、规格/Skill 同步；实现期修正 PIE 判定（PT_INTERP→PT_DYNAMIC→静态PIE，因 libc 带 INTERP+DF_1_PIE 会漏拒）；全量 build/vet/test/-race/pnpm/validate 12 示例全绿；重新编译 supd 嵌入前端 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
+| 09-13 | 运行时优化-37项运行测试矩阵补齐 | 方案 §五 A~G 组 37 项真实实例运行测试全部执行通过：builtin 收敛/自动发现严格过滤(9)/config 逃生通道(3)/上传原子化(8)/env 缺失静默(6)/watcher 热更新(4)/WARN 去重(3)；证据 `tmp/运行时优化-运行测试记录-20260913.md`；e2e 实例已停无残留 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
+| 09-14 | v0.1.4 发布 | 运行时与环境日志优化发布（PATCH）：质量门禁全绿 + 真实实例冒烟通过（builtin 收敛/严格扫描/wasm 400/env 静默/无残留 WARN）；README/version-upgrade-guide/session-notes 升 v0.1.4；提交 + push + tag v0.1.4 | [notes/2026-09-14.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-14.md) |
 
 ---
 
-## 七、最近会话重点（2026-09-10：服务级扩展 SUPD_SERVICE_DIR 注入增强与 v0.1.3 发布）
+## 七、最近会话重点（2026-09-14：v0.1.4 发布 — 运行时与环境日志优化）
+
+- **发布内容**：内置 runtime 收敛为 bash/sh（移除 python3/node，消除精简容器误报 WARN）；`runtimes/` 自动发现严格化（顶层普通文件/有效文件 symlink + 执行位 + ELF 可执行/合法 shebang，排除 WASM/.so/普通文本/点前缀临时文件，不做架构校验）；上传临时文件+fsync+rename 原子写入且分类错误映射 400 `INVALID_REQUEST`；`env.yaml` 缺失静默、存在但加载失败才 WARN；watcher 白名单补 `runtimes`；不可用 runtime WARN 进程内去重；前端去 builtin 兜底、新建扩展默认 runtime 空。
+- **实现核心文件**：`internal/config/runtime_candidate.go`（严格分类器）+ `runtime_dedup.go`（WARN 去重）+ `internal/api/runtime_provider.go`（原子上传）+ `internal/watch/discovery.go`（严格扫描）+ `internal/extension/dispatcher.go`（env 缺失静默）。
+- **Skill 同步复核（本轮补充）**：01_service_spec/06_tjs_runtime_guide 已完整同步；本轮再修 `02_extension_spec.md` 检查清单第240行（移除 python3/node 作为默认可用 runtime 举例）、SKILL.md 目录结构 `runtimes/` 注释（补充"仅顶层可执行 ELF/shebang，WASM/.so 放子目录"）。
+- **发布验证**：质量门禁全绿（`go build/vet` 0 警告、`go test ./...` 14 包 PASS、`pnpm build` 通过）+ 真实实例冒烟通过（`/api/runtimes` 仅 bash/sh 且 `default=""`、无 python3/node；shebang scan 注册、x.wasm 不注册；上传 wasm→400、shebang→201 且 0755；主日志 0 条 python3/node WARN、0 条 `load env file failed`；仅 1 条 tjs WARN 来自 init 默认 config 声明、测试机未装所致）。README/version-upgrade-guide/session-notes 升 v0.1.4；提交 + push + tag v0.1.4。
+- 详细发布记录见本表上方索引行。
+
+### 更早会话重点：运行时与环境日志优化（2026-09-13）
+
+- **背景**：190 实例 supd.log 周期性 WARN 归因——builtin `python3`/`node` 探测提示（90%）+ 可选 `env.yaml` 缺失提示（10%），均非致命；用户要求优化日志与 runtimes 识别。
+- **已确认决策（用户批准）**：builtin 收敛为 bash/sh（移除 python3/node，config/runtimes/ 可显式提供）；可选 env 文件缺失全链路静默（扩展链路 `dispatcher.buildMergedEnv` 四加载点待修，服务链路已正确）；`runtimes/` 严格扫描（顶层直接子项 + 普通文件/有效文件 symlink + 执行位 + ELF 可执行或合法 shebang ≤255B + 点前缀排除，不做架构校验）；config 显式配置保留宽松校验逃生通道；上传保持 raw body 协议但增加严格分类 + `.supd-tmp-*` 临时文件原子落盘，`INVALID_REQUEST`(400) 不新增错误码，`RuntimeListResponse.Default` 改 `""`；watcher 白名单补 `runtimes`；WARN 按 source+alias+path+reason 进程内去重；前端删 builtin 兜底、新建扩展默认 runtime 改空。
+- **独立审计修正（v1→v2）**：12 项核实，关键：🟠 存量缺陷并入——`discoverRuntimes` 不过滤点前缀文件（`.DS_Store`/`.supd-tmp-*` 会被注册为 alias）；`cli/init.go:208` 模板注释 builtin 清单错误；定死 ELF 不做架构校验、shebang 255 字节；核实 `respondProviderError`/`LoadEnv %w`/`handleNewDir` 复用白名单/错误码齐全/现有测试兼容。
+- **交付物（设计）**：`tmp/运行时与环境日志优化-最终实施方案.md`（v2.0，含分阶段开发 + 代码审计方案 + 运行状态测试矩阵 + 质量门禁 + 智能 IDE 执行指令）。
+- **实施完成（本轮）**：按方案 §七 全量落地。新增 `runtime_candidate.go`（严格分类：普通文件+执行位+ELF 可执行或合法 shebang，点前缀/目录/悬空symlink/wasm/.so 排除，不做架构校验，shebang ≤255B）与 `runtime_dedup.go`（进程内 WARN 去重，race 安全）；`discoverRuntimes` 严格过滤；`RegisterBuiltin` 收敛 bash/sh；`buildMergedEnv` 四加载点缺失 env 静默；上传原子化 + 分类失败 400；watcher 白名单补 `runtimes`；前端 ServiceForm/ServiceDetail 去硬编码兜底、新建扩展默认 runtime 空；规格 §2.5.2/§2.5.4 与 Skill 01/02/06 同步。**实现期修正**：PIE 判定收敛为 PT_INTERP→PT_DYNAMIC→静态PIE（libc.so.6 实测同时带 INTERP+DF_1_PIE 且可执行，旧三信号方案会漏拒共享库）。
+- **验证**：`go build/vet` 0 警告；`go test ./... -count=1` 14 包全 PASS；`go test -race` 受影响 4 包 0 竞态；`pnpm build` 通过；`validate_dev.py` 12 示例 0 err 0 warn；`go build -o supd` 嵌入前端；禁改文件（go.mod/runtime.go/executor.go/interfaces.go/upload.go/run.go/internal/errors）diff 为空。
+- **真实实例冒烟**（auth none, 127.0.0.1:18999）：`/api/runtimes` 仅 bash/sh 且 `default=""`、无 python3/node；runtimes/ 放 shebang/wasm/.DS_Store/子目录 → 仅 shebang 注册为 scan；上传 wasm/纯文本 → 400 INVALID_REQUEST（非 500）；上传合法 shebang → 201 落盘 0755；无 `.supd-tmp-*` 残留；无 env.yaml 服务启动 0 条 `load env file failed`；主日志无 `runtime is not available` WARN。
+- **真实实例运行测试矩阵（本轮补充）**：方案 §五 A~G 组 **37 项全部执行通过**（真实实例 `/tmp/supd-runtime-e2e`，auth none，端口 18998）。代表性证据：A 组 builtin 仅 bash/sh 且无 python3/node；B 组 wasm/.so/文本/无+x/点前缀/目录类零注册零 WARN；C 组 config 逃生通道放行普通文本 runtime 由内核报 exec format error；D 组上传 wasm/.so/文本全 400 INVALID_REQUEST 且旧文件 sha 不变、并发读写无截断；E 组缺失 env 零 WARN 而非法 YAML/非缺失错误 WARN；F 组 runtimes 增删换热更新且已运行服务不重启；G 组 20 次轮询同一不可用 runtime 仅 1 条 WARN、改路径再告警、补文件后 available 且不再告警。证据归档：[运行时优化-运行测试记录-20260913.md](file:///home/qq/Documents/trae_projects/supd/tmp/运行时优化-运行测试记录-20260913.md)。
+- 详细记录：[notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md)
+
+### 更早会话重点：服务级扩展 SUPD_SERVICE_DIR 注入增强与 v0.1.3 发布（2026-09-10）
 
 - **服务级扩展 SUPD_SERVICE_DIR 环境变量注入增强（规格与契约闭环）**：
   - **背景与根因**：根据《需求规格说明书 v1.6》§2.2.5 与 Skill 扩展开发规范，服务级扩展在被 `service_lifecycle` 事件触发执行时，引擎应当为其注入 `SUPD_SERVICE_DIR` 环境变量（指向关联服务的工作目录绝对路径）。此前 `internal/extension/dispatcher.go` 的 `executeForService` 函数在构造 `TriggerContext` 时遗漏了对 `ServiceDir` 的提取赋值，导致部分依赖该环境变量的服务级钩子在生命周期触发时读取为空。
