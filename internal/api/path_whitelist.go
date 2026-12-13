@@ -71,12 +71,17 @@ func (v *PathValidator) tierOf(absPath string) pathTier {
 		if rel == "." {
 			return tierReadWrite
 		}
-		first := strings.Split(filepath.ToSlash(rel), "/")[0]
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		first := parts[0]
 		if _, ok := readWriteSubdirs[first]; ok {
 			return tierReadWrite
 		}
 		if _, ok := readOnlySubdirs[first]; ok {
 			return tierReadOnly
+		}
+		// 虚拟系统安全边界：仅允许读写 systems/<name>/system.yaml，严格禁止访问 rootfs/ 子树
+		if first == "systems" && len(parts) == 3 && parts[2] == "system.yaml" {
+			return tierReadWrite
 		}
 		return tierForbidden
 	}

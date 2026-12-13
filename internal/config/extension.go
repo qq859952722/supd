@@ -13,10 +13,13 @@ type ExtensionMeta struct {
 	Name           string   `yaml:"name" json:"name"`
 	Version        string   `yaml:"version" json:"version"`
 	Description    string   `yaml:"description" json:"description,omitempty"`
-	Enabled        *bool    `yaml:"enabled" json:"enabled"`
-	Runtime        string   `yaml:"runtime" json:"runtime,omitempty"`
-	Entry          string   `yaml:"entry" json:"entry"`
-	TimeoutSeconds int      `yaml:"timeout_seconds" json:"timeout_seconds"`
+	Enabled           *bool    `yaml:"enabled" json:"enabled"`
+	Runtime           string   `yaml:"runtime" json:"runtime,omitempty"`
+	Entry             string   `yaml:"entry" json:"entry"`
+	InheritServiceEnv *bool    `yaml:"inherit_service_env" json:"inherit_service_env,omitempty"`
+	System            string   `yaml:"system" json:"system,omitempty"`
+	Mounts            []string `yaml:"mounts" json:"mounts,omitempty"`
+	TimeoutSeconds    int      `yaml:"timeout_seconds" json:"timeout_seconds"`
 	RunAs          string   `yaml:"run_as" json:"run_as,omitempty"`
 	RunAsUID       int      `yaml:"run_as_uid" json:"run_as_uid,omitempty"`       // UID 模式：直接指定 uid（与 run_as 互斥）
 	RunAsGID       int      `yaml:"run_as_gid" json:"run_as_gid,omitempty"`       // UID 模式：直接指定 gid（0 表示 = run_as_uid）
@@ -142,6 +145,15 @@ func LoadExtension(path string) (*ExtensionMeta, error) {
 	}
 
 	return meta, nil
+}
+
+// EffectiveInheritServiceEnv 返回服务私有扩展是否继承所属服务的虚拟系统与挂载视图。
+// 仅对服务私有扩展有意义：缺省（nil）为 true，显式 false 时回退外层执行。
+func (m *ExtensionMeta) EffectiveInheritServiceEnv() bool {
+	if m == nil || m.InheritServiceEnv == nil {
+		return true
+	}
+	return *m.InheritServiceEnv
 }
 
 // ToCredentialSpec 从扩展配置构造身份 spec。

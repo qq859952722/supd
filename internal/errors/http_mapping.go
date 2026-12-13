@@ -29,6 +29,10 @@ var codeToHTTPStatus = map[ErrorCode]int{
 	ErrFilePermission:       http.StatusForbidden,
 	ErrFileTooLarge:         http.StatusRequestEntityTooLarge,
 	ErrFileAccessDenied:     http.StatusForbidden,
+	ErrSystemNotFound:       http.StatusNotFound,
+	ErrSystemExists:         http.StatusConflict,
+	ErrSystemInUse:          http.StatusConflict,
+	ErrIsolationUnsupported: http.StatusUnprocessableEntity,
 	ErrInvalidRequest:       http.StatusBadRequest,
 	ErrInternal:             http.StatusInternalServerError,
 }

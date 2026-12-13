@@ -41,6 +41,7 @@
 | `meta.yaml` run_as_uid/run_as_gid/run_as_groups（UID 模式） | 热重载，下次执行生效 | 否 |
 | `run.sh` 入口脚本内容 | **下次执行时自动生效** | 否（已运行任务使用旧脚本） |
 | `entry` 入口路径 / `runtime` | 热重载，下次执行生效 | 否 |
+| `system` / `mounts` / `inherit_service_env` | 热重载，**下次执行生效** | 否 |
 
 ### 2.2 服务 (Service) 热重载矩阵
 
@@ -55,6 +56,15 @@
 | `signals` 信号映射 | 热重载，即时生效 | 否 |
 | `user` / `group` 运行身份（User 模式） | 热重载，**标记为待重启** | 否 |
 | `uid` / `gid` / `groups` 运行身份（UID 模式） | 热重载，**标记为待重启** | 否 |
+| `system` / `readonly_host_system` / `mounts` | 热重载，**标记为待重启** | 否（重启服务后生效） |
+
+### 2.3 虚拟系统 (`systems/<name>/system.yaml`) 热重载矩阵
+
+| 修改对象 | 生效方式 | 是否影响运行中的服务进程 |
+|---|---|---|
+| `description` 元信息 | 热重载，即时生效 | 否 |
+| `readonly` / `inherit_host_net_files` / `env` / `mounts` | 热重载，**标记为待重启** | 否（重启绑定该虚拟系统的服务后生效） |
+| `rootfs/` 目录内文件（如 `apt install`） | watcher 跳过不监控 | 否（新启动或重启的服务立即可见） |
 
 > **关键原则**：根据规格说明书，热重载绝不会主动强杀重启正在正常运行的服务进程。命令/身份类变更仅标记为“待重启”，等待用户手动重启后生效（依据 `internal/watch/reload_classifier.go` classifyServiceChange）。
 

@@ -21,6 +21,7 @@ import {
   LayoutDashboard,
   Server,
   Puzzle,
+  HardDrive,
   Clock,
   Radio,
   FolderOpen,
@@ -280,6 +281,7 @@ function AppLayout() {
             <NavItem to="/" icon={LayoutDashboard} label={t.nav.dashboard} />
             <NavItem to="/services" icon={Server} label={t.nav.services} />
             <NavItem to="/extensions" icon={Puzzle} label={t.nav.extensions} />
+            <NavItem to="/systems" icon={HardDrive} label={t.nav.systems} />
             <NavItem to="/cron" icon={Clock} label={t.nav.schedules} />
             <NavItem to="/operations" icon={PlaySquare} label={t.nav.operations} />
             <NavItem to="/events" icon={Radio} label={t.nav.events} />

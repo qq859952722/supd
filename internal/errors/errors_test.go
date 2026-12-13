@@ -31,12 +31,16 @@ func TestErrorCodeConstants(t *testing.T) {
 		ErrFilePermission,
 		ErrFileTooLarge,
 		ErrFileAccessDenied,
+		ErrSystemNotFound,
+		ErrSystemExists,
+		ErrSystemInUse,
+		ErrIsolationUnsupported,
 		ErrInvalidRequest,
 		ErrInternal,
 	}
 
-	if len(codes) != 22 {
-		t.Fatalf("expected 22 error codes, got %d", len(codes))
+	if len(codes) != 26 {
+		t.Fatalf("expected 26 error codes, got %d", len(codes))
 	}
 
 	// 验证每个错误码值唯一
@@ -70,6 +74,10 @@ func TestErrorCodeConstants(t *testing.T) {
 		ErrFilePermission:       "FILE_PERMISSION",
 		ErrFileTooLarge:         "FILE_TOO_LARGE",
 		ErrFileAccessDenied:     "FILE_ACCESS_DENIED",
+		ErrSystemNotFound:       "SYSTEM_NOT_FOUND",
+		ErrSystemExists:         "SYSTEM_EXISTS",
+		ErrSystemInUse:          "SYSTEM_IN_USE",
+		ErrIsolationUnsupported: "ISOLATION_UNSUPPORTED",
 		ErrInvalidRequest:       "INVALID_REQUEST",
 		ErrInternal:             "INTERNAL_ERROR",
 	}
@@ -104,6 +112,10 @@ func TestHTTPMappingCompleteness(t *testing.T) {
 		ErrFilePermission,
 		ErrFileTooLarge,
 		ErrFileAccessDenied,
+		ErrSystemNotFound,
+		ErrSystemExists,
+		ErrSystemInUse,
+		ErrIsolationUnsupported,
 		ErrInvalidRequest,
 		ErrInternal,
 	}
@@ -361,6 +373,10 @@ func TestDefaultMessage(t *testing.T) {
 		{ErrFilePermission, MsgFilePermission},
 		{ErrFileTooLarge, MsgFileTooLarge},
 		{ErrFileAccessDenied, MsgFileAccessDenied},
+		{ErrSystemNotFound, MsgSystemNotFound},
+		{ErrSystemExists, MsgSystemExists},
+		{ErrSystemInUse, MsgSystemInUse},
+		{ErrIsolationUnsupported, MsgIsolationUnsupported},
 		{ErrInvalidRequest, MsgInvalidRequest},
 		{ErrInternal, MsgInternal},
 	}

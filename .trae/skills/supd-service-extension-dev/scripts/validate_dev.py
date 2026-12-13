@@ -346,6 +346,22 @@ def validate_service(service_dir):
     elif has_user:
         log_pass("运行身份: User 模式（user/group）")
 
+    # 4b. 虚拟系统与虚拟路径隔离校验（system / readonly_host_system / mounts）
+    m_sys = re.search(r"^\s*system:\s*[\"']?([^\"'\s#]+)[\"']?", content, re.MULTILINE)
+    m_rt = re.search(r"^\s*runtime:\s*[\"']?([^\"'\s#]+)[\"']?", content, re.MULTILINE)
+    m_ro_host = re.search(r"^\s*readonly_host_system:\s*(true|false)", content, re.MULTILINE | re.IGNORECASE)
+    if m_sys:
+        sys_name = m_sys.group(1)
+        if not NAME_REGEX.match(sys_name):
+            log_fail(f"system: '{sys_name}' 不匹配 ^[a-z][a-z0-9-]*$")
+        else:
+            log_pass(f"虚拟系统绑定 system: '{sys_name}'")
+        if m_rt:
+            log_fail(f"system ('{sys_name}') 与外层 runtime ('{m_rt.group(1)}') 互斥，禁止同时配置")
+        if m_ro_host and m_ro_host.group(1).lower() == "true":
+            log_fail("启用 system 时禁止设置 readonly_host_system: true（请使用 system.yaml 的 readonly 控制）")
+    validate_mounts_block(content, "service")
+
     # 5. env.yaml 格式校验
     validate_env_yaml(service_dir)
 
@@ -379,11 +395,14 @@ def check_service_layout(service_dir, service_yaml_content):
         for f in root_files[:5]:
             log_fail(f"  - {f.name}")
 
-    # 检查 command 是否指向 bin/
-    m_cmd = re.search(r"^\s*command:\s*\[?(.+)", service_yaml_content, re.MULTILINE)
+    # 检查 command 是否指向 bin/（兼容 YAML 数组与字符串格式）
+    m_cmd = re.search(r"^\s*command:\s*(.+)", service_yaml_content, re.MULTILINE)
     if m_cmd:
-        cmd_line = m_cmd.group(1).strip().rstrip("]")
-        first_cmd = cmd_line.split(",")[0].strip().strip("'\"")
+        cmd_line = m_cmd.group(1).strip()
+        if cmd_line.startswith("["):
+            first_cmd = cmd_line.lstrip("[").rstrip("]").split(",")[0].strip().strip("'\"")
+        else:
+            first_cmd = cmd_line.split()[0].strip().strip("'\"")
         # 多行 YAML 数组格式：第一项形如 "- ./bin/myapp"，去除 "- " 前缀
         if first_cmd.startswith("- "):
             first_cmd = first_cmd[2:].strip().strip("'\"")
@@ -406,6 +425,47 @@ def check_service_layout(service_dir, service_yaml_content):
                 if st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
                     log_warn(f"data/ 中有可执行文件: {f.relative_to(service_dir)}（二进制应放在 bin/）")
                     break
+
+
+def validate_mounts_block(content, kind):
+    """校验 mounts 列表格式、目标路径禁区、相对源路径防逃逸与同文件目标去重。"""
+    m = re.search(r"^mounts:\s*\n((?:[ \t]+-\s+.+\n?)+)", content, re.MULTILINE)
+    if not m:
+        return
+    forbidden = ("/proc", "/dev", "/sys")
+    seen_targets = set()
+    for idx, line in enumerate(m.group(1).splitlines()):
+        raw = re.sub(r"^[ \t]*-\s*", "", line.strip()).strip().strip("\"'")
+        if not raw or raw.startswith("#"):
+            continue
+        parts = raw.split(":")
+        if len(parts) not in (2, 3):
+            log_fail(f"{kind} mounts[{idx}]: 格式非法 '{raw}'，期望 <source>:<target>[:ro|rw]")
+            continue
+        src, dst = parts[0].strip(), parts[1].strip()
+        mode = parts[2].strip() if len(parts) == 3 else "rw"
+        if not src or not dst:
+            log_fail(f"{kind} mounts[{idx}]: 源路径或目标路径不能为空 ('{raw}')")
+            continue
+        if not dst.startswith("/"):
+            log_fail(f"{kind} mounts[{idx}]: 目标路径 '{dst}' 必须为绝对路径")
+            continue
+        clean_dst = dst.rstrip("/") or "/"
+        if clean_dst == "/" or any(clean_dst == p or clean_dst.startswith(p + "/") for p in forbidden):
+            log_fail(f"{kind} mounts[{idx}]: 目标路径 '{clean_dst}' 命中禁止覆盖的系统核心路径")
+            continue
+        if not src.startswith("/") and (src == ".." or src.startswith("../")):
+            log_fail(f"{kind} mounts[{idx}]: 相对源路径 '{src}' 禁止通过 '..' 逃逸当前目录")
+            continue
+        if mode not in ("ro", "rw"):
+            log_fail(f"{kind} mounts[{idx}]: 权限 '{mode}' 必须为 ro 或 rw")
+            continue
+        if clean_dst in seen_targets:
+            log_fail(f"{kind} mounts[{idx}]: 目标路径 '{clean_dst}' 重复声明")
+            continue
+        seen_targets.add(clean_dst)
+    if seen_targets:
+        log_pass(f"{kind} mounts 校验通过（{len(seen_targets)} 条映射）")
 
 
 def validate_extension(ext_dir):

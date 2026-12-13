@@ -1,0 +1,675 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/go-chi/chi/v5"
+	"go.yaml.in/yaml/v4"
+
+	"github.com/supdorg/supd/internal/archive"
+	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/errors"
+	"github.com/supdorg/supd/internal/watch"
+)
+
+const maxRootFSUploadBytes int64 = 1024 << 20 // 1GB 虚拟系统压缩包流式上传上限
+
+var validSystemNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+
+// VirtualSystemItem 虚拟系统 API 响应条目（仅元数据与生命周期，不暴露命令执行接口）。
+type VirtualSystemItem struct {
+	Name                string            `json:"name"`
+	Description         string            `json:"description"`
+	OSID                string            `json:"os_id,omitempty"`
+	OSName              string            `json:"os_name,omitempty"`
+	ReadOnly            bool              `json:"readonly"`
+	InheritHostNetFiles bool              `json:"inherit_host_net_files"`
+	Env                 map[string]string `json:"env"`
+	Mounts              []string          `json:"mounts"`
+	BoundServices       []string          `json:"bound_services"`
+	DiskUsageBytes      int64             `json:"disk_usage_bytes"`
+	ParseError          string            `json:"parse_error,omitempty"`
+}
+
+// UpdateVirtualSystemRequest 更新 system.yaml 的请求体。
+type UpdateVirtualSystemRequest struct {
+	Description         string            `json:"description"`
+	ReadOnly            bool              `json:"readonly"`
+	InheritHostNetFiles *bool             `json:"inherit_host_net_files,omitempty"`
+	Env                 map[string]string `json:"env"`
+	Mounts              []string          `json:"mounts"`
+}
+
+// CloneVirtualSystemRequest 克隆虚拟系统的请求体。
+type CloneVirtualSystemRequest struct {
+	TargetName  string `json:"target_name"`
+	Description string `json:"description,omitempty"`
+}
+
+// VirtualSystemProvider 虚拟系统管理接口。
+type VirtualSystemProvider interface {
+	ListSystems() []VirtualSystemItem
+	GetSystem(name string) (*VirtualSystemItem, error)
+	UpdateSystem(name string, req UpdateVirtualSystemRequest) (*VirtualSystemItem, error)
+	CloneSystem(srcName string, req CloneVirtualSystemRequest) (*VirtualSystemItem, error)
+	ImportSystem(name, description, filename string, r io.Reader) (*VirtualSystemItem, error)
+	DeleteSystem(name string, force bool) error
+}
+
+// CoreVirtualSystemProvider 基于本地工作目录 systems/ 的虚拟系统管理实现。
+type CoreVirtualSystemProvider struct {
+	BaseDir   string
+	Discovery *watch.DiscoveryResult
+	mu        sync.RWMutex
+}
+
+// SetDiscovery 热重载后更新 Discovery 引用。
+func (p *CoreVirtualSystemProvider) SetDiscovery(d *watch.DiscoveryResult) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.Discovery = d
+}
+
+func (p *CoreVirtualSystemProvider) boundServicesMapLocked() map[string][]string {
+	bound := make(map[string][]string)
+	if p.Discovery == nil {
+		return bound
+	}
+	for svcName, svc := range p.Discovery.Services {
+		if svc.Config != nil && svc.Config.System != "" {
+			bound[svc.Config.System] = append(bound[svc.Config.System], svcName)
+		}
+	}
+	for k := range bound {
+		sort.Strings(bound[k])
+	}
+	return bound
+}
+
+func (p *CoreVirtualSystemProvider) buildItem(se *watch.SystemEntry, boundServices []string) VirtualSystemItem {
+	if boundServices == nil {
+		boundServices = []string{}
+	}
+	osID, osName := archive.DetectRootFSOS(se.RootFSPath)
+	item := VirtualSystemItem{
+		Name:                se.Name,
+		OSID:                osID,
+		OSName:              osName,
+		InheritHostNetFiles: true,
+		Env:                 map[string]string{},
+		Mounts:              []string{},
+		BoundServices:       boundServices,
+		DiskUsageBytes:      estimateDirSize(se.RootFSPath),
+		ParseError:          se.ParseError,
+	}
+	if se.Config != nil {
+		item.Description = se.Config.Description
+		item.ReadOnly = se.Config.ReadOnly
+		item.InheritHostNetFiles = se.Config.EffectiveInheritHostNetFiles()
+		if se.Config.Env != nil {
+			item.Env = se.Config.Env
+		}
+		if se.Config.Mounts != nil {
+			item.Mounts = se.Config.Mounts
+		}
+	}
+	return item
+}
+
+func (p *CoreVirtualSystemProvider) ListSystems() []VirtualSystemItem {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if p.Discovery == nil || len(p.Discovery.Systems) == 0 {
+		return []VirtualSystemItem{}
+	}
+	bound := p.boundServicesMapLocked()
+	names := make([]string, 0, len(p.Discovery.Systems))
+	for name := range p.Discovery.Systems {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	items := make([]VirtualSystemItem, 0, len(names))
+	for _, name := range names {
+		items = append(items, p.buildItem(p.Discovery.Systems[name], bound[name]))
+	}
+	return items
+}
+
+func (p *CoreVirtualSystemProvider) GetSystem(name string) (*VirtualSystemItem, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if p.Discovery == nil {
+		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
+	}
+	se, ok := p.Discovery.Systems[name]
+	if !ok {
+		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
+	}
+	bound := p.boundServicesMapLocked()
+	item := p.buildItem(se, bound[name])
+	return &item, nil
+}
+
+func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualSystemRequest) (*VirtualSystemItem, error) {
+	if !validSystemNameRe.MatchString(name) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q", name))
+	}
+	sysDir := filepath.Join(p.BaseDir, "systems", name)
+	if info, err := os.Stat(sysDir); err != nil || !info.IsDir() {
+		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
+	}
+
+	sc := &config.SystemConfig{
+		Name:                name,
+		Description:         req.Description,
+		ReadOnly:            req.ReadOnly,
+		InheritHostNetFiles: req.InheritHostNetFiles,
+		Env:                 req.Env,
+		Mounts:              req.Mounts,
+	}
+	if err := config.ValidateSystem(sc, name); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+	}
+
+	data, err := yaml.Marshal(sc)
+	if err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("marshal system.yaml: %v", err))
+	}
+
+	cfgPath := filepath.Join(sysDir, "system.yaml")
+	tmpPath := cfgPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write system.yaml: %v", err))
+	}
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("commit system.yaml: %v", err))
+	}
+
+	// 并发安全：复制 Systems map（copy-on-write）而不是原地修改共享 map，避免与 CoreServiceOperator 并发读写竞争
+	p.mu.Lock()
+	if p.Discovery != nil {
+		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems)+1)
+		for k, v := range p.Discovery.Systems {
+			nextSystems[k] = v
+		}
+		nextSystems[name] = &watch.SystemEntry{
+			Name:       name,
+			ConfigPath: cfgPath,
+			RootFSPath: filepath.Join(sysDir, "rootfs"),
+			Config:     sc,
+		}
+		p.Discovery.Systems = nextSystems
+	}
+	bound := p.boundServicesMapLocked()
+	item := p.buildItem(&watch.SystemEntry{
+		Name:       name,
+		ConfigPath: cfgPath,
+		RootFSPath: filepath.Join(sysDir, "rootfs"),
+		Config:     sc,
+	}, bound[name])
+	p.mu.Unlock()
+
+	return &item, nil
+}
+
+func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtualSystemRequest) (*VirtualSystemItem, error) {
+	dstName := req.TargetName
+	if !validSystemNameRe.MatchString(srcName) || !validSystemNameRe.MatchString(dstName) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, "invalid system name, must match ^[a-z][a-z0-9-]*$")
+	}
+	if srcName == dstName {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, "target_name must differ from source name")
+	}
+
+	srcDir := filepath.Join(p.BaseDir, "systems", srcName)
+	dstDir := filepath.Join(p.BaseDir, "systems", dstName)
+	if info, err := os.Stat(srcDir); err != nil || !info.IsDir() {
+		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", srcName))
+	}
+	if _, err := os.Stat(dstDir); err == nil {
+		return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", dstName))
+	}
+
+	srcCfg, err := config.LoadSystem(filepath.Join(srcDir, "system.yaml"), srcName)
+	if err != nil {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("source system config invalid: %v", err))
+	}
+
+	if err := CopySystemDir(srcDir, dstDir); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("clone system failed: %v", err))
+	}
+
+	dstCfg := *srcCfg
+	dstCfg.Name = dstName
+	if req.Description != "" {
+		dstCfg.Description = req.Description
+	}
+	data, err := yaml.Marshal(&dstCfg)
+	if err != nil {
+		_ = os.RemoveAll(dstDir)
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("marshal cloned system.yaml: %v", err))
+	}
+	cfgPath := filepath.Join(dstDir, "system.yaml")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write cloned system.yaml: %v", err))
+	}
+
+	se := &watch.SystemEntry{
+		Name:       dstName,
+		ConfigPath: cfgPath,
+		RootFSPath: filepath.Join(dstDir, "rootfs"),
+		Config:     &dstCfg,
+	}
+	p.mu.Lock()
+	if p.Discovery != nil {
+		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems)+1)
+		for k, v := range p.Discovery.Systems {
+			nextSystems[k] = v
+		}
+		nextSystems[dstName] = se
+		p.Discovery.Systems = nextSystems
+	}
+	p.mu.Unlock()
+
+	item := p.buildItem(se, []string{})
+	return &item, nil
+}
+
+func (p *CoreVirtualSystemProvider) ImportSystem(name, description, filename string, r io.Reader) (*VirtualSystemItem, error) {
+	if !validSystemNameRe.MatchString(name) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q, must match ^[a-z][a-z0-9-]*$", name))
+	}
+	ext := detectArchiveExt(filename)
+	tmpFile, err := os.CreateTemp("", "supd-rootfs-*"+ext)
+	if err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("create temp archive: %v", err))
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := io.Copy(tmpFile, r); err != nil {
+		_ = tmpFile.Close()
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("read uploaded archive: %v", err))
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("close temp archive: %v", err))
+	}
+	return p.importSystemFromArchiveFile(name, description, tmpPath)
+}
+
+func detectArchiveExt(filename string) string {
+	lower := strings.ToLower(filename)
+	for _, candidate := range []string{".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar"} {
+		if strings.HasSuffix(lower, candidate) {
+			return candidate
+		}
+	}
+	return ".tar.gz"
+}
+
+func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, description, tmpPath string) (*VirtualSystemItem, error) {
+	if !validSystemNameRe.MatchString(name) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q, must match ^[a-z][a-z0-9-]*$", name))
+	}
+	sysDir := filepath.Join(p.BaseDir, "systems", name)
+	rootfsDir := filepath.Join(sysDir, "rootfs")
+	if _, err := os.Stat(sysDir); err == nil {
+		return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", name))
+	}
+
+	if err := os.MkdirAll(rootfsDir, 0755); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("create rootfs dir: %v", err))
+	}
+	if err := archive.ExtractRootFSArchive(tmpPath, rootfsDir); err != nil {
+		_ = os.RemoveAll(sysDir)
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("extract rootfs archive failed: %v", err))
+	}
+
+	t := true
+	sc := &config.SystemConfig{
+		Name:                name,
+		Description:         strings.TrimSpace(description),
+		ReadOnly:            false,
+		InheritHostNetFiles: &t,
+		Env: map[string]string{
+			"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"LANG": "C.UTF-8",
+		},
+	}
+	data, err := yaml.Marshal(sc)
+	if err != nil {
+		_ = os.RemoveAll(sysDir)
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("marshal system.yaml: %v", err))
+	}
+	cfgPath := filepath.Join(sysDir, "system.yaml")
+	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+		_ = os.RemoveAll(sysDir)
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write system.yaml: %v", err))
+	}
+
+	se := &watch.SystemEntry{
+		Name:       name,
+		ConfigPath: cfgPath,
+		RootFSPath: rootfsDir,
+		Config:     sc,
+	}
+	p.mu.Lock()
+	if p.Discovery != nil {
+		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems)+1)
+		for k, v := range p.Discovery.Systems {
+			nextSystems[k] = v
+		}
+		nextSystems[name] = se
+		p.Discovery.Systems = nextSystems
+	}
+	p.mu.Unlock()
+
+	item := p.buildItem(se, []string{})
+	return &item, nil
+}
+
+func (p *CoreVirtualSystemProvider) DeleteSystem(name string, force bool) error {
+	if !validSystemNameRe.MatchString(name) {
+		return errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q", name))
+	}
+	sysDir := filepath.Join(p.BaseDir, "systems", name)
+	if _, err := os.Stat(sysDir); os.IsNotExist(err) {
+		return errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
+	}
+
+	p.mu.Lock()
+	bound := p.boundServicesMapLocked()
+	if !force && len(bound[name]) > 0 {
+		p.mu.Unlock()
+		return errors.NewServiceError(errors.ErrSystemInUse,
+			fmt.Sprintf("virtual system %q is still referenced by services: %v", name, bound[name]))
+	}
+	p.mu.Unlock()
+
+	if err := os.RemoveAll(sysDir); err != nil {
+		return errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("remove virtual system %q: %v", name, err))
+	}
+
+	p.mu.Lock()
+	if p.Discovery != nil && p.Discovery.Systems != nil {
+		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems))
+		for k, v := range p.Discovery.Systems {
+			if k != name {
+				nextSystems[k] = v
+			}
+		}
+		p.Discovery.Systems = nextSystems
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+// CopySystemDir 递归复制虚拟系统目录，保留符号链接与文件权限（供 API clone 与 CLI clone 共用）。
+func CopySystemDir(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		case info.IsDir():
+			return os.MkdirAll(target, mode.Perm())
+		case mode.IsRegular():
+			return copyFileWithMode(path, target, mode.Perm())
+		default:
+			// 跳过特殊设备节点/管道/socket
+			return nil
+		}
+	})
+}
+
+func copyFileWithMode(src, dst string, perm fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func estimateDirSize(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// --- HTTP Handlers ---
+
+func (s *Server) handleListVirtualSystems(w http.ResponseWriter, r *http.Request) {
+	if s.virtualSystemProvider == nil {
+		respondJSON(w, http.StatusOK, map[string]any{"systems": []VirtualSystemItem{}})
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"systems": s.virtualSystemProvider.ListSystems(),
+	})
+}
+
+func (s *Server) handleGetVirtualSystem(w http.ResponseWriter, r *http.Request) {
+	if s.virtualSystemProvider == nil {
+		respondError(w, errors.ErrSystemNotFound, "virtual system provider not configured")
+		return
+	}
+	name := chi.URLParam(r, "name")
+	item, err := s.virtualSystemProvider.GetSystem(name)
+	if err != nil {
+		respondProviderError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleUpdateVirtualSystem(w http.ResponseWriter, r *http.Request) {
+	if s.virtualSystemProvider == nil {
+		respondError(w, errors.ErrInternal, "virtual system provider not configured")
+		return
+	}
+	name := chi.URLParam(r, "name")
+	var req UpdateVirtualSystemRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return
+	}
+	item, err := s.virtualSystemProvider.UpdateSystem(name, req)
+	if err != nil {
+		respondProviderError(w, err)
+		return
+	}
+	s.triggerReload()
+	respondJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handleCloneVirtualSystem(w http.ResponseWriter, r *http.Request) {
+	if s.virtualSystemProvider == nil {
+		respondError(w, errors.ErrInternal, "virtual system provider not configured")
+		return
+	}
+	srcName := chi.URLParam(r, "name")
+	var req CloneVirtualSystemRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return
+	}
+	item, err := s.virtualSystemProvider.CloneSystem(srcName, req)
+	if err != nil {
+		respondProviderError(w, err)
+		return
+	}
+	s.triggerReload()
+	respondJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Request) {
+	if s.virtualSystemProvider == nil {
+		respondError(w, errors.ErrInternal, "virtual system provider not configured")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRootFSUploadBytes)
+
+	contentType := r.Header.Get("Content-Type")
+	var (
+		name        string
+		description string
+		filename    string
+	)
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			respondError(w, errors.ErrInvalidRequest, "invalid multipart form: "+err.Error())
+			return
+		}
+		// 支持任意字段顺序（即使 file 排在 name/description 之前）：流式落盘临时文件后统一校验导入
+		name = strings.TrimSpace(r.URL.Query().Get("name"))
+		description = strings.TrimSpace(r.URL.Query().Get("description"))
+		var tmpPath string
+		defer func() {
+			if tmpPath != "" {
+				_ = os.Remove(tmpPath)
+			}
+		}()
+
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				respondError(w, errors.ErrInvalidRequest, "read multipart part failed: "+err.Error())
+				return
+			}
+			switch part.FormName() {
+			case "name":
+				b, _ := io.ReadAll(io.LimitReader(part, 256))
+				if v := strings.TrimSpace(string(b)); v != "" {
+					name = v
+				}
+				_ = part.Close()
+			case "description":
+				b, _ := io.ReadAll(io.LimitReader(part, 1024))
+				description = strings.TrimSpace(string(b))
+				_ = part.Close()
+			case "file":
+				filename = part.FileName()
+				tmpFile, cerr := os.CreateTemp("", "supd-rootfs-*"+detectArchiveExt(filename))
+				if cerr != nil {
+					_ = part.Close()
+					respondError(w, errors.ErrInternal, "create temp archive: "+cerr.Error())
+					return
+				}
+				tmpPath = tmpFile.Name()
+				_, copyErr := io.Copy(tmpFile, part)
+				_ = part.Close()
+				closeErr := tmpFile.Close()
+				if copyErr != nil {
+					respondError(w, errors.ErrInvalidRequest, "read uploaded archive: "+copyErr.Error())
+					return
+				}
+				if closeErr != nil {
+					respondError(w, errors.ErrInternal, "close temp archive: "+closeErr.Error())
+					return
+				}
+			default:
+				_ = part.Close()
+			}
+		}
+		if tmpPath == "" {
+			respondError(w, errors.ErrInvalidRequest, "missing file part in multipart upload")
+			return
+		}
+		f, ferr := os.Open(tmpPath)
+		if ferr != nil {
+			respondError(w, errors.ErrInternal, "open temp archive: "+ferr.Error())
+			return
+		}
+		defer f.Close()
+		item, impErr := s.virtualSystemProvider.ImportSystem(name, description, filename, f)
+		if impErr != nil {
+			respondProviderError(w, impErr)
+			return
+		}
+		s.triggerReload()
+		respondJSON(w, http.StatusCreated, item)
+		return
+	}
+
+	// Raw body 上传模式
+	name = strings.TrimSpace(r.URL.Query().Get("name"))
+	description = strings.TrimSpace(r.URL.Query().Get("description"))
+	filename = strings.TrimSpace(r.URL.Query().Get("filename"))
+	if filename == "" {
+		filename = "rootfs.tar.gz"
+	}
+	item, err := s.virtualSystemProvider.ImportSystem(name, description, filename, r.Body)
+	if err != nil {
+		respondProviderError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusCreated, item)
+}
+
+func (s *Server) handleDeleteVirtualSystem(w http.ResponseWriter, r *http.Request) {
+	if s.virtualSystemProvider == nil {
+		respondError(w, errors.ErrInternal, "virtual system provider not configured")
+		return
+	}
+	name := chi.URLParam(r, "name")
+	force := r.URL.Query().Get("force") == "true"
+	if err := s.virtualSystemProvider.DeleteSystem(name, force); err != nil {
+		respondProviderError(w, err)
+		return
+	}
+	s.triggerReload()
+	respondJSON(w, http.StatusOK, map[string]any{"deleted": name})
+}

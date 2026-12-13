@@ -8,6 +8,7 @@ export const t = {
     dashboard: '仪表盘',
     services: '服务',
     extensions: '扩展',
+    systems: '虚拟系统',
     schedules: '定时任务',
     operations: '操作',
     notifications: '通知',

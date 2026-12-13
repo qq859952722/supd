@@ -14,7 +14,8 @@ description: "supd服务与扩展开发指南。当用户要求开发、修改�
 2. **新建或修改扩展**: 编写 `meta.yaml`、Shell 脚本 (`run.sh`) 或 TJS 脚本 (`run.js`)。
 3. **打包与导入**: 将服务/扩展打包为 `.tar.gz`，或通过 API 导入/导出。
 4. **环境变量配置**: 编写或修改服务/扩展的 `env.yaml`。
-5. **行为排查**: 理解扩展触发器 (trigger)、并发策略 (concurrency)、或热重载行为时。
+5. **虚拟系统与虚拟路径隔离**: 配置 `systems/<name>/system.yaml`、`service.yaml` 的 `system`/`mounts`/`readonly_host_system`、或服务扩展的 `inherit_service_env`。
+6. **行为排查**: 理解扩展触发器 (trigger)、并发策略 (concurrency)、或热重载行为时。
 
 ---
 
@@ -65,12 +66,16 @@ description: "supd服务与扩展开发指南。当用户要求开发、修改�
 │       ├── README.md                   # 必需：中文维护手册（概述、逻辑、开发信息、部署注意、变更记录）
 │       ├── <entry>                     # 必需：meta.yaml 的 entry 指向此相对路径
 │       └── env.yaml                    # 可选
+├── systems/                            # 可选容器：持久化虚拟系统（每个子目录为独立 Linux 用户态根文件系统）
+│   └── <system-name>/                  # 名称须匹配 ^[a-z][a-z0-9-]*$
+│       ├── system.yaml                 # 必需：元信息、readonly、inherit_host_net_files、env、系统级 mounts
+│       └── rootfs/                     # 必需：完整持久化 Linux 根目录（watcher 跳过、Web 文件 API 禁止访问）
 └── runtimes/                           # 可选：直接子文件名即 runtime 别名（只接受顶层可执行 ELF/shebang；WASM/.so 放子目录，详见 01_service_spec.md §内置 runtime）
 ```
 
-- **运行时发现规则**：源码扫描 `services/*/service.yaml`、`services/*/extensions/*/meta.yaml`、`runtimes/*`，全局扩展按 `config.yaml.extension_dirs` 扫描（默认 `extensions/`，支持相对 `<baseDir>` 或绝对目录）；服务级扩展由目录位置关联服务。
-- **路径基准**：全局 `env_files`、`extension_dirs`、`runtimes` 均以 `<baseDir>` 为根；服务 `command[0]`、`workdir`、script readiness 的 `check[0]` 以服务根目录为根；**扩展相对 `entry` 与进程 CWD 均以扩展自身目录（`meta.yaml` 所在目录）为根**（全局扩展为 `<baseDir>/extensions/<name>/`，服务扩展为 `<baseDir>/services/<svc>/extensions/<name>/`）。
-- **热重载边界**：watcher 只监控根目录、`env/`、服务配置目录和扩展配置目录；`bin/`、`data/`、日志、缓存和临时目录不进入配置 watcher。
+- **运行时发现规则**：源码扫描 `systems/*/system.yaml`、`services/*/service.yaml`、`services/*/extensions/*/meta.yaml`、`runtimes/*`，全局扩展按 `config.yaml.extension_dirs` 扫描（默认 `extensions/`，支持相对 `<baseDir>` 或绝对目录）；服务级扩展由目录位置关联服务。
+- **路径基准**：全局 `env_files`、`extension_dirs`、`runtimes` 均以 `<baseDir>` 为根；原生服务的 `command[0]`、`workdir`、script readiness 的 `check[0]` 以服务根目录为根；**绑定 `system` 虚拟系统的服务自动将 `services/<svc>` 挂载到 `/opt/<svc>:rw` 且默认 `workdir=/opt/<svc>`**；**扩展相对 `entry` 与进程 CWD 均以扩展自身目录（`meta.yaml` 所在目录）为根**（服务扩展在继承虚拟系统时自动映射为 `/opt/<svc>/extensions/<name>/` 且 `SUPD_SERVICE_DIR=/opt/<svc>`）。
+- **热重载边界**：watcher 只监控根目录、`env/`、`systems/<name>/`（`system.yaml`）、服务配置目录和扩展配置目录；`systems/<name>/rootfs/`、`bin/`、`data/`、日志、缓存和临时目录不进入配置 watcher。
 - **规则等级**：本 Skill 中“必须/禁止”由 `validate_dev.py` 作为错误处理并返回非零；“建议/应”只产生警告或说明。业务约束以需求规格为准，字段加载与默认值以 `config.LoadService`、`config.LoadExtension` 为准；当前 Go 服务校验只检查 `version` 非空，因此开发校验器额外落实规格要求的三段数字格式。
 - **运行期文件**：服务只写自身 `data/`；日志写入 supd 的独立日志目录；扩展临时文件优先写 `<baseDir>/script_tmp/<dir>`（如 `global+<ext>` / `<svc>+<ext>`，不自动清理，按绝对路径直接写入）。不要把运行期文件写回 `bin/`、扩展代码目录或配置根目录。
 
@@ -97,7 +102,7 @@ description: "supd服务与扩展开发指南。当用户要求开发、修改�
 | **禁止引入 / 数据库边界** | 禁止 SSE (Server-Sent Events)、WebSocket、及 Bolt/Badger 等其他数据库；仅允许 SQLite（`modernc.org/sqlite` 纯 Go 驱动）用于通知中心/操作中心持久化（数据库位于 `<baseDir>/data/supd.db`，**不开放脚本访问**，与 AGENTS.md 措辞一致） |
 
 > **⚠️ 底包 libc 兼容性门禁（双向）**：安装、更新服务二进制或切换底包（Alpine↔Debian 容器重建）前后，必须检查二进制 libc/动态加载器要求与底包是否一致（`file`、`readelf -l`、`ldd` 或实际启动验证）：
-> - **glibc 二进制 + Alpine/musl 底包**：立即停止安装与排障；禁止安装 `glibc`、`gcompat`、`libc6-compat` 等兼容层，禁止第三方 glibc 安装脚本。提醒用户改用官方 Debian 镜像 `ghcr.io/qq859952722/supd:debian`（固定版本 `vX.Y.Z-debian`）。
+> - **glibc 二进制 + Alpine/musl 底包**：**优先使用虚拟系统（`systems/`，如导入官方 Release 提供的清华源 Debian 12 Slim RootFS）运行 glibc 服务或多文件 Node/Python/Bun 生态**（需容器具备 `cap_add: [SYS_ADMIN]`）；若不使用虚拟系统，则禁止在 Alpine 底包安装 `glibc`/`gcompat`/`libc6-compat` 等兼容层，需改用官方 Debian 镜像 `ghcr.io/qq859952722/supd:debian`。
 > - **musl 二进制 + Debian/glibc 底包**（musl 服务**并非不能装**：Debian 默认缺 musl 解释器，补齐运行时即可用，smartdns 已实战验证）：症状一为 `fork/exec ... no such file or directory` 但文件实际存在（musl 解释器缺失）；症状二为 `Error relocating ... symbol not found`（误加载 glibc 版共享库）。启用步骤与 smartdns 实战案例详见 `references/01_service_spec.md` §1.7/§1.8。
 > - 切换底包 = 容器重建：既有服务二进制的运行库环境会重置，autostart 服务可能在依赖初始化完成前启动而失败，需逐个复核并重跑初始化扩展。
 

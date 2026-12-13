@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
+	"github.com/supdorg/supd/internal/identity"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -96,14 +98,34 @@ func (s *CronScheduler) AddJob(extName, actionID, schedule string, retryCfg *Ret
 		resolvedActionID := FindActionByID(extEntry.Meta, actionID)
 		workDir := buildWorkDir(s.dispatcher.baseDir, extEntry)
 
+		var serviceDir string
+		var serviceSystem string
+		var serviceMounts []string
+		var serviceROHost bool
+		var serviceSpec identity.CredentialSpec
+		if svcName != "" {
+			serviceDir = filepath.Join(s.dispatcher.baseDir, "services", svcName)
+			if svcEntry, ok := discovery.Services[svcName]; ok && svcEntry.Config != nil {
+				serviceSpec = svcEntry.Config.ToCredentialSpec()
+				serviceSystem = svcEntry.Config.System
+				serviceMounts = svcEntry.Config.Mounts
+				serviceROHost = svcEntry.Config.ReadOnlyHostSystem
+			}
+		}
+
 		tc := TriggerContext{
-			EventType:        "on_schedule",
-			TriggerSource:    "schedule",
-			ActionID:         resolvedActionID,
-			ServiceName:      svcName,
-			WorkDir:          workDir,
-			ExtensionEnvPath: extEntry.EnvPath,
-			ServiceLevel:     extEntry.ServiceName != "",
+			EventType:                 "on_schedule",
+			TriggerSource:             "schedule",
+			ActionID:                  resolvedActionID,
+			ServiceName:               svcName,
+			ServiceDir:                serviceDir,
+			ServiceSystem:             serviceSystem,
+			ServiceMounts:             serviceMounts,
+			ServiceReadOnlyHostSystem: serviceROHost,
+			ServiceSpec:               serviceSpec,
+			WorkDir:                   workDir,
+			ExtensionEnvPath:          extEntry.EnvPath,
+			ServiceLevel:              extEntry.ServiceName != "",
 		}
 
 		// B-05-001 修复：通过 ConcurrencyManager 执行，应用 concurrency 策略

@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/supdorg/supd/internal/cli"
+	"github.com/supdorg/supd/internal/nsenter"
 )
 
 var (
@@ -16,6 +17,12 @@ var (
 )
 
 func main() {
+	// __enter-ns 自举入口：完全跳过 Cobra 与日志初始化，直接进入 Mount Namespace 组装并 Exec
+	if len(os.Args) > 1 && os.Args[1] == nsenter.ReexecArg {
+		nsenter.Main()
+		return
+	}
+
 	// REQ-F-039: CLI 入口
 	// 将版本信息注入 CLI 包
 	cli.SetVersionInfo(version, buildTime)

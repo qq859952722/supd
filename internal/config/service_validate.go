@@ -107,6 +107,26 @@ func validateService(sc *ServiceConfig) error {
 		return fmt.Errorf("command: is required and must have at least one element")
 	}
 
+	// system 与 runtime / readonly_host_system 校验
+	if sc.System != "" {
+		if !serviceNameRegex.MatchString(sc.System) {
+			return fmt.Errorf("system: invalid value %q, must match ^[a-z][a-z0-9-]*$", sc.System)
+		}
+		if sc.Runtime != "" {
+			return fmt.Errorf("system and runtime are mutually exclusive: outer runtime %q is not visible inside virtual system %q", sc.Runtime, sc.System)
+		}
+		if sc.ReadOnlyHostSystem {
+			return fmt.Errorf("readonly_host_system cannot be true when system %q is set (use system.yaml readonly instead)", sc.System)
+		}
+	}
+
+	// mounts 校验（格式、目标禁区、同文件去重）
+	if len(sc.Mounts) > 0 {
+		if _, err := ValidateMountList("mounts", sc.Mounts); err != nil {
+			return err
+		}
+	}
+
 	// workdir 校验：允许相对路径，相对路径在 core.ResolveWorkdir 中基于服务根目录解析为绝对路径。
 	// 不再强制绝对路径——相对路径便于服务配置迁移（service.yaml 整目录复制后无需改 workdir）。
 	// 此前强制绝对路径的校验已移除，仅保留隐式非空语义（空 workdir 由 ResolveWorkdir 兜底为服务根目录）。

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/nsenter"
 )
 
 // ReadinessChecker readiness检查接口
@@ -22,6 +23,16 @@ type ReadinessChecker interface {
 // dir 为服务目录，仅 script 类型使用（使 check 中的相对路径可解析），其他类型忽略
 // env 为服务进程环境变量，仅 script 类型使用（规格 §2.2.3: type=script 时继承服务的环境变量），其他类型忽略
 func NewReadinessChecker(cfg *config.ReadinessConfig, dir string, env []string, serviceRoot ...string) (ReadinessChecker, error) {
+	root := ""
+	if len(serviceRoot) > 0 {
+		root = serviceRoot[0]
+	}
+	return NewReadinessCheckerWithIsolation(cfg, dir, env, root, nil)
+}
+
+// NewReadinessCheckerWithIsolation 创建支持虚拟系统/虚拟路径隔离的 readiness checker。
+// 当 isolation 非 nil 且类型为 script 时，探测脚本在服务的隔离视图内运行。
+func NewReadinessCheckerWithIsolation(cfg *config.ReadinessConfig, dir string, env []string, serviceRoot string, isolation *nsenter.IsolationSpec) (ReadinessChecker, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("readiness config is nil")
 	}
@@ -34,7 +45,7 @@ func NewReadinessChecker(cfg *config.ReadinessConfig, dir string, env []string, 
 	case "http_check":
 		return newHTTPChecker(cfg)
 	case "script":
-		return newScriptChecker(cfg, dir, env, serviceRoot...)
+		return newScriptCheckerWithIsolation(cfg, dir, env, serviceRoot, isolation)
 	default:
 		return nil, fmt.Errorf("readiness: unsupported type %q", cfg.Type)
 	}

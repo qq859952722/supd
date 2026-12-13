@@ -353,29 +353,38 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 	// 服务级扩展单独注入 serviceDir 供 SUPD_SERVICE_DIR 环境变量使用
 	serviceDir := ""
 	var serviceSpec identity.CredentialSpec
+	var serviceSystem string
+	var serviceMounts []string
+	var serviceROHost bool
 	if svcName != "" && p.BaseDir != "" {
 		serviceDir = filepath.Join(p.BaseDir, "services", svcName)
 	}
 	workDir := filepath.Dir(info.ConfigPath)
-	// REQ-F-023, §2.2.13: 服务级扩展 on_demand 触发时携带服务的身份配置，供 ResolveRunAs 继承
+	// REQ-F-023, §2.2.13: 服务级扩展 on_demand 触发时携带服务的身份配置与虚拟系统视图
 	if svcName != "" && p.Discovery != nil {
 		if svcEntry, exists := p.Discovery.Services[svcName]; exists && svcEntry.Config != nil {
 			serviceSpec = svcEntry.Config.ToCredentialSpec()
+			serviceSystem = svcEntry.Config.System
+			serviceMounts = svcEntry.Config.Mounts
+			serviceROHost = svcEntry.Config.ReadOnlyHostSystem
 		}
 	}
 
 	tc := extension.TriggerContext{
-		EventType:        "on_demand",
-		TriggerSource:    "webui",
-		ActionID:         resolvedActionID,
-		TempEnv:          env, // 运行时临时环境变量（仅本次执行，不持久化）
-		ServiceName:      svcName,
-		ServiceDir:       serviceDir,
-		ServiceSpec:      serviceSpec,
-		WorkDir:          workDir,
-		ExtensionEnvPath: info.EnvPath,
-		ServiceLevel:     svcName != "",
-		RunID:            runID,
+		EventType:                 "on_demand",
+		TriggerSource:             "webui",
+		ActionID:                  resolvedActionID,
+		TempEnv:                   env, // 运行时临时环境变量（仅本次执行，不持久化）
+		ServiceName:               svcName,
+		ServiceDir:                serviceDir,
+		ServiceSystem:             serviceSystem,
+		ServiceMounts:             serviceMounts,
+		ServiceReadOnlyHostSystem: serviceROHost,
+		ServiceSpec:               serviceSpec,
+		WorkDir:                   workDir,
+		ExtensionEnvPath:          info.EnvPath,
+		ServiceLevel:              svcName != "",
+		RunID:                     runID,
 	}
 
 	// N-03-01 修复：dry_run 模式 — 不 fork 进程，仅记录任务并返回成功

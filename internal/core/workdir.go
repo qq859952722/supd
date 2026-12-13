@@ -23,6 +23,9 @@ import (
 // 统一抽取为单点函数避免逻辑漂移。
 func ResolveWorkdir(svcConfig *config.ServiceConfig, svcEntry *watch.ServiceEntry) string {
 	root := filepath.Dir(svcEntry.ConfigPath)
+	if svcConfig.System != "" {
+		root = "/opt/" + svcConfig.Name
+	}
 	if svcConfig.Workdir == "" {
 		return root
 	}

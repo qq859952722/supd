@@ -59,17 +59,19 @@ env:
 
 supd 扩展环境采用“`os.Environ()` 系统底图 + 最多 4 层 env 文件覆盖 + `SUPD_*` 最终覆盖”。服务进程使用系统底图、显式全局 env 文件和服务 env。所有场景均为同名变量后者覆盖前者，包括 `enabled` 状态。
 
-### 2.1 服务进程（BuildServiceProcessEnv）
+### 2.1 服务进程（BuildServiceProcessEnv / BuildServiceProcessEnvWithSystem）
 
 ```
-[第 0 层：系统底图]  os.Environ()
+[第 0 层：系统底图]  os.Environ()（启用虚拟系统 system 时自动剥离外层 PATH）
+        ↓ (覆盖)
+[第 0.5 层：虚拟系统 env]  systems/<name>/system.yaml 的 env（仅启用 system 时；未声明 PATH 时兜底标准系统 PATH）
         ↓ (覆盖)
 [第 1 层：全局 env 文件]  config.yaml 的 env_files 列表（按列表顺序加载，后者覆盖前者；可用相对或绝对路径）
         ↓ (覆盖)
 [第 2 层：服务 env]  <baseDir>/services/<svc>/env.yaml
 ```
 
-> 服务进程**不包含**扩展私有 env 层（扩展 env 仅在扩展执行时注入）。
+> 服务进程**不包含**扩展私有 env 层（扩展 env 仅在扩展执行时注入）。服务私有扩展在默认 `inherit_service_env: true` 且所属服务启用 `system` 时，同样继承虚拟系统 `env` 且 `SUPD_SERVICE_DIR` 自动重写为 `/opt/<svc>`。
 
 ### 2.2 扩展进程（buildMergedEnv）
 

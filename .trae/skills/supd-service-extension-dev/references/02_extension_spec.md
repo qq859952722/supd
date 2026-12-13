@@ -249,3 +249,4 @@ echo '正常打印执行日志'
 - [ ] 若包含 `env.yaml`，必须使用 `env:` 包装层格式
 - [ ] `run_as`（User 模式）与 `run_as_uid`（UID 模式）不能同时指定（互斥校验）
 - [ ] UID 模式下 `run_as_uid` > 0、`run_as_gid` >= 0（0=等于 uid）、`run_as_groups` 元素均 > 0
+- [ ] 服务私有扩展默认 `inherit_service_env: true`，所属服务启用 `system` 时自动继承虚拟系统与挂载视图且 `SUPD_SERVICE_DIR` 自动指向 `/opt/<svc>`；若需使用外层 `runtime`（如 `tjs`）或独立指定 `system`/`mounts`，必须显式设置 `inherit_service_env: false`

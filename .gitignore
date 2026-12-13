@@ -53,6 +53,8 @@ test_workdir/history/
 test_workdir/data/
 test_workdir/script_tmp/
 test_workdir/runtimes/
+test_workdir/systems/
+/dist/
 # 通用规则：所有服务下的 bin/（下载的二进制）与 data/（运行时数据）均不纳入版本控制
 test_workdir/services/*/bin/
 test_workdir/services/*/data/

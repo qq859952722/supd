@@ -59,6 +59,16 @@ const (
 	// REQ-D-009: FILE_ACCESS_DENIED — 路径不在白名单内
 	ErrFileAccessDenied ErrorCode = "FILE_ACCESS_DENIED"
 
+	// 虚拟系统与隔离相关
+	// SYSTEM_NOT_FOUND — 虚拟系统不存在
+	ErrSystemNotFound ErrorCode = "SYSTEM_NOT_FOUND"
+	// SYSTEM_EXISTS — 虚拟系统已存在
+	ErrSystemExists ErrorCode = "SYSTEM_EXISTS"
+	// SYSTEM_IN_USE — 虚拟系统仍被服务引用
+	ErrSystemInUse ErrorCode = "SYSTEM_IN_USE"
+	// ISOLATION_UNSUPPORTED — 缺少 CAP_SYS_ADMIN 或非 Linux 环境不支持隔离
+	ErrIsolationUnsupported ErrorCode = "ISOLATION_UNSUPPORTED"
+
 	// 通用
 	// REQ-D-009: INVALID_REQUEST — 请求参数错误
 	ErrInvalidRequest ErrorCode = "INVALID_REQUEST"
@@ -121,6 +131,16 @@ const (
 	// MsgFileAccessDenied FILE_ACCESS_DENIED 默认消息
 	MsgFileAccessDenied = "file access denied; 路径不在白名单内，请使用工作目录下的文件"
 
+	// 虚拟系统与隔离相关
+	// MsgSystemNotFound SYSTEM_NOT_FOUND 默认消息
+	MsgSystemNotFound = "virtual system not found; 请使用 supd sys list 查看可用虚拟系统"
+	// MsgSystemExists SYSTEM_EXISTS 默认消息
+	MsgSystemExists = "virtual system already exists; 请使用其他名称或先删除已有虚拟系统"
+	// MsgSystemInUse SYSTEM_IN_USE 默认消息
+	MsgSystemInUse = "virtual system is in use; 请先解除绑定服务的 system 配置或使用 --force"
+	// MsgIsolationUnsupported ISOLATION_UNSUPPORTED 默认消息
+	MsgIsolationUnsupported = "isolation unsupported; 需要 Linux 环境及 CAP_SYS_ADMIN 权限（请在 docker-compose.yml 中添加 cap_add: [SYS_ADMIN]）"
+
 	// 通用
 	// MsgInvalidRequest INVALID_REQUEST 默认消息
 	MsgInvalidRequest = "invalid request; 请检查请求参数格式"
@@ -173,6 +193,14 @@ func DefaultMessage(code ErrorCode) string {
 		return MsgFileTooLarge
 	case ErrFileAccessDenied:
 		return MsgFileAccessDenied
+	case ErrSystemNotFound:
+		return MsgSystemNotFound
+	case ErrSystemExists:
+		return MsgSystemExists
+	case ErrSystemInUse:
+		return MsgSystemInUse
+	case ErrIsolationUnsupported:
+		return MsgIsolationUnsupported
 	case ErrInvalidRequest:
 		return MsgInvalidRequest
 	case ErrInternal:

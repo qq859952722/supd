@@ -69,6 +69,9 @@ interface ServiceConfigDetail {
   autostart?: boolean
   command: string[]
   runtime?: string
+  system?: string
+  readonly_host_system?: boolean
+  mounts?: string[]
   user?: string
   group?: string
   workdir?: string

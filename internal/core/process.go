@@ -14,10 +14,11 @@ import (
 // REQ-F-006: fork+exec+进程组
 // REQ-F-011: 进程管理核心机制
 type Process struct {
-	name      string
-	cmd       *exec.Cmd
-	pid       int
-	pgid      int
+	name           string
+	cmd            *exec.Cmd
+	displayCommand []string // 隔离进程记录真实目标命令，供 pidfile 与 ReapOrphans 校验
+	pid            int
+	pgid           int
 	startTime time.Time    // 进程启动时间
 	done      chan struct{} // 进程退出信号
 	stdout    io.ReadCloser
@@ -167,6 +168,9 @@ func (p *Process) PGID() int {
 
 // Command 返回启动命令行（用于 PID 文件记录和孤儿进程验证）
 func (p *Process) Command() []string {
+	if len(p.displayCommand) > 0 {
+		return p.displayCommand
+	}
 	return p.cmd.Args
 }
 

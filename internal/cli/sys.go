@@ -1,0 +1,333 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"syscall"
+
+	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
+
+	"github.com/supdorg/supd/internal/api"
+	"github.com/supdorg/supd/internal/archive"
+	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/core"
+	"github.com/supdorg/supd/internal/nsenter"
+	"github.com/supdorg/supd/internal/watch"
+)
+
+var (
+	sysRmForce      bool
+	sysImportDesc   string
+	sysNameRegexCLI = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+)
+
+var sysCmd = &cobra.Command{
+	Use:   "sys",
+	Short: "管理虚拟系统（systems/）",
+	Long:  "管理持久化虚拟系统根文件系统：list / import / clone / rm / shell。",
+}
+
+var sysListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "列出所有虚拟系统",
+	Args:  exactArgs(0),
+	RunE:  runSysList,
+}
+
+var sysImportCmd = &cobra.Command{
+	Use:   "import <name> <rootfs.tar|tar.gz|tar.xz|tar.zst>",
+	Short: "从 rootfs 压缩包导入虚拟系统",
+	Args:  exactArgs(2),
+	RunE:  runSysImport,
+}
+
+var sysCloneCmd = &cobra.Command{
+	Use:   "clone <src> <dst>",
+	Short: "克隆已有虚拟系统",
+	Args:  exactArgs(2),
+	RunE:  runSysClone,
+}
+
+var sysRmCmd = &cobra.Command{
+	Use:   "rm <name>",
+	Short: "删除虚拟系统",
+	Args:  exactArgs(1),
+	RunE:  runSysRm,
+}
+
+var sysShellCmd = &cobra.Command{
+	Use:   "shell <name>",
+	Short: "进入虚拟系统交互式 Shell（用于 apt/pip/npm 等维护操作）",
+	Args:  exactArgs(1),
+	RunE:  runSysShell,
+}
+
+func init() {
+	sysImportCmd.Flags().StringVar(&sysImportDesc, "description", "", "虚拟系统描述")
+	sysRmCmd.Flags().BoolVarP(&sysRmForce, "force", "f", false, "强制删除（即使仍有服务引用）")
+
+	sysCmd.AddCommand(sysListCmd)
+	sysCmd.AddCommand(sysImportCmd)
+	sysCmd.AddCommand(sysCloneCmd)
+	sysCmd.AddCommand(sysRmCmd)
+	sysCmd.AddCommand(sysShellCmd)
+}
+
+func runSysList(cmd *cobra.Command, args []string) error {
+	baseDir := getWorkDir()
+	disc := watch.NewDiscovery(baseDir, "").Scan()
+	if len(disc.Systems) == 0 {
+		infof("当前没有虚拟系统（目录：%s/systems/）", baseDir)
+		return nil
+	}
+
+	bound := make(map[string][]string)
+	for svcName, svc := range disc.Services {
+		if svc.Config != nil && svc.Config.System != "" {
+			bound[svc.Config.System] = append(bound[svc.Config.System], svcName)
+		}
+	}
+
+	names := make([]string, 0, len(disc.Systems))
+	for name := range disc.Systems {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	fmt.Printf("%-20s %-10s %-24s %s\n", "NAME", "READONLY", "BOUND SERVICES", "DESCRIPTION")
+	for _, name := range names {
+		se := disc.Systems[name]
+		ro := "false"
+		desc := ""
+		if se.Config != nil {
+			if se.Config.ReadOnly {
+				ro = "true"
+			}
+			desc = se.Config.Description
+		} else if se.ParseError != "" {
+			desc = "[ERROR: " + se.ParseError + "]"
+		}
+		sort.Strings(bound[name])
+		svcs := "-"
+		if len(bound[name]) > 0 {
+			svcs = strings.Join(bound[name], ",")
+		}
+		fmt.Printf("%-20s %-10s %-24s %s\n", name, ro, svcs, desc)
+	}
+	return nil
+}
+
+func runSysImport(cmd *cobra.Command, args []string) error {
+	name := args[0]
+	archivePath := args[1]
+
+	if !sysNameRegexCLI.MatchString(name) {
+		return fmt.Errorf("无效的虚拟系统名称 %q，需匹配 ^[a-z][a-z0-9-]*$", name)
+	}
+	if _, err := os.Stat(archivePath); err != nil {
+		return fmt.Errorf("无法读取归档文件 %q: %w", archivePath, err)
+	}
+
+	baseDir := getWorkDir()
+	sysDir := filepath.Join(baseDir, "systems", name)
+	rootfsDir := filepath.Join(sysDir, "rootfs")
+	if _, err := os.Stat(sysDir); err == nil {
+		return fmt.Errorf("虚拟系统 %q 已存在（%s）", name, sysDir)
+	}
+
+	if err := os.MkdirAll(rootfsDir, 0755); err != nil {
+		return fmt.Errorf("创建 rootfs 目录失败: %w", err)
+	}
+
+	if err := archive.ExtractRootFSArchive(archivePath, rootfsDir); err != nil {
+		_ = os.RemoveAll(sysDir)
+		return fmt.Errorf("解压 rootfs 失败: %w", err)
+	}
+
+	t := true
+	sc := &config.SystemConfig{
+		Name:                name,
+		Description:         sysImportDesc,
+		ReadOnly:            false,
+		InheritHostNetFiles: &t,
+		Env: map[string]string{
+			"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"LANG": "C.UTF-8",
+		},
+	}
+	data, err := yaml.Marshal(sc)
+	if err != nil {
+		_ = os.RemoveAll(sysDir)
+		return fmt.Errorf("生成 system.yaml 失败: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(sysDir, "system.yaml"), data, 0644); err != nil {
+		_ = os.RemoveAll(sysDir)
+		return fmt.Errorf("写入 system.yaml 失败: %w", err)
+	}
+
+	infof("虚拟系统 %q 导入成功：%s", name, sysDir)
+	return nil
+}
+
+func runSysClone(cmd *cobra.Command, args []string) error {
+	srcName, dstName := args[0], args[1]
+	if !sysNameRegexCLI.MatchString(srcName) || !sysNameRegexCLI.MatchString(dstName) {
+		return fmt.Errorf("无效的虚拟系统名称，需匹配 ^[a-z][a-z0-9-]*$")
+	}
+	if srcName == dstName {
+		return fmt.Errorf("目标名称不能与源名称相同")
+	}
+
+	baseDir := getWorkDir()
+	srcDir := filepath.Join(baseDir, "systems", srcName)
+	dstDir := filepath.Join(baseDir, "systems", dstName)
+	if info, err := os.Stat(srcDir); err != nil || !info.IsDir() {
+		return fmt.Errorf("源虚拟系统 %q 不存在", srcName)
+	}
+	if _, err := os.Stat(dstDir); err == nil {
+		return fmt.Errorf("目标虚拟系统 %q 已存在", dstName)
+	}
+
+	srcCfg, err := config.LoadSystem(filepath.Join(srcDir, "system.yaml"), srcName)
+	if err != nil {
+		return fmt.Errorf("源虚拟系统配置无效: %w", err)
+	}
+
+	if err := api.CopySystemDir(srcDir, dstDir); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return fmt.Errorf("克隆虚拟系统失败: %w", err)
+	}
+
+	dstCfg := *srcCfg
+	dstCfg.Name = dstName
+	data, err := yaml.Marshal(&dstCfg)
+	if err != nil {
+		_ = os.RemoveAll(dstDir)
+		return fmt.Errorf("生成 system.yaml 失败: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "system.yaml"), data, 0644); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return fmt.Errorf("写入 system.yaml 失败: %w", err)
+	}
+
+	infof("虚拟系统 %q 已克隆至 %q", srcName, dstName)
+	return nil
+}
+
+func runSysRm(cmd *cobra.Command, args []string) error {
+	name := args[0]
+	if !sysNameRegexCLI.MatchString(name) {
+		return fmt.Errorf("无效的虚拟系统名称 %q", name)
+	}
+
+	baseDir := getWorkDir()
+	sysDir := filepath.Join(baseDir, "systems", name)
+	if _, err := os.Stat(sysDir); os.IsNotExist(err) {
+		return fmt.Errorf("虚拟系统 %q 不存在", name)
+	}
+
+	if !sysRmForce {
+		disc := watch.NewDiscovery(baseDir, "").Scan()
+		var refs []string
+		for svcName, svc := range disc.Services {
+			if svc.Config != nil && svc.Config.System == name {
+				refs = append(refs, svcName)
+			}
+		}
+		if len(refs) > 0 {
+			sort.Strings(refs)
+			return fmt.Errorf("虚拟系统 %q 仍被服务引用：%s（请先解除绑定或使用 --force 强制删除）", name, strings.Join(refs, ", "))
+		}
+	}
+
+	if err := os.RemoveAll(sysDir); err != nil {
+		return fmt.Errorf("删除虚拟系统 %q 失败: %w", name, err)
+	}
+	infof("虚拟系统 %q 已删除", name)
+	return nil
+}
+
+func runSysShell(cmd *cobra.Command, args []string) error {
+	name := args[0]
+	if !sysNameRegexCLI.MatchString(name) {
+		return fmt.Errorf("无效的虚拟系统名称 %q", name)
+	}
+	if !nsenter.CheckCapSysAdmin() {
+		return fmt.Errorf("进入虚拟系统需要 CAP_SYS_ADMIN 权限（请在 docker-compose.yml 中添加 cap_add: [SYS_ADMIN]）")
+	}
+
+	baseDir := getWorkDir()
+	sysDir := filepath.Join(baseDir, "systems", name)
+	rootfsDir := filepath.Join(sysDir, "rootfs")
+	if info, err := os.Stat(rootfsDir); err != nil || !info.IsDir() {
+		return fmt.Errorf("虚拟系统 %q 不存在或缺少 rootfs 目录", name)
+	}
+
+	sysCfg, err := config.LoadSystem(filepath.Join(sysDir, "system.yaml"), name)
+	if err != nil {
+		return fmt.Errorf("加载 system.yaml 失败: %w", err)
+	}
+
+	var mounts []config.MountSpec
+	if len(sysCfg.Mounts) > 0 {
+		m, err := config.ResolveMountSpecs(sysDir, sysCfg.Mounts)
+		if err != nil {
+			return fmt.Errorf("解析系统级 mounts 失败: %w", err)
+		}
+		mounts = m
+	}
+
+	shellBin := "/bin/sh"
+	if _, err := os.Stat(filepath.Join(rootfsDir, "bin", "bash")); err == nil {
+		shellBin = "/bin/bash"
+	}
+
+	env := core.BuildServiceProcessEnvWithSystem(baseDir, "", nil, sysCfg)
+	env = append(env, "HOME=/root", "TERM="+os.Getenv("TERM"), "PS1=["+name+"] \\w# ")
+
+	spec := nsenter.IsolationSpec{
+		RootFS:              rootfsDir,
+		ReadOnlyRoot:        false, // 维护模式强制可写
+		InheritHostNetFiles: sysCfg.EffectiveInheritHostNetFiles(),
+		Mounts:              mounts,
+		Workdir:             "/root",
+		Command:             []string{shellBin, "-l"},
+		Env:                 env,
+		Interactive:         true,
+	}
+	// 若 rootfs/root 不存在则回退到 /
+	if info, err := os.Stat(filepath.Join(rootfsDir, "root")); err != nil || !info.IsDir() {
+		spec.Workdir = "/"
+	}
+
+	c, cleanup, err := core.BuildIsolatedCommandContext(context.Background(), spec)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	c.Stdin = os.Stdin
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+
+	// 忽略父进程 SIGINT，由交互式子 shell 接收处理
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+
+	if err := c.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			os.Exit(exitErr.ExitCode())
+		}
+		return err
+	}
+	return nil
+}

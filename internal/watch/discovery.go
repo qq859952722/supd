@@ -37,11 +37,21 @@ type ServiceEntry struct {
 	Extensions map[string]*ExtensionEntry // 服务级扩展
 }
 
+// SystemEntry 虚拟系统条目（systems/<name>/）
+type SystemEntry struct {
+	Name       string               // 虚拟系统名
+	ConfigPath string               // system.yaml 路径
+	RootFSPath string               // rootfs/ 目录路径
+	Config     *config.SystemConfig // 解析后的配置（解析失败时为 nil）
+	ParseError string               // system.yaml 解析失败或 rootfs 缺失时的错误信息
+}
+
 // REQ-F-025: 发现结果
 type DiscoveryResult struct {
 	Services   map[string]*ServiceEntry   // key=服务名
 	GlobalExts map[string]*ExtensionEntry // key=扩展名
 	Runtimes   map[string]string          // key=运行时名, value=二进制路径
+	Systems    map[string]*SystemEntry    // key=虚拟系统名
 	Errors     []DiscoveryError           // 发现过程中的错误
 }
 
@@ -80,13 +90,106 @@ func (d *Discovery) Scan() *DiscoveryResult {
 		Services:   make(map[string]*ServiceEntry),
 		GlobalExts: make(map[string]*ExtensionEntry),
 		Runtimes:   make(map[string]string),
+		Systems:    make(map[string]*SystemEntry),
 	}
 
+	d.discoverSystems(result)
 	d.discoverServices(result)
 	d.discoverGlobalExtensions(result)
 	d.discoverRuntimes(result)
+	d.validateSystemReferences(result)
 
 	return result
+}
+
+// discoverSystems 扫描 baseDir/systems/ 发现虚拟系统。
+func (d *Discovery) discoverSystems(result *DiscoveryResult) {
+	systemsDir := filepath.Join(d.baseDir, "systems")
+	entries, err := os.ReadDir(systemsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		result.Errors = append(result.Errors, DiscoveryError{
+			Path:    systemsDir,
+			Message: err.Error(),
+		})
+		return
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		sysName := entry.Name()
+		if isBackupDir(sysName) || strings.HasPrefix(sysName, ".") {
+			continue
+		}
+		sysDir := filepath.Join(systemsDir, sysName)
+		configPath := filepath.Join(sysDir, "system.yaml")
+		rootfsPath := filepath.Join(sysDir, "rootfs")
+
+		se := &SystemEntry{
+			Name:       sysName,
+			ConfigPath: configPath,
+			RootFSPath: rootfsPath,
+		}
+
+		if info, err := os.Stat(rootfsPath); err != nil || !info.IsDir() {
+			se.ParseError = "missing rootfs directory"
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    rootfsPath,
+				Message: se.ParseError,
+			})
+			result.Systems[sysName] = se
+			continue
+		}
+
+		if _, err := os.Stat(configPath); err != nil {
+			se.ParseError = "missing system.yaml"
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    sysDir,
+				Message: se.ParseError,
+			})
+			result.Systems[sysName] = se
+			continue
+		}
+
+		cfg, err := config.LoadSystem(configPath, sysName)
+		if err != nil {
+			se.ParseError = err.Error()
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    configPath,
+				Message: err.Error(),
+			})
+			result.Systems[sysName] = se
+			continue
+		}
+
+		se.Config = cfg
+		result.Systems[sysName] = se
+	}
+}
+
+// validateSystemReferences 交叉检查服务引用的虚拟系统是否存在。
+func (d *Discovery) validateSystemReferences(result *DiscoveryResult) {
+	for _, svc := range result.Services {
+		if svc.Config == nil || svc.Config.System == "" {
+			continue
+		}
+		se, ok := result.Systems[svc.Config.System]
+		if !ok {
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    svc.ConfigPath,
+				Message: "referenced virtual system " + svc.Config.System + " not found in systems/",
+			})
+		} else if se.ParseError != "" {
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    svc.ConfigPath,
+				Message: "referenced virtual system " + svc.Config.System + " is invalid: " + se.ParseError,
+			})
+		}
+	}
 }
 
 // discoverServices 服务发现
@@ -207,6 +310,9 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 		}
 
 		meta, err := config.LoadExtension(metaPath)
+		if err == nil {
+			err = config.ValidateExtensionForScope(meta, false)
+		}
 		if err != nil {
 			// R-06 修复：meta.yaml 解析失败时不丢弃扩展条目，保留 Entry（Meta=nil + ParseError）
 			// 以便前端列表能看到该扩展并显示错误诊断，避免"扩展消失且无提示"的 UX 缺陷。
@@ -330,6 +436,9 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 		}
 
 		meta, err := config.LoadExtension(metaPath)
+		if err == nil {
+			err = config.ValidateExtensionForScope(meta, true)
+		}
 		if err != nil {
 			// R-06 修复：同全局扩展，meta.yaml 解析失败时保留 Entry 供前端诊断
 			result.Errors = append(result.Errors, DiscoveryError{

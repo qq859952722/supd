@@ -63,6 +63,11 @@ type SupervisorCallbacks struct {
 	// bootstrap: 预构建（启动时复用）；service_operator: 薄包装顶部一次性构建（有意策略变更）
 	RuntimeRegistry *config.RuntimeRegistry
 
+	// 统一启动器所需上下文（BaseDir 非空时 doRestartProcess 经由 LaunchServiceProcess 启动）
+	BaseDir  string
+	EnvFiles []string
+	Systems  map[string]*watch.SystemEntry
+
 	// BuildEnv 构建服务进程环境变量列表（闭包捕获 baseDir + envFiles）
 	BuildEnv func(name string) []string
 
@@ -308,27 +313,6 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 	engine *RestartEngine, cb SupervisorCallbacks) (*Process, ReadinessChecker, bool) {
 	svcConfig := svcEntry.Config
 
-	// 构建命令（runtime 解析）
-	serviceRoot := filepath.Dir(svcEntry.ConfigPath)
-	command := ResolveCommandPath(serviceRoot, svcConfig.Command)
-	if svcConfig.Runtime != "" {
-		rt, err := config.Resolve(cb.RuntimeRegistry, svcConfig.Runtime)
-		if err != nil {
-			slog.Error("runtime resolve failed during restart", "service", name, "runtime", svcConfig.Runtime, "error", err)
-			sm.Transition(EventMaxRetries)
-			return nil, nil, false
-		}
-		command = append([]string{rt.AbsPath}, command...)
-	}
-
-	// 构建 env 和 workdir
-	var env []string
-	if cb.BuildEnv != nil {
-		env = cb.BuildEnv(name)
-	}
-	// 构建工作目录（允许相对路径，基于服务根目录解析）
-	workdir := ResolveWorkdir(svcConfig, svcEntry)
-
 	// A-03-002 修复：fd_notify readiness 需在 StartProcess 前创建 checker
 	var preChecker ReadinessChecker
 	var extraFiles []*os.File
@@ -343,9 +327,45 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 		extraFiles = []*os.File{nc.WriterFd()}
 	}
 
-	// 启动新进程
-	// REQ-F-023, §2.2.13: 通过 StartServiceProcess 解析身份配置（user 或 uid 模式）
-	newProc, err := StartServiceProcess(name, command, env, workdir, svcConfig.ToCredentialSpec(), svcEntry.ConfigPath, extraFiles...)
+	var newProc *Process
+	var err error
+	if cb.BaseDir != "" || svcConfig.System != "" || len(svcConfig.Mounts) > 0 {
+		launchRes, lerr := LaunchServiceProcess(ServiceLaunchOptions{
+			BaseDir:         cb.BaseDir,
+			ServiceEntry:    svcEntry,
+			EnvFiles:        cb.EnvFiles,
+			RuntimeRegistry: cb.RuntimeRegistry,
+			Systems:         cb.Systems,
+			ExtraFiles:      extraFiles,
+		})
+		if lerr != nil {
+			err = lerr
+		} else {
+			newProc = launchRes.Process
+		}
+	} else {
+		// 兼容未注入 BaseDir 的旧单测路径
+		serviceRoot := filepath.Dir(svcEntry.ConfigPath)
+		command := ResolveCommandPath(serviceRoot, svcConfig.Command)
+		if svcConfig.Runtime != "" {
+			rt, rerr := config.Resolve(cb.RuntimeRegistry, svcConfig.Runtime)
+			if rerr != nil {
+				slog.Error("runtime resolve failed during restart", "service", name, "runtime", svcConfig.Runtime, "error", rerr)
+				if preChecker != nil {
+					preChecker.Close()
+				}
+				sm.Transition(EventMaxRetries)
+				return nil, nil, false
+			}
+			command = append([]string{rt.AbsPath}, command...)
+		}
+		var env []string
+		if cb.BuildEnv != nil {
+			env = cb.BuildEnv(name)
+		}
+		workdir := ResolveWorkdir(svcConfig, svcEntry)
+		newProc, err = StartServiceProcess(name, command, env, workdir, svcConfig.ToCredentialSpec(), svcEntry.ConfigPath, extraFiles...)
+	}
 	if err != nil {
 		if preChecker != nil {
 			preChecker.Close()
@@ -356,6 +376,7 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 		slog.Error("failed to restart service",
 			"service", name,
 			"user", svcConfig.User,
+			"system", svcConfig.System,
 			"config_path", svcEntry.ConfigPath,
 			"error", err)
 		sm.Transition(EventMaxRetries)

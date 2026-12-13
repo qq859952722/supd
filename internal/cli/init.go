@@ -49,6 +49,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 		filepath.Join(dir, "env"),
 		filepath.Join(dir, "extensions"),
 		filepath.Join(dir, "runtimes"),
+		filepath.Join(dir, "systems"),
 		filepath.Join(dir, "assets", "certs"),
 		filepath.Join(dir, "assets", "templates"),
 		filepath.Join(dir, "script_tmp"),

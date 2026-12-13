@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.yaml.in/yaml/v4"
 
+	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
 )
 
@@ -83,30 +84,36 @@ type ServiceDetail struct {
 
 // ServiceConfigDetail 服务配置详情（用于API响应）
 type ServiceConfigDetail struct {
-	Name        string   `json:"name"`
-	Version     string   `json:"version"`
-	Description string   `json:"description"`
-	Icon        string   `json:"icon"`
-	Autostart   *bool    `json:"autostart"`
-	Command     []string `json:"command"`
-	Runtime     string   `json:"runtime"`
-	User        string   `json:"user"`
-	Group       string   `json:"group"`
-	Workdir     string   `json:"workdir"`
-	DependsOn   []string `json:"depends_on"`
-	Tags        []string `json:"tags"`
+	Name               string   `json:"name"`
+	Version            string   `json:"version"`
+	Description        string   `json:"description"`
+	Icon               string   `json:"icon"`
+	Autostart          *bool    `json:"autostart"`
+	Command            []string `json:"command"`
+	Runtime            string   `json:"runtime"`
+	System             string   `json:"system,omitempty"`
+	ReadOnlyHostSystem bool     `json:"readonly_host_system,omitempty"`
+	Mounts             []string `json:"mounts,omitempty"`
+	User               string   `json:"user"`
+	Group              string   `json:"group"`
+	Workdir            string   `json:"workdir"`
+	DependsOn          []string `json:"depends_on"`
+	Tags               []string `json:"tags"`
 }
 
 // CreateServiceRequest POST /api/services 请求体
 type CreateServiceRequest struct {
-	Name        string   `json:"name"`
-	Version     string   `json:"version,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Icon        string   `json:"icon,omitempty"`
-	Autostart   *bool    `json:"autostart,omitempty"`
-	Command     []string `json:"command"`
-	Runtime     string   `json:"runtime,omitempty"`
-	User        string   `json:"user,omitempty"`
+	Name               string             `json:"name"`
+	Version            string             `json:"version,omitempty"`
+	Description        string             `json:"description,omitempty"`
+	Icon               string             `json:"icon,omitempty"`
+	Autostart          *bool              `json:"autostart,omitempty"`
+	Command            config.CommandArgs `json:"command"`
+	Runtime            string             `json:"runtime,omitempty"`
+	System             string             `json:"system,omitempty"`
+	ReadOnlyHostSystem bool               `json:"readonly_host_system,omitempty"`
+	Mounts             []string           `json:"mounts,omitempty"`
+	User               string             `json:"user,omitempty"`
 	Group       string   `json:"group,omitempty"`
 	Workdir     string   `json:"workdir,omitempty"`
 	DependsOn   []string `json:"depends_on,omitempty"`
@@ -247,14 +254,17 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 
 	if info.Config != nil {
 		detail.Config = &ServiceConfigDetail{
-			Name:        info.Config.Name,
-			Version:     info.Config.Version,
-			Description: info.Config.Description,
-			Icon:        info.Config.Icon,
-			Autostart:   info.Config.Autostart,
-			Command:     info.Config.Command,
-			Runtime:     info.Config.Runtime,
-			User:        info.Config.User,
+			Name:               info.Config.Name,
+			Version:            info.Config.Version,
+			Description:        info.Config.Description,
+			Icon:               info.Config.Icon,
+			Autostart:          info.Config.Autostart,
+			Command:            info.Config.Command,
+			Runtime:            info.Config.Runtime,
+			System:             info.Config.System,
+			ReadOnlyHostSystem: info.Config.ReadOnlyHostSystem,
+			Mounts:             info.Config.Mounts,
+			User:               info.Config.User,
 			Group:       info.Config.Group,
 			Workdir:     info.Config.Workdir,
 			DependsOn:   info.Config.DependsOn,
@@ -347,17 +357,23 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		svcDir = filepath.Join("/etc/supd/services", req.Name)
 	}
 
-	// 创建服务目录
-	if err := os.MkdirAll(svcDir, 0755); err != nil {
-		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to create service directory: %v", err))
+	// 校验虚拟系统与虚拟路径隔离字段（system/runtime 互斥、readonly_host_system 互斥、mounts 合法性与去重）
+	if err := validateServiceIsolationRequest(req); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
 
-	// 构建配置并写入 service.yaml
+	// 构建配置并序列化
 	svcConfig := serviceRequestToConfig(req)
 	data, err := yaml.Marshal(svcConfig)
 	if err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to marshal service config: %v", err))
+		return
+	}
+
+	// 创建服务目录
+	if err := os.MkdirAll(svcDir, 0755); err != nil {
+		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to create service directory: %v", err))
 		return
 	}
 
@@ -429,6 +445,11 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	configPath := filepath.Join(svcDir, "service.yaml")
+
+	if err := validateServiceIsolationRequest(req); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
+		return
+	}
 
 	svcConfig := serviceRequestToConfig(req)
 	data, err := yaml.Marshal(svcConfig)
@@ -528,6 +549,26 @@ func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func validateServiceIsolationRequest(req CreateServiceRequest) error {
+	if req.System != "" {
+		if !isValidServiceName(req.System) {
+			return fmt.Errorf("system: invalid value %q, must match ^[a-z][a-z0-9-]*$", req.System)
+		}
+		if req.Runtime != "" {
+			return fmt.Errorf("system and runtime are mutually exclusive: outer runtime %q is not visible inside virtual system %q", req.Runtime, req.System)
+		}
+		if req.ReadOnlyHostSystem {
+			return fmt.Errorf("readonly_host_system cannot be true when system %q is set", req.System)
+		}
+	}
+	if len(req.Mounts) > 0 {
+		if _, err := config.ValidateMountList("mounts", req.Mounts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // serviceRequestToConfig 将 API 请求转为 ServiceConfig
 func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 	cfg := map[string]any{
@@ -536,13 +577,22 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 		"description": req.Description,
 		"icon":        req.Icon,
 		"autostart":   req.Autostart,
-		"command":     req.Command,
+		"command":     []string(req.Command),
 		"runtime":     req.Runtime,
 		"user":        req.User,
 		"group":       req.Group,
 		"workdir":     req.Workdir,
 		"depends_on":  req.DependsOn,
 		"tags":        req.Tags,
+	}
+	if req.System != "" {
+		cfg["system"] = req.System
+	}
+	if req.ReadOnlyHostSystem {
+		cfg["readonly_host_system"] = true
+	}
+	if len(req.Mounts) > 0 {
+		cfg["mounts"] = req.Mounts
 	}
 	// E-09-002/F-01-001 修复：补充完整配置块
 	if req.Readiness != nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/supdorg/supd/internal/extension"
 	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/notification"
+	"github.com/supdorg/supd/internal/nsenter"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -173,25 +174,6 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 
 	svcConfig := svcEntry.Config
 
-	// 构建命令（runtime 解析）
-	// REQ-F-028, REQ-F-029: runtime 别名解析
-	serviceRoot := filepath.Dir(svcEntry.ConfigPath)
-	command := core.ResolveCommandPath(serviceRoot, svcConfig.Command)
-	if svcConfig.Runtime != "" {
-		registry := config.BuildRegistryAt(o.BaseDir, o.Config.Runtimes, o.Discovery.Runtimes)
-		rt, err := config.Resolve(registry, svcConfig.Runtime)
-		if err != nil {
-			return fmt.Errorf("service %s runtime %q: %w", name, svcConfig.Runtime, err)
-		}
-		command = append([]string{rt.AbsPath}, command...)
-	}
-
-	// 规格 §2.2.4: 服务进程合并 3 层 env（与 bootstrap.startService 一致）
-	// BUG 修复: 此前仅用 os.Environ()，未加载 services/<svc>/env.yaml，违反规格 §2.2.4
-	env := core.BuildServiceProcessEnv(o.BaseDir, name, o.Config.EnvFiles)
-	// 构建工作目录（允许相对路径，基于服务根目录解析）
-	workdir := core.ResolveWorkdir(svcConfig, svcEntry)
-
 	// REQ-D-004: service_lifecycle:pre_start — 服务启动前触发
 	if o.ServiceLifecycleTrigger != nil {
 		o.ServiceLifecycleTrigger.OnPreStart(context.Background(), name)
@@ -222,10 +204,16 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 		extraFiles = []*os.File{nc.WriterFd()}
 	}
 
-	// 启动子进程
-	// REQ-F-023, §2.2.13: 通过 StartServiceProcess 解析身份配置（user 或 uid 模式），
-	// 身份解析失败或非 root 切换其他用户时返回 *ServiceError 拒绝启动
-	proc, err := core.StartServiceProcess(name, command, env, workdir, svcConfig.ToCredentialSpec(), svcEntry.ConfigPath, extraFiles...)
+	// 统一经由 core.LaunchServiceProcess 启动（支持原生 / 仅虚拟路径 / 虚拟系统 / 叠加模式）
+	registry := config.BuildRegistryAt(o.BaseDir, o.Config.Runtimes, o.Discovery.Runtimes)
+	launchRes, err := core.LaunchServiceProcess(core.ServiceLaunchOptions{
+		BaseDir:         o.BaseDir,
+		ServiceEntry:    svcEntry,
+		EnvFiles:        o.Config.EnvFiles,
+		RuntimeRegistry: registry,
+		Systems:         o.Discovery.Systems,
+		ExtraFiles:      extraFiles,
+	})
 	if err != nil {
 		if preChecker != nil {
 			preChecker.Close()
@@ -236,11 +224,16 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 		slog.Error("failed to start service",
 			"service", name,
 			"user", svcConfig.User,
+			"system", svcConfig.System,
 			"config_path", svcEntry.ConfigPath,
 			"error", err)
 		o.writeServiceLog(name, "error", fmt.Sprintf("start failed: %s", err))
 		return fmt.Errorf("start process: %w", err)
 	}
+	proc := launchRes.Process
+	workdir := launchRes.Workdir
+	env := launchRes.Env
+	serviceRoot := launchRes.ServiceRoot
 
 	// fd_notify: StartProcess 成功后关闭 supd 侧的管道写端
 	// 子进程关闭写端后，supd 读端能收到 EOF
@@ -298,7 +291,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 			// fd_notify: 使用在 StartProcess 前创建的 checker
 			go o.runReadinessCheck(context.Background(), name, svcConfig.Readiness, sm, proc, engine, preChecker)
 		} else {
-			checker, cerr := core.NewReadinessChecker(svcConfig.Readiness, workdir, env, serviceRoot)
+			checker, cerr := core.NewReadinessCheckerWithIsolation(svcConfig.Readiness, workdir, env, serviceRoot, launchRes.Isolation)
 			if cerr != nil {
 				slog.Error("create readiness checker failed", "service", name, "error", cerr)
 				sm.Transition(core.EventReadinessTimeout)
@@ -438,16 +431,36 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 				o.DependencyCoordinator.OnServiceDependable(depCtx, n)
 			}
 		},
+		BaseDir:  o.BaseDir,
+		EnvFiles: o.Config.EnvFiles,
+		Systems:  o.Discovery.Systems,
 		RunReadiness: func(rCtx context.Context, n string, entry *watch.ServiceEntry,
 			s *core.StateMachine, p *core.Process, pre core.ReadinessChecker) error {
 			// 异步模式：返回 nil（无同步 error，RunSupervisor 不处理 newProc.Done）
 			if pre != nil {
 				go o.runReadinessCheck(rCtx, n, entry.Config.Readiness, s, p, engine, pre)
 			} else {
-				// 构建工作目录（允许相对路径，基于服务根目录解析）
 				workdir := core.ResolveWorkdir(entry.Config, entry)
-				env := core.BuildServiceProcessEnv(o.BaseDir, n, o.Config.EnvFiles)
-				checker, cerr := core.NewReadinessChecker(entry.Config.Readiness, workdir, env, filepath.Dir(entry.ConfigPath))
+				var env []string
+				var isolation *nsenter.IsolationSpec
+				if entry.Config.System != "" || len(entry.Config.Mounts) > 0 {
+					reg := config.BuildRegistryAt(o.BaseDir, o.Config.Runtimes, o.Discovery.Runtimes)
+					spec, isoEnv, err := core.BuildServiceIsolationSpec(core.ServiceLaunchOptions{
+						BaseDir:         o.BaseDir,
+						ServiceEntry:    entry,
+						EnvFiles:        o.Config.EnvFiles,
+						RuntimeRegistry: reg,
+						Systems:         o.Discovery.Systems,
+					})
+					if err == nil {
+						isolation = spec
+						env = isoEnv
+					}
+				}
+				if env == nil {
+					env = core.BuildServiceProcessEnv(o.BaseDir, n, o.Config.EnvFiles)
+				}
+				checker, cerr := core.NewReadinessCheckerWithIsolation(entry.Config.Readiness, workdir, env, filepath.Dir(entry.ConfigPath), isolation)
 				if cerr != nil {
 					slog.Error("create readiness checker failed on restart", "service", n, "error", cerr)
 					s.Transition(core.EventReadinessTimeout)

@@ -181,11 +181,18 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 		if tc.ServiceDir == "" {
 			tc.ServiceDir = filepath.Join(g.dispatcher.baseDir, "services", svcName)
 		}
-		// 服务级扩展默认 run_as 继承服务身份（与 on_demand/schedule 路径一致）；
-		// 调用方已显式配置身份时保留调用方值。
-		if spec.Context.ServiceSpec.IsEmpty() {
-			if svcEntry, ok := g.discovery.Services[svcName]; ok && svcEntry.Config != nil {
+		if svcEntry, ok := g.discovery.Services[svcName]; ok && svcEntry.Config != nil {
+			if spec.Context.ServiceSpec.IsEmpty() {
 				tc.ServiceSpec = svcEntry.Config.ToCredentialSpec()
+			}
+			if tc.ServiceSystem == "" {
+				tc.ServiceSystem = svcEntry.Config.System
+			}
+			if len(tc.ServiceMounts) == 0 {
+				tc.ServiceMounts = svcEntry.Config.Mounts
+			}
+			if !tc.ServiceReadOnlyHostSystem {
+				tc.ServiceReadOnlyHostSystem = svcEntry.Config.ReadOnlyHostSystem
 			}
 		}
 	}

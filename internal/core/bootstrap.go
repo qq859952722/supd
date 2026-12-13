@@ -11,6 +11,7 @@ import (
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/logging"
+	"github.com/supdorg/supd/internal/nsenter"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -401,26 +402,6 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 	svcConfig := svcEntry.Config
 	sm := result.StateMachines[name]
 
-	// 构建命令（runtime 解析）
-	// REQ-F-028, REQ-F-029: runtime 别名解析
-	serviceRoot := filepath.Dir(svcEntry.ConfigPath)
-	command := ResolveCommandPath(serviceRoot, svcConfig.Command)
-	if svcConfig.Runtime != "" {
-		rt, err := config.Resolve(b.result.RuntimeRegistry, svcConfig.Runtime)
-		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("service %s runtime %q: %w", name, svcConfig.Runtime, err)
-		}
-		command = append([]string{rt.AbsPath}, command...)
-	}
-
-	// 构建环境变量
-	// 规格 §2.2.4: 服务进程合并 3 层 env（supd 自身 env → 全局 env 文件 → 服务 env）
-	// BUG 修复: 此前仅用 os.Environ()，未加载 services/<svc>/env.yaml，违反规格 §2.2.4
-	env := BuildServiceProcessEnv(b.cfg.BaseDir, name, b.result.Config.EnvFiles)
-
-	// 构建工作目录（允许相对路径，基于服务根目录解析）
-	workdir := ResolveWorkdir(svcConfig, svcEntry)
-
 	// 状态转移: pending → starting
 	// REQ-F-004: 规则1 pending→starting，所有 depends_on 服务进入 ready 后触发
 	sm.Transition(EventDependsReady)
@@ -444,11 +425,15 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 		extraFiles = []*os.File{nc.WriterFd()}
 	}
 
-	// 启动子进程
-	// REQ-F-006: fork+exec+进程组
-	// REQ-F-023, §2.2.13: 通过 StartServiceProcess 解析身份配置（user 或 uid 模式），
-	// 身份解析失败或非 root 切换其他用户时返回 *ServiceError 拒绝启动
-	proc, err := StartServiceProcess(name, command, env, workdir, svcConfig.ToCredentialSpec(), svcEntry.ConfigPath, extraFiles...)
+	// 统一经由 LaunchServiceProcess 启动（支持原生 / 仅虚拟路径 / 虚拟系统 / 叠加模式）
+	launchRes, err := LaunchServiceProcess(ServiceLaunchOptions{
+		BaseDir:         b.cfg.BaseDir,
+		ServiceEntry:    svcEntry,
+		EnvFiles:        b.result.Config.EnvFiles,
+		RuntimeRegistry: b.result.RuntimeRegistry,
+		Systems:         b.result.Discovery.Systems,
+		ExtraFiles:      extraFiles,
+	})
 	if err != nil {
 		// 进程启动失败，转移至 failed
 		if preChecker != nil {
@@ -459,11 +444,16 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 		slog.Error("failed to start service",
 			"service", name,
 			"user", svcConfig.User,
+			"system", svcConfig.System,
 			"config_path", svcEntry.ConfigPath,
 			"error", err)
 		sm.Transition(EventMaxRetries)
 		return nil, nil, nil, nil, fmt.Errorf("start process: %w", err)
 	}
+	proc := launchRes.Process
+	workdir := launchRes.Workdir
+	env := launchRes.Env
+	serviceRoot := launchRes.ServiceRoot
 
 	// A-03-002 修复：StartProcess 成功后关闭 supd 侧的管道写端
 	// 子进程关闭写端后，supd 读端能收到 EOF
@@ -511,7 +501,7 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 
 	// readiness 检查
 	if svcConfig.Readiness != nil {
-		err := b.checkReadiness(ctx, name, svcConfig.Readiness, sm, proc, engine, preChecker, workdir, env, serviceRoot)
+		err := b.checkReadiness(ctx, name, svcConfig.Readiness, sm, proc, engine, preChecker, workdir, env, serviceRoot, launchRes.Isolation)
 		return proc, svcLogger, engine, svcCancel, err
 	}
 
@@ -536,6 +526,7 @@ func (b *Bootstrap) checkReadiness(
 	workdir string,
 	env []string,
 	serviceRoot string,
+	isolation *nsenter.IsolationSpec,
 ) error {
 	var checker ReadinessChecker
 	if preChecker != nil {
@@ -543,7 +534,7 @@ func (b *Bootstrap) checkReadiness(
 		checker = preChecker
 	} else {
 		var err error
-		checker, err = NewReadinessChecker(readinessCfg, workdir, env, serviceRoot)
+		checker, err = NewReadinessCheckerWithIsolation(readinessCfg, workdir, env, serviceRoot, isolation)
 		if err != nil {
 			sm.Transition(EventReadinessTimeout)
 			return fmt.Errorf("readiness checker for %s: %w", name, err)
@@ -781,6 +772,9 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 			}
 		},
 		RuntimeRegistry: b.result.RuntimeRegistry,
+		BaseDir:  b.cfg.BaseDir,
+		EnvFiles: b.result.Config.EnvFiles,
+		Systems:  b.result.Discovery.Systems,
 		BuildEnv: func(n string) []string {
 			return BuildServiceProcessEnv(b.cfg.BaseDir, n, b.result.Config.EnvFiles)
 		},
@@ -801,11 +795,28 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 		},
 		RunReadiness: func(rCtx context.Context, n string, entry *watch.ServiceEntry,
 			s *StateMachine, p *Process, pre ReadinessChecker) error {
-			// 构建工作目录（允许相对路径，基于服务根目录解析）
+			// 构建工作目录、环境变量与可选隔离规格
 			workdir := ResolveWorkdir(entry.Config, entry)
-			env := BuildServiceProcessEnv(b.cfg.BaseDir, n, b.result.Config.EnvFiles)
+			var env []string
+			var isolation *nsenter.IsolationSpec
+			if entry.Config.System != "" || len(entry.Config.Mounts) > 0 {
+				spec, isoEnv, err := BuildServiceIsolationSpec(ServiceLaunchOptions{
+					BaseDir:         b.cfg.BaseDir,
+					ServiceEntry:    entry,
+					EnvFiles:        b.result.Config.EnvFiles,
+					RuntimeRegistry: b.result.RuntimeRegistry,
+					Systems:         b.result.Discovery.Systems,
+				})
+				if err == nil {
+					isolation = spec
+					env = isoEnv
+				}
+			}
+			if env == nil {
+				env = BuildServiceProcessEnv(b.cfg.BaseDir, n, b.result.Config.EnvFiles)
+			}
 			// 返回 error，供 RunSupervisor 区分进程退出 vs 超时
-			return b.checkReadiness(rCtx, n, entry.Config.Readiness, s, p, engine, pre, workdir, env, filepath.Dir(entry.ConfigPath))
+			return b.checkReadiness(rCtx, n, entry.Config.Readiness, s, p, engine, pre, workdir, env, filepath.Dir(entry.ConfigPath), isolation)
 		},
 		Source: "cli",
 	}

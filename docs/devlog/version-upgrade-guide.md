@@ -203,6 +203,7 @@ git push origin vX.Y.Z
 | 2026-09-10 | v0.1.2 | 修复启动阶段生命周期扩展运行时未提前注册缺陷（PATCH）：修复 `run.go` 在 `bootstrap.Run` 之前未向执行调度器注入 `cfg.Runtimes` 与 `preDiscovery.Runtimes` 的时序倒置 Bug，解决服务与系统启动前（`pre_start` 阶段）执行的生命周期扩展无法识别 `tjs` 等配置/扫描运行时的缺陷；补充自定义运行时生命周期钩子集成回归测试；构建产物嵌入最新前端 |
 | 2026-09-10 | v0.1.3 | 补充服务级扩展 SUPD_SERVICE_DIR 注入（PATCH）：修复 Dispatcher 在调度服务生命周期事件扩展时未计算并注入 `SUPD_SERVICE_DIR` 环境变量的缺陷，对齐规格 §2.2.5；补充生命周期环境变量集成回归测试；构建产物嵌入最新前端 |
 | 2026-09-14 | v0.1.4 | 运行时与环境日志优化（PATCH）：内置 runtime 收敛为 bash/sh（移除 python3/node，消除 190 容器误报 WARN）；`runtimes/` 自动发现严格化（仅顶层普通文件/文件 symlink + 执行位 + ELF 可执行/合法 shebang，排除 WASM/.so/普通文本/点前缀临时文件）；上传改为临时文件+fsync+rename 原子写入且分类错误映射 400；`env.yaml` 缺失静默、存在但加载失败才 WARN；watcher 白名单补 `runtimes`；不可用 runtime WARN 进程内去重；前端去 builtin 兜底；规格/Skill 同步 |
+| 2026-12-13 | v0.2.0 | 虚拟系统与虚拟路径隔离（MINOR）：新增正交双层 Mount Namespace 隔离（`systems/` 独立持久化 Linux 根文件系统 + `service.yaml` `mounts`/`readonly_host_system`），`CLONE_NEWNS` + `pivot_root` + `re-exec` 无外部依赖执行；`command`/`readiness.check` 支持字符串与数组双格式；自动 `/opt/<svc>` 挂载与默认 `workdir`；服务私有扩展默认 `inherit_service_env: true` 且 `SUPD_SERVICE_DIR=/opt/<svc>`；新增 `/api/systems` 6 端点（含流式导入 `POST /api/systems/import` 与 `os-release` 探测）、`supd sys` CLI、顶层「虚拟系统」页面、独立「虚拟系统/虚拟路径」表单区块与可视化路径映射编辑器；Release 工作流新增预置清华源 Debian 12 Slim RootFS 双架构压缩包；规格 v1.6 与 Skill 同步 |
 
 
 

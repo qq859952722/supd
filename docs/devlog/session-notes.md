@@ -10,7 +10,7 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.1.4（运行时与环境日志优化；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.2.0（虚拟系统与虚拟路径隔离；版本升级见 `version-upgrade-guide.md`）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -96,10 +96,17 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 09-13 | 运行时与环境日志优化-实施完成 | 按方案 §七 全量实施：新增分类器(`runtime_candidate.go`)+WARN 去重(`runtime_dedup.go`)、builtin 收敛 bash/sh、env 缺失静默、上传原子化+400、watcher 补 runtimes、前端去兜底、规格/Skill 同步；实现期修正 PIE 判定（PT_INTERP→PT_DYNAMIC→静态PIE，因 libc 带 INTERP+DF_1_PIE 会漏拒）；全量 build/vet/test/-race/pnpm/validate 12 示例全绿；重新编译 supd 嵌入前端 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
 | 09-13 | 运行时优化-37项运行测试矩阵补齐 | 方案 §五 A~G 组 37 项真实实例运行测试全部执行通过：builtin 收敛/自动发现严格过滤(9)/config 逃生通道(3)/上传原子化(8)/env 缺失静默(6)/watcher 热更新(4)/WARN 去重(3)；证据 `tmp/运行时优化-运行测试记录-20260913.md`；e2e 实例已停无残留 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
 | 09-14 | v0.1.4 发布 | 运行时与环境日志优化发布（PATCH）：质量门禁全绿 + 真实实例冒烟通过（builtin 收敛/严格扫描/wasm 400/env 静默/无残留 WARN）；README/version-upgrade-guide/session-notes 升 v0.1.4；提交 + push + tag v0.1.4 | [notes/2026-09-14.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-14.md) |
+| 12-13 | 虚拟系统与虚拟路径隔离 | 评估并全量实施虚拟系统（`systems/`）与服务虚拟路径（`mounts`）Mount Namespace 隔离方案：新增 `nsenter`/`launcher`/`CommandArgs`/`MountSpec`/`SystemConfig`、扩展继承与 `SUPD_SERVICE_DIR` 重写、watcher 跳过 `rootfs/`、文件白名单边界、`/api/systems` 与 `supd sys` CLI、前端设置页与服务表单隔离区块；全量单测、真实 Linux `CLONE_NEWNS`+`pivot_root` 集成测试与实机 `supd` 运行态 E2E 全部 PASS | [notes/2026-12-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-13.md) |
 
 ---
 
-## 七、最近会话重点（2026-09-14：v0.1.4 发布 — 运行时与环境日志优化）
+## 七、最近会话重点（2026-12-13：虚拟系统与虚拟路径隔离完整实施与运行态验证）
+
+- **功能落地**：完整实现正交双层隔离——虚拟系统（`systems/<name>/system.yaml` + `rootfs/`）与服务虚拟路径（`service.yaml` 的 `system` / `readonly_host_system` / `mounts`），统一由 `CLONE_NEWNS` + `pivot_root(".", ".")` + `re-exec`（`/proc/self/exe __enter-ns`）驱动；`command` 与 `readiness.check` 同步支持 POSIX shell-word 字符串与数组双格式；绑定 `system` 后自动挂载 `services/<svc>` 到 `/opt/<svc>` 且默认 `workdir` 为 `/opt/<svc>`；服务私有扩展默认 `inherit_service_env: true` 并自动将 `SUPD_SERVICE_DIR` 重写为 `/opt/<svc>`。
+- **核心模块**：`internal/nsenter/`、`internal/core/launcher.go`、`internal/config/{command,mount,system}.go`、`internal/api/system_env_handler.go`、`internal/cli/sys.go`、`web/src/components/settings/VirtualSystemsSection.tsx`、`web/src/components/service/ServiceForm.tsx`。
+- **验证**：`pnpm build`、`go build -o supd ./cmd/supd`、`go vet ./...`、`go test ./... -count=1`、`unshare -rm` 下真实 Linux Namespace 集成测试与 `supd` 实机运行态 E2E 全部通过。详情见 [notes/2026-12-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-13.md)。
+
+### 更早会话重点：v0.1.4 发布 — 运行时与环境日志优化（2026-09-14）
 
 - **发布内容**：内置 runtime 收敛为 bash/sh（移除 python3/node，消除精简容器误报 WARN）；`runtimes/` 自动发现严格化（顶层普通文件/有效文件 symlink + 执行位 + ELF 可执行/合法 shebang，排除 WASM/.so/普通文本/点前缀临时文件，不做架构校验）；上传临时文件+fsync+rename 原子写入且分类错误映射 400 `INVALID_REQUEST`；`env.yaml` 缺失静默、存在但加载失败才 WARN；watcher 白名单补 `runtimes`；不可用 runtime WARN 进程内去重；前端去 builtin 兜底、新建扩展默认 runtime 空。
 - **实现核心文件**：`internal/config/runtime_candidate.go`（严格分类器）+ `runtime_dedup.go`（WARN 去重）+ `internal/api/runtime_provider.go`（原子上传）+ `internal/watch/discovery.go`（严格扫描）+ `internal/extension/dispatcher.go`（env 缺失静默）。

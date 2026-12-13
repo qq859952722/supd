@@ -63,6 +63,12 @@ func ClassifyChange(filePath string, oldConfig, newConfig interface{}) []Classif
 		if ok1 && ok2 {
 			return classifyConfigChange(filePath, old, new_)
 		}
+	case "system":
+		old, ok1 := oldConfig.(*config.SystemConfig)
+		new_, ok2 := newConfig.(*config.SystemConfig)
+		if ok1 && ok2 {
+			return classifySystemChange(filePath, old, new_)
+		}
 	case "service_env":
 		// REQ-F-027: env.yaml（服务）→ 需重启服务
 		return []ClassifiedChange{{
@@ -104,6 +110,8 @@ func detectFileType(filePath string) string {
 		return "extension"
 	case "config.yaml":
 		return "config"
+	case "system.yaml":
+		return "system"
 	case "env.yaml":
 		// 区分服务级env、扩展级env、全局env
 		// 路径结构：
@@ -166,6 +174,15 @@ func classifyServiceChange(filePath string, old, new_ *config.ServiceConfig) []C
 	}
 	if old.Workdir != new_.Workdir {
 		needRestartFields = append(needRestartFields, "workdir")
+	}
+	if old.System != new_.System {
+		needRestartFields = append(needRestartFields, "system")
+	}
+	if old.ReadOnlyHostSystem != new_.ReadOnlyHostSystem {
+		needRestartFields = append(needRestartFields, "readonly_host_system")
+	}
+	if !sliceEqual(old.Mounts, new_.Mounts) {
+		needRestartFields = append(needRestartFields, "mounts")
 	}
 	if len(needRestartFields) > 0 {
 		changes = append(changes, ClassifiedChange{
@@ -271,6 +288,15 @@ func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) [
 	if old.RunAs != new_.RunAs {
 		nextRunFields = append(nextRunFields, "run_as")
 	}
+	if old.System != new_.System {
+		nextRunFields = append(nextRunFields, "system")
+	}
+	if !sliceEqual(old.Mounts, new_.Mounts) {
+		nextRunFields = append(nextRunFields, "mounts")
+	}
+	if old.EffectiveInheritServiceEnv() != new_.EffectiveInheritServiceEnv() {
+		nextRunFields = append(nextRunFields, "inherit_service_env")
+	}
 	if len(nextRunFields) > 0 {
 		changes = append(changes, ClassifiedChange{
 			File:     filePath,
@@ -364,6 +390,56 @@ func classifyConfigChange(filePath string, old, new_ *config.Config) []Classifie
 	}
 
 	return changes
+}
+
+// classifySystemChange 对比 SystemConfig 各字段变更。
+// readonly/inherit_host_net_files/env/mounts 变更归入 NeedRestart（需重启绑定该虚拟系统的服务生效）。
+func classifySystemChange(filePath string, old, new_ *config.SystemConfig) []ClassifiedChange {
+	if old == nil || new_ == nil {
+		return []ClassifiedChange{{
+			File:     filePath,
+			Category: CategoryNeedRestart,
+			Fields:   []string{"system"},
+			Detail:   "system.yaml 解析状态变更，重启绑定服务后生效",
+		}}
+	}
+
+	var needRestartFields []string
+	if old.ReadOnly != new_.ReadOnly {
+		needRestartFields = append(needRestartFields, "readonly")
+	}
+	if old.EffectiveInheritHostNetFiles() != new_.EffectiveInheritHostNetFiles() {
+		needRestartFields = append(needRestartFields, "inherit_host_net_files")
+	}
+	if !stringMapEqual(old.Env, new_.Env) {
+		needRestartFields = append(needRestartFields, "env")
+	}
+	if !sliceEqual(old.Mounts, new_.Mounts) {
+		needRestartFields = append(needRestartFields, "mounts")
+	}
+
+	var changes []ClassifiedChange
+	if len(needRestartFields) > 0 {
+		changes = append(changes, ClassifiedChange{
+			File:     filePath,
+			Category: CategoryNeedRestart,
+			Fields:   needRestartFields,
+			Detail:   "重启绑定该虚拟系统的服务后生效",
+		})
+	}
+	return changes
+}
+
+func stringMapEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 // --- 比较辅助函数 ---

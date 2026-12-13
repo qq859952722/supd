@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,8 +16,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
+	supderr "github.com/supdorg/supd/internal/errors"
+	"github.com/supdorg/supd/internal/identity"
 	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/notification"
+	"github.com/supdorg/supd/internal/nsenter"
 	"github.com/supdorg/supd/internal/stream"
 )
 
@@ -73,22 +78,108 @@ type execContext struct {
 	command    []string
 	credential *syscall.Credential
 	workDir    string
+	isolation  *nsenter.IsolationSpec // 仅扩展需要运行在虚拟系统或虚拟路径隔离中时非 nil
 }
 
 // buildExecContext 构建执行上下文（Steps 2-5）
 // REQ-F-016: 环境变量合并、命令构建、run_as 解析、工作目录确定
 // runID 由调用方在 Step 1 生成后传入
 func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc TriggerContext, mergedEnv []string) (*execContext, error) {
-	// Step 2: 构造环境变量：os.Environ()（基础）+ 合并层级 env + 注入的 SUPD_* 上下文变量
-	// 后者可覆盖同名系统变量（如 env.yaml 中定义 PATH 会覆盖系统 PATH）
+	isServiceLevel := tc.ServiceLevel || tc.ServiceName != ""
+
+	// 判断生效的虚拟系统与挂载视图
+	inheritService := tc.ServiceLevel && meta.EffectiveInheritServiceEnv()
+	effectiveSystem := meta.System
+	effectiveMounts := meta.Mounts
+	effectiveROHost := false
+	mountOwnerDir := tc.WorkDir
+	if mountOwnerDir == "" {
+		mountOwnerDir = e.baseDir
+	}
+	if inheritService {
+		effectiveSystem = tc.ServiceSystem
+		effectiveMounts = tc.ServiceMounts
+		effectiveROHost = tc.ServiceReadOnlyHostSystem
+		if tc.ServiceDir != "" {
+			mountOwnerDir = tc.ServiceDir
+		} else if tc.ServiceName != "" {
+			mountOwnerDir = filepath.Join(e.baseDir, "services", tc.ServiceName)
+		}
+	}
+
+	// 外层 runtime 与虚拟系统互斥校验
+	if effectiveSystem != "" && meta.Runtime != "" {
+		return nil, fmt.Errorf("extension %s: outer runtime %q is not visible inside virtual system %q (set inherit_service_env: false to run outside the virtual system)",
+			meta.Name, meta.Runtime, effectiveSystem)
+	}
+
+	// 若服务私有扩展继承虚拟系统，SUPD_SERVICE_DIR 自动重写为虚拟系统内 /opt/<svc>
+	hostServiceDir := tc.ServiceDir
+	if inheritService && effectiveSystem != "" && tc.ServiceName != "" {
+		tc.ServiceDir = "/opt/" + tc.ServiceName
+	}
+
+	// 加载虚拟系统配置（如有）
+	var sysCfg *config.SystemConfig
+	var sysRootFS string
+	var sysDir string
+	if effectiveSystem != "" {
+		sysDir = filepath.Join(e.baseDir, "systems", effectiveSystem)
+		sysRootFS = filepath.Join(sysDir, "rootfs")
+		info, err := os.Stat(sysRootFS)
+		if err != nil || !info.IsDir() {
+			return nil, supderr.NewServiceError(supderr.ErrSystemNotFound,
+				fmt.Sprintf("extension %s: virtual system %q rootfs not found", meta.Name, effectiveSystem))
+		}
+		loaded, err := config.LoadSystem(filepath.Join(sysDir, "system.yaml"), effectiveSystem)
+		if err != nil {
+			return nil, fmt.Errorf("extension %s: load virtual system %q: %w", meta.Name, effectiveSystem, err)
+		}
+		sysCfg = loaded
+	}
+
+	// Step 2: 构造环境变量：os.Environ()（基础）+ 虚拟系统 env + 合并层级 env + 注入的 SUPD_* 上下文变量
 	supdEnv := BuildSupdEnv(runID, meta.Name, tc)
-	envSlice := make([]string, 0, len(os.Environ())+len(mergedEnv)+len(supdEnv))
-	envSlice = append(envSlice, os.Environ()...)
+	var baseEnv []string
+	if sysCfg != nil {
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "PATH=") {
+				continue
+			}
+			baseEnv = append(baseEnv, kv)
+		}
+		hasPath := false
+		for k, v := range sysCfg.Env {
+			if k == "PATH" {
+				hasPath = true
+			}
+			baseEnv = append(baseEnv, k+"="+v)
+		}
+		if !hasPath {
+			baseEnv = append(baseEnv, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+		}
+	} else {
+		baseEnv = os.Environ()
+	}
+	envSlice := make([]string, 0, len(baseEnv)+len(mergedEnv)+len(supdEnv))
+	envSlice = append(envSlice, baseEnv...)
 	envSlice = append(envSlice, mergedEnv...)
 	envSlice = append(envSlice, supdEnv...)
 
+	// 工作目录与 entry 路径解析
+	workDir := e.baseDir
+	if tc.WorkDir != "" {
+		workDir = tc.WorkDir
+	}
+	if effectiveSystem != "" {
+		if inheritService && tc.ServiceName != "" {
+			workDir = "/opt/" + tc.ServiceName + "/extensions/" + meta.Name
+		} else {
+			workDir = "/opt/.supd-ext/" + meta.Name
+		}
+	}
+
 	// Step 3: 构造命令：<runtime 路径> entry 或 entry
-	// REQ-F-028, REQ-F-029: runtime 别名解析（三层来源：config > scan > builtin）
 	runtimePath := ""
 	if meta.Runtime != "" {
 		registry := config.BuildRegistryAt(e.baseDir, e.runtimes, e.discoveredRuntimes)
@@ -98,37 +189,90 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		}
 		runtimePath = rt.AbsPath
 	}
-	entryRoot := tc.WorkDir
-	if entryRoot == "" {
-		entryRoot = e.baseDir
-	}
-	entryPath := config.ResolvePath(entryRoot, meta.Entry)
+	entryPath := config.ResolvePath(workDir, meta.Entry)
 	command := BuildCommand(meta.Runtime, runtimePath, entryPath)
 	if len(command) == 0 {
 		return nil, fmt.Errorf("extension %s: command is empty", meta.Name)
 	}
 
-	// Step 4: 设置进程组（Setpgid: true），关闭 stdin — 由 StartProcess 处理
-	// Step 5: 设置执行身份（REQ-F-023, 2.2.13: run_as 字段语义，User/UID 模式互斥）
-	// REQ-P-005: 非 root 启动 supd 时，run_as 只能切换到当前用户（记录警告）
-	isServiceLevel := tc.ServiceName != ""
-	uid, gid, groups, warn, rerr := ResolveRunAs(meta.ToCredentialSpec(), tc.ServiceSpec, isServiceLevel)
-	if rerr != nil {
-		return nil, fmt.Errorf("extension %s: resolve run_as: %w", meta.Name, rerr)
-	}
-	if warn != "" {
-		slog.Warn(warn, "extension", meta.Name, "run_id", runID)
-	}
+	// Step 4 & 5: 执行身份解析
 	var credential *syscall.Credential
-	// 仅当目标用户不是当前用户时才设置 Credential（避免不必要的身份切换）
-	if uid != uint32(os.Getuid()) || gid != uint32(os.Getgid()) {
-		credential = BuildCredential(uid, gid, groups)
-	}
+	var isolation *nsenter.IsolationSpec
 
-	// 工作目录：优先使用 TriggerContext.WorkDir，为空时回退到 Executor.baseDir
-	workDir := e.baseDir
-	if tc.WorkDir != "" {
-		workDir = tc.WorkDir
+	if effectiveSystem != "" || len(effectiveMounts) > 0 {
+		var mountLayers [][]config.MountSpec
+		if sysCfg != nil && len(sysCfg.Mounts) > 0 {
+			sysMounts, err := config.ResolveMountSpecs(sysDir, sysCfg.Mounts)
+			if err != nil {
+				return nil, fmt.Errorf("extension %s: system %s mounts: %w", meta.Name, effectiveSystem, err)
+			}
+			mountLayers = append(mountLayers, sysMounts)
+		}
+		if effectiveSystem != "" {
+			if inheritService && tc.ServiceName != "" {
+				svcRoot := hostServiceDir
+				if svcRoot == "" {
+					svcRoot = filepath.Join(e.baseDir, "services", tc.ServiceName)
+				}
+				if absSvc, err := filepath.Abs(svcRoot); err == nil {
+					mountLayers = append(mountLayers, []config.MountSpec{{
+						Source:   absSvc,
+						Target:   "/opt/" + tc.ServiceName,
+						ReadOnly: false,
+					}})
+				}
+			} else if tc.WorkDir != "" {
+				if absExt, err := filepath.Abs(tc.WorkDir); err == nil {
+					mountLayers = append(mountLayers, []config.MountSpec{{
+						Source:   absExt,
+						Target:   "/opt/.supd-ext/" + meta.Name,
+						ReadOnly: true,
+					}})
+				}
+			}
+		}
+		if len(effectiveMounts) > 0 {
+			extMounts, err := config.ResolveMountSpecs(mountOwnerDir, effectiveMounts)
+			if err != nil {
+				return nil, fmt.Errorf("extension %s: mounts: %w", meta.Name, err)
+			}
+			mountLayers = append(mountLayers, extMounts)
+		}
+
+		spec := &nsenter.IsolationSpec{
+			RootFS:             sysRootFS,
+			ReadOnlyHostSystem: effectiveROHost,
+			Mounts:             config.MergeMounts(mountLayers...),
+			Workdir:            workDir,
+			Command:            command,
+			Env:                envSlice,
+		}
+		if sysCfg != nil {
+			spec.ReadOnlyRoot = sysCfg.ReadOnly
+			spec.InheritHostNetFiles = sysCfg.EffectiveInheritHostNetFiles()
+		}
+
+		// 延迟降权：优先使用扩展自身身份，服务级扩展为空时继承服务身份
+		credSpec := meta.ToCredentialSpec()
+		if credSpec.IsEmpty() && isServiceLevel {
+			credSpec = tc.ServiceSpec
+		}
+		if !credSpec.IsEmpty() {
+			cs := identity.CredentialSpec(credSpec)
+			spec.CredentialSpec = &cs
+		}
+		isolation = spec
+	} else {
+		uid, gid, groups, warn, rerr := ResolveRunAs(meta.ToCredentialSpec(), tc.ServiceSpec, isServiceLevel)
+		if rerr != nil {
+			return nil, fmt.Errorf("extension %s: resolve run_as: %w", meta.Name, rerr)
+		}
+		if warn != "" {
+			slog.Warn(warn, "extension", meta.Name, "run_id", runID)
+		}
+		if uid != uint32(os.Getuid()) || gid != uint32(os.Getgid()) {
+			credential = BuildCredential(uid, gid, groups)
+		}
 	}
 
 	return &execContext{
@@ -137,6 +281,7 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		command:    command,
 		credential: credential,
 		workDir:    workDir,
+		isolation:  isolation,
 	}, nil
 }
 
@@ -369,14 +514,22 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		return result, err
 	}
 
-	// Step 6: 启动进程
-	process, err := core.StartProcess(
-		fmt.Sprintf("ext:%s[%s]", meta.Name, ec.runID[:8]),
-		ec.command,
-		ec.envSlice,
-		ec.workDir,
-		ec.credential,
-	)
+	// Step 6: 启动进程（隔离或原生）
+	var process *core.Process
+	if ec.isolation != nil {
+		process, err = core.StartIsolatedProcess(
+			fmt.Sprintf("ext:%s[%s]", meta.Name, ec.runID[:8]),
+			*ec.isolation,
+		)
+	} else {
+		process, err = core.StartProcess(
+			fmt.Sprintf("ext:%s[%s]", meta.Name, ec.runID[:8]),
+			ec.command,
+			ec.envSlice,
+			ec.workDir,
+			ec.credential,
+		)
+	}
 	if err != nil {
 		result.State = TaskFailed
 		result.ExitCode = -1

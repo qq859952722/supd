@@ -424,10 +424,20 @@ func (d *Dispatcher) executeForService(ctx context.Context, serviceName string, 
 		// 让 ResolveRunAs 走全局分支继承 supd 用户。
 		// 服务级扩展的 serviceSpec 在 findMatchingExtensions 中已填充为 svcEntry.Config 的身份配置。
 		var serviceDir string
+		var serviceSystem string
+		var serviceMounts []string
+		var serviceROHost bool
 		if ext.extEntry.ServiceName != "" {
 			if req.Discovery != nil && req.Discovery.Services != nil {
-				if se, ok := req.Discovery.Services[ext.extEntry.ServiceName]; ok && se.ConfigPath != "" {
-					serviceDir = filepath.Dir(se.ConfigPath)
+				if se, ok := req.Discovery.Services[ext.extEntry.ServiceName]; ok {
+					if se.ConfigPath != "" {
+						serviceDir = filepath.Dir(se.ConfigPath)
+					}
+					if se.Config != nil {
+						serviceSystem = se.Config.System
+						serviceMounts = se.Config.Mounts
+						serviceROHost = se.Config.ReadOnlyHostSystem
+					}
 				}
 			}
 			if serviceDir == "" && d.baseDir != "" {
@@ -436,13 +446,16 @@ func (d *Dispatcher) executeForService(ctx context.Context, serviceName string, 
 		}
 
 		tc := TriggerContext{
-			EventType:        req.EventType,
-			TriggerSource:    req.EventType,
-			TriggerUser:      req.TriggerUser,
-			Phase:            req.Phase,
-			ServiceName:      svcName,
-			ServiceDir:       serviceDir,
-			ServiceSpec:      ext.serviceSpec,
+			EventType:                 req.EventType,
+			TriggerSource:             req.EventType,
+			TriggerUser:               req.TriggerUser,
+			Phase:                     req.Phase,
+			ServiceName:               svcName,
+			ServiceDir:                serviceDir,
+			ServiceSystem:             serviceSystem,
+			ServiceMounts:             serviceMounts,
+			ServiceReadOnlyHostSystem: serviceROHost,
+			ServiceSpec:               ext.serviceSpec,
 			ServicePID:       req.ServicePID,
 			ServiceExitCode:  req.ServiceExitCode,
 			ServiceSignal:    req.ServiceSignal,

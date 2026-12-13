@@ -151,6 +151,24 @@ func ValidateExtension(meta *ExtensionMeta) error {
 		return err
 	}
 
+	// 虚拟系统与挂载校验
+	if meta.System != "" {
+		if !serviceNameRegex.MatchString(meta.System) {
+			return fmt.Errorf("system: invalid value %q, must match ^[a-z][a-z0-9-]*$", meta.System)
+		}
+		if meta.Runtime != "" {
+			return fmt.Errorf("system and runtime are mutually exclusive: outer runtime %q is not visible inside virtual system %q", meta.Runtime, meta.System)
+		}
+	}
+	if len(meta.Mounts) > 0 {
+		if _, err := ValidateMountList("mounts", meta.Mounts); err != nil {
+			return err
+		}
+	}
+	if meta.InheritServiceEnv != nil && *meta.InheritServiceEnv && (meta.System != "" || len(meta.Mounts) > 0) {
+		return fmt.Errorf("inherit_service_env: true cannot be combined with explicit system or mounts (set inherit_service_env: false to override)")
+	}
+
 	// 身份字段互斥校验：run_as（User 模式）与 run_as_uid（UID 模式）不能同时指定
 	// §2.2.13: User 模式通过用户名查找，UID 模式直接用数字，同时指定会产生歧义
 	if meta.RunAs != "" && meta.RunAsUID != 0 {
@@ -173,6 +191,25 @@ func ValidateExtension(meta *ExtensionMeta) error {
 		}
 	}
 
+	return nil
+}
+
+// ValidateExtensionForScope 根据扩展所属层级（全局 / 服务私有）补充校验。
+// - 全局扩展禁止显式设置 inherit_service_env: true
+// - 服务私有扩展若配置了独立 system 或 mounts，必须显式设置 inherit_service_env: false
+func ValidateExtensionForScope(meta *ExtensionMeta, isServiceLevel bool) error {
+	if meta == nil {
+		return nil
+	}
+	if !isServiceLevel {
+		if meta.InheritServiceEnv != nil && *meta.InheritServiceEnv {
+			return fmt.Errorf("inherit_service_env: true is only valid for service-level extensions")
+		}
+		return nil
+	}
+	if (meta.System != "" || len(meta.Mounts) > 0) && (meta.InheritServiceEnv == nil || *meta.InheritServiceEnv) {
+		return fmt.Errorf("service-level extension with explicit system or mounts must set inherit_service_env: false")
+	}
 	return nil
 }
 

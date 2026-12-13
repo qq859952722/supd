@@ -661,6 +661,13 @@ func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
 			resp["error_details"] = errDetails
 			slog.Warn("service import triggered reload with scan errors", "name", name, "errors", errCount)
 		}
+		if svc, ok := newDiscovery.Services[name]; ok && svc.Config != nil && svc.Config.System != "" {
+			if _, sysExists := newDiscovery.Systems[svc.Config.System]; !sysExists {
+				resp["warnings"] = []string{
+					fmt.Sprintf("虚拟系统 %q 在当前工作区不存在，请通过 supd sys import 导入或在服务配置中改绑", svc.Config.System),
+				}
+			}
+		}
 	} else {
 		slog.Warn("service import reload skipped: watch provider not configured", "name", name)
 	}

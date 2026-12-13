@@ -165,14 +165,51 @@ func validateServicesAndExtensions(workDir string, result *ValidateResult) int {
 func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, result *ValidateResult) int {
 	count := 0
 
+	// systems/*/system.yaml（虚拟系统）
+	validSystems := make(map[string]string) // name -> rootfsPath
+	sysConfigs, _ := filepath.Glob(filepath.Join(workDir, "systems", "*", "system.yaml"))
+	for _, sysPath := range sysConfigs {
+		sysDir := filepath.Dir(sysPath)
+		sysName := filepath.Base(sysDir)
+		rootfsPath := filepath.Join(sysDir, "rootfs")
+		sc, err := config.LoadSystem(sysPath, sysName)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", sysPath, err))
+			continue
+		}
+		if info, serr := os.Stat(rootfsPath); serr != nil || !info.IsDir() {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing rootfs directory at %s", sysPath, rootfsPath))
+			continue
+		}
+		warnSingleFileRWMounts(sysPath, sysDir, sc.Mounts, result)
+		validSystems[sysName] = rootfsPath
+		count++
+	}
+
 	// services/*/service.yaml
 	serviceConfigs, _ := filepath.Glob(filepath.Join(workDir, "services", "*", "service.yaml"))
+	serviceMap := make(map[string]*config.ServiceConfig)
 	for _, svcPath := range serviceConfigs {
-		if _, err := config.LoadService(svcPath); err != nil {
+		svcDir := filepath.Dir(svcPath)
+		sc, err := config.LoadService(svcPath)
+		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", svcPath, err))
-		} else {
-			count++
+			continue
 		}
+		serviceMap[sc.Name] = sc
+		warnSingleFileRWMounts(svcPath, svcDir, sc.Mounts, result)
+		if sc.System != "" {
+			rootfsPath, ok := validSystems[sc.System]
+			if !ok {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: referenced virtual system %q not found in systems/", svcPath, sc.System))
+			} else {
+				optConflict := filepath.Join(rootfsPath, "opt", sc.Name)
+				if entries, rerr := os.ReadDir(optConflict); rerr == nil && len(entries) > 0 {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("%s: virtual system %q already has non-empty /opt/%s; default service mount will shadow it", svcPath, sc.System, sc.Name))
+				}
+			}
+		}
+		count++
 	}
 
 	// extension_dirs/*/meta.yaml（全局扩展）
@@ -187,25 +224,67 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 				continue
 			}
 			seen[metaPath] = struct{}{}
-			if _, err := config.LoadExtension(metaPath); err != nil {
+			meta, err := config.LoadExtension(metaPath)
+			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
-			} else {
-				count++
+				continue
 			}
+			if err := config.ValidateExtensionForScope(meta, false); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
+				continue
+			}
+			if meta.System != "" {
+				if _, ok := validSystems[meta.System]; !ok {
+					result.Errors = append(result.Errors, fmt.Sprintf("%s: referenced virtual system %q not found in systems/", metaPath, meta.System))
+				}
+			}
+			warnSingleFileRWMounts(metaPath, filepath.Dir(metaPath), meta.Mounts, result)
+			count++
 		}
 	}
 
 	// services/*/extensions/*/meta.yaml（服务级扩展）
 	svcExtConfigs, _ := filepath.Glob(filepath.Join(workDir, "services", "*", "extensions", "*", "meta.yaml"))
 	for _, metaPath := range svcExtConfigs {
-		if _, err := config.LoadExtension(metaPath); err != nil {
+		meta, err := config.LoadExtension(metaPath)
+		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
-		} else {
-			count++
+			continue
 		}
+		if err := config.ValidateExtensionForScope(meta, true); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
+			continue
+		}
+		svcName := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(metaPath))))
+		effectiveSys := meta.System
+		if meta.EffectiveInheritServiceEnv() {
+			if svcCfg, ok := serviceMap[svcName]; ok {
+				effectiveSys = svcCfg.System
+			}
+		}
+		if effectiveSys != "" && meta.Runtime != "" {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: extension runs inside virtual system %q and cannot use outer runtime %q (set inherit_service_env: false if outer runtime is needed)", metaPath, effectiveSys, meta.Runtime))
+		}
+		warnSingleFileRWMounts(metaPath, filepath.Dir(metaPath), meta.Mounts, result)
+		count++
 	}
 
 	return count
+}
+
+func warnSingleFileRWMounts(cfgPath, ownerDir string, rawMounts []string, result *ValidateResult) {
+	specs, err := config.ResolveMountSpecs(ownerDir, rawMounts)
+	if err != nil {
+		return
+	}
+	for _, m := range specs {
+		if m.ReadOnly {
+			continue
+		}
+		if info, err := os.Stat(m.Source); err == nil && info.Mode().IsRegular() {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: mount %s -> %s is a writable single-file bind mount; atomic rename() may fail with EBUSY, consider mounting the parent directory instead", cfgPath, m.Source, m.Target))
+		}
+	}
 }
 
 // validateSettingsV2 校验 settings 块

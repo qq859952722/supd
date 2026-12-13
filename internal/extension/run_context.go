@@ -22,6 +22,12 @@ type TriggerContext struct {
 	ServiceName string
 	// ServiceDir 服务目录绝对路径（服务级扩展时注入为 SUPD_SERVICE_DIR）
 	ServiceDir string
+	// ServiceSystem 所属服务的虚拟系统名（供服务级扩展 inherit_service_env 继承）
+	ServiceSystem string
+	// ServiceMounts 所属服务的私有挂载列表（供服务级扩展 inherit_service_env 继承）
+	ServiceMounts []string
+	// ServiceReadOnlyHostSystem 所属服务的 readonly_host_system 开关
+	ServiceReadOnlyHostSystem bool
 	// ServiceSpec 服务级扩展触发时，对应服务的身份配置（user/group 或 uid/gid/groups）
 	// REQ-F-023, 2.2.13: 服务级扩展默认 run_as = 服务的身份配置
 	// 全局扩展此字段为空 → ResolveRunAs 回退到 supd 启动用户

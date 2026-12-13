@@ -336,6 +336,13 @@ func shouldSkipDir(baseDir, path string) bool {
 	case "data", "bin", "logs", "history", "cache", "tmp", "temp", "run":
 		return true
 	}
+	// 严格跳过 systems/<name>/rootfs 整个子树，防止数千个发行版目录耗尽 inotify watch
+	if rel, err := filepath.Rel(baseDir, path); err == nil {
+		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) >= 3 && parts[0] == "systems" && parts[2] == "rootfs" {
+			return true
+		}
+	}
 	return false
 }
 
@@ -377,12 +384,16 @@ func shouldWatchDir(baseDir, path string) bool {
 		return false
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
-	// 容器目录监控（捕获新服务/扩展/runtime 创建）
+	// 容器目录监控（捕获新服务/扩展/runtime/虚拟系统创建）
 	if len(parts) == 1 {
 		switch parts[0] {
-		case "env", "services", "extensions", "runtimes":
+		case "env", "services", "extensions", "runtimes", "systems":
 			return true
 		}
+	}
+	// systems/<name>/ 监控（system.yaml；rootfs/ 已由 shouldSkipDir 彻底跳过）
+	if len(parts) == 2 && parts[0] == "systems" {
+		return true
 	}
 	// services/<name>/ 监控（service.yaml, env.yaml）
 	if len(parts) == 2 && parts[0] == "services" {

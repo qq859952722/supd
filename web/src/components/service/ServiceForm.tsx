@@ -11,7 +11,9 @@ import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { Button } from '@/components/ui/Button'
 import { IconPicker } from '@/components/common/IconPicker'
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { MountListEditor, parseMountString } from '@/components/common/MountListEditor'
+import { ChevronDown, ChevronRight, HardDrive, FolderTree, ArrowRight, Info } from 'lucide-react'
+import type { VirtualSystemsResponse } from '@/types/system'
 
 // ===== 类型定义（对应 service.yaml 结构，REQ-2.3.2）=====
 
@@ -60,6 +62,9 @@ export interface ServiceConfig {
   autostart?: boolean
   command: string[]
   runtime?: string
+  system?: string
+  readonly_host_system?: boolean
+  mounts?: string[]
   user?: string
   group?: string
   uid?: number // UID 模式：直接指定 uid（与 user 互斥）
@@ -127,6 +132,12 @@ export function serializeServiceConfig(config: ServiceConfig): string {
   }
 
   if (config.runtime) lines.push(`runtime: ${yamlStr(config.runtime)}`)
+  if (config.system) lines.push(`system: ${yamlStr(config.system)}`)
+  if (config.readonly_host_system) lines.push('readonly_host_system: true')
+  if (config.mounts?.length) {
+    lines.push('mounts:')
+    for (const m of config.mounts) lines.push(`  - ${yamlStr(m)}`)
+  }
   if (config.user) lines.push(`user: ${yamlStr(config.user)}`)
   if (config.group) lines.push(`group: ${yamlStr(config.group)}`)
   if (config.uid) lines.push(`uid: ${config.uid}`)
@@ -316,6 +327,9 @@ interface FormState {
   command: string
   workdir: string
   runtime: string
+  system: string
+  readonlyHostSystem: boolean
+  mounts: string[]
   autostart: boolean
   identityMode: 'user' | 'uid'
   user: string
@@ -363,6 +377,9 @@ function defaultFormState(): FormState {
     command: '',
     workdir: '',
     runtime: '',
+    system: '',
+    readonlyHostSystem: false,
+    mounts: [],
     autostart: true,
     identityMode: 'user',
     user: '',
@@ -406,9 +423,12 @@ function formStateFromConfig(config?: Partial<ServiceConfig>): FormState {
     description: config.description ?? '',
     icon: config.icon ?? 'box',
     tags: config.tags?.join(', ') ?? '',
-    command: config.command?.join(' ') ?? '',
+    command: Array.isArray(config.command) ? formatCommandWords(config.command) : String(config.command ?? ''),
     workdir: config.workdir ?? '',
     runtime: config.runtime ?? '',
+    system: config.system ?? '',
+    readonlyHostSystem: Boolean(config.readonly_host_system),
+    mounts: Array.isArray(config.mounts) ? [...config.mounts] : [],
     autostart: config.autostart ?? true,
     identityMode: config.uid ? 'uid' : 'user',
     user: config.user ?? '',
@@ -422,7 +442,9 @@ function formStateFromConfig(config?: Partial<ServiceConfig>): FormState {
     readinessPort: config.readiness?.port?.toString() ?? '80',
     readinessUrl: config.readiness?.url ?? '',
     readinessExpectedStatus: config.readiness?.expected_status?.toString() ?? '200',
-    readinessCheck: config.readiness?.check?.join(' ') ?? '',
+    readinessCheck: Array.isArray(config.readiness?.check)
+      ? formatCommandWords(config.readiness.check)
+      : String(config.readiness?.check ?? ''),
     readinessInterval: config.readiness?.interval_seconds?.toString() ?? '1',
     readinessTimeout: config.readiness?.timeout_seconds?.toString() ?? '5',
     restartPolicy: config.restart?.policy ?? 'default',
@@ -492,11 +514,57 @@ const serviceFormSchema = z.object({
 
 type FormErrors = Partial<Record<keyof FormState, string>>
 
+/** 按 POSIX shell-word 规则拆分命令行字符串（保留引号内的空格参数，与后端 config.ParseCommandString 对齐） */
+function parseCommandWords(input: string): string[] {
+  const args: string[] = []
+  let cur = ''
+  let inToken = false
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+  for (const ch of input) {
+    if (escaped) {
+      if (inDouble && ch !== '"' && ch !== '\\' && ch !== '$' && ch !== '`') cur += '\\'
+      cur += ch
+      escaped = false
+      inToken = true
+      continue
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      else cur += ch
+      continue
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false
+      else if (ch === '\\') escaped = true
+      else cur += ch
+      continue
+    }
+    if (ch === '\\') { escaped = true; inToken = true }
+    else if (ch === "'") { inSingle = true; inToken = true }
+    else if (ch === '"') { inDouble = true; inToken = true }
+    else if (/\s/.test(ch)) {
+      if (inToken) { args.push(cur); cur = ''; inToken = false }
+    } else { cur += ch; inToken = true }
+  }
+  if (inToken) args.push(cur)
+  return args
+}
+
+/** 将命令参数数组格式化回表单单行字符串（含空格的参数自动加双引号） */
+function formatCommandWords(args?: string[]): string {
+  if (!args || args.length === 0) return ''
+  return args
+    .map((a) => (/[\s"'\\]/.test(a) ? `"${a.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : a))
+    .join(' ')
+}
+
 /** 将表单状态转为 ServiceConfig */
 function buildConfig(form: FormState): ServiceConfig {
   const config: ServiceConfig = {
     name: form.name.trim(),
-    command: form.command.trim().split(/\s+/).filter(Boolean),
+    command: parseCommandWords(form.command.trim()),
   }
 
   if (form.version.trim()) config.version = form.version.trim()
@@ -504,7 +572,14 @@ function buildConfig(form: FormState): ServiceConfig {
   if (form.icon) config.icon = form.icon
   config.autostart = form.autostart
   if (form.workdir.trim()) config.workdir = form.workdir.trim()
-  if (form.runtime.trim()) config.runtime = form.runtime.trim()
+  if (form.system.trim()) {
+    config.system = form.system.trim()
+  } else {
+    if (form.runtime.trim()) config.runtime = form.runtime.trim()
+    if (form.readonlyHostSystem) config.readonly_host_system = true
+  }
+  const cleanMounts = form.mounts.map((m) => m.trim()).filter(Boolean)
+  if (cleanMounts.length) config.mounts = cleanMounts
   // §2.2.13: User 模式（user/group）与 UID 模式（uid/gid/groups）互斥，由 identityMode 决定
   if (form.identityMode === 'uid') {
     const uid = toInt(form.uid)
@@ -540,7 +615,7 @@ function buildConfig(form: FormState): ServiceConfig {
       if (status !== undefined) r.expected_status = status
     }
     if (form.readinessType === 'script' && form.readinessCheck.trim()) {
-      r.check = form.readinessCheck.trim().split(/\s+/).filter(Boolean)
+      r.check = parseCommandWords(form.readinessCheck.trim())
     }
     const interval = toInt(form.readinessInterval)
     if (interval !== undefined) r.interval_seconds = interval
@@ -696,6 +771,63 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
     queryKey: ['runtimes'],
     queryFn: () => apiGet<{ runtimes: Array<{ alias: string; available: boolean }> }>('/api/runtimes'),
   })
+  // 虚拟系统列表从 /api/systems 动态获取
+  const { data: systemsData } = useQuery({
+    queryKey: ['virtual-systems'],
+    queryFn: () => apiGet<VirtualSystemsResponse>('/api/systems'),
+  })
+
+  const selectedSystemItem = useMemo(
+    () => (systemsData?.systems ?? []).find((s) => s.name === form.system),
+    [systemsData, form.system],
+  )
+
+  const systemOptions = useMemo(() => {
+    const opts = [{ value: '', label: '不使用（原生直跑）' }]
+    const seen = new Set<string>()
+    for (const s of systemsData?.systems ?? []) {
+      seen.add(s.name)
+      const osTag = s.os_name ? ` [${s.os_name}]` : ''
+      const desc = s.description ? ` — ${s.description}` : ''
+      opts.push({
+        value: s.name,
+        label: `${s.name}${osTag}${desc}`,
+      })
+    }
+    if (form.system && !seen.has(form.system)) {
+      opts.push({ value: form.system, label: `${form.system}（未导入）` })
+    }
+    return opts
+  }, [systemsData, form.system])
+
+  // 计算最终生效的叠加挂载视图（系统层 < 自动默认 /opt/<svc> < 服务层）
+  const effectiveMountsPreview = useMemo(() => {
+    const svcName = form.name.trim() || '<service>'
+    type LayerMount = {
+      source: string
+      target: string
+      readOnly: boolean
+      layer: '系统层' | '自动默认' | '服务层'
+    }
+    const order: string[] = []
+    const byTarget = new Map<string, LayerMount>()
+
+    const upsert = (raw: string, layer: LayerMount['layer']) => {
+      const parsed = parseMountString(raw)
+      if (!parsed.source || !parsed.target) return
+      if (!byTarget.has(parsed.target)) order.push(parsed.target)
+      byTarget.set(parsed.target, { ...parsed, layer })
+    }
+
+    if (form.system) {
+      for (const m of selectedSystemItem?.mounts ?? []) upsert(m, '系统层')
+      upsert(`services/${svcName}:/opt/${svcName}:rw`, '自动默认')
+    }
+    for (const m of form.mounts) {
+      if (m.trim()) upsert(m, '服务层')
+    }
+    return order.map((t) => byTarget.get(t)!).filter(Boolean)
+  }, [form.system, form.name, form.mounts, selectedSystemItem])
   const runtimeOptions = useMemo(() => {
     const opts = [{ value: '', label: '无（直接执行）' }]
     const seen = new Set<string>()
@@ -895,6 +1027,140 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
           onChange={(v) => set('autostart', v)}
           label="开机自启（autostart）"
         />
+      </CollapsibleSection>
+
+      {/* 独立区块 1：虚拟系统（system） */}
+      <CollapsibleSection title="虚拟系统（system）" defaultOpen={Boolean(form.system)}>
+        <Field
+          label="绑定虚拟系统"
+          hint="将服务切入独立的持久化 Linux 用户态根文件系统运行（如 Debian/Ubuntu）；留空表示原生直跑"
+        >
+          <Select
+            options={systemOptions}
+            value={form.system}
+            onChange={(e) => {
+              const v = e.target.value
+              set('system', v)
+              if (v) {
+                set('runtime', '')
+                set('readonlyHostSystem', false)
+              }
+            }}
+          />
+        </Field>
+
+        {form.system && (
+          <div className="rounded-lg border border-[var(--color-brand-primary)]/30 bg-[var(--color-brand-primary)]/5 p-3 space-y-1.5 text-xs">
+            <div className="flex items-center gap-2 font-medium text-[var(--color-text-primary)]">
+              <HardDrive className="h-3.5 w-3.5 text-[var(--color-brand-primary)]" />
+              <span>已绑定虚拟系统：{form.system}</span>
+              {selectedSystemItem?.os_name && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--color-surface-primary)] text-[var(--color-text-secondary)] font-normal">
+                  {selectedSystemItem.os_name}
+                </span>
+              )}
+              {selectedSystemItem?.readonly && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-normal">
+                  只读根文件系统
+                </span>
+              )}
+            </div>
+            <p className="text-[var(--color-text-secondary)]">
+              服务目录 <code className="font-mono">services/{form.name.trim() || '<svc>'}</code> 将自动挂载到虚拟系统内{' '}
+              <code className="font-mono">/opt/{form.name.trim() || '<svc>'}</code>，默认工作目录自动指向该路径；外层{' '}
+              <code className="font-mono">runtime</code> 已自动停用（互斥）。
+            </p>
+            {(selectedSystemItem?.mounts?.length ?? 0) > 0 && (
+              <p className="text-[var(--color-text-tertiary)]">
+                将自动继承该虚拟系统的 {selectedSystemItem!.mounts.length} 条系统级共享挂载（可在下方「虚拟路径」中按目标路径覆盖）。
+              </p>
+            )}
+          </div>
+        )}
+      </CollapsibleSection>
+
+      {/* 独立区块 2：虚拟路径（mounts） */}
+      <CollapsibleSection title="虚拟路径（mounts）" defaultOpen={form.mounts.length > 0 || form.readonlyHostSystem}>
+        {!form.system && (
+          <div className="rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)]/50 p-3">
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.readonlyHostSystem}
+                onChange={(e) => set('readonlyHostSystem', e.target.checked)}
+                className="mt-0.5"
+              />
+              <div>
+                <p className="text-sm font-medium text-[var(--color-text-primary)]">
+                  只读保护外层系统目录（readonly_host_system）
+                </p>
+                <p className="text-xs text-[var(--color-text-tertiary)] mt-0.5">
+                  仅在未绑定虚拟系统且配置了虚拟路径时生效：将外层容器的 /usr、/etc、/opt 等目录以只读挂载，防止服务写入临时镜像层。
+                </p>
+              </div>
+            </label>
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5 text-xs text-[var(--color-text-tertiary)]">
+            <Info className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              独立于虚拟系统生效，也可叠加在虚拟系统之上，将程序硬编码路径重定向到持久化目录或 NAS 存储。
+            </span>
+          </div>
+          <MountListEditor
+            value={form.mounts}
+            onChange={(next) => set('mounts', next)}
+            scope="service"
+            serviceName={form.name.trim() || undefined}
+          />
+        </div>
+
+        {effectiveMountsPreview.length > 0 && (
+          <div className="rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)]/60 p-3 space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--color-text-secondary)]">
+              <FolderTree className="h-3.5 w-3.5 text-[var(--color-brand-primary)]" />
+              <span>最终生效挂载视图（按叠加顺序：系统层 &lt; 自动默认 &lt; 服务层）</span>
+            </div>
+            <div className="space-y-1.5">
+              {effectiveMountsPreview.map((item) => (
+                <div
+                  key={item.target}
+                  className="flex items-center justify-between gap-2 rounded bg-[var(--color-surface-primary)] px-2.5 py-1.5 text-xs font-mono border border-[var(--color-border-primary)]/60"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0 truncate">
+                    <span className="truncate text-[var(--color-text-secondary)]">{item.source}</span>
+                    <ArrowRight className="h-3 w-3 shrink-0 text-[var(--color-text-tertiary)]" />
+                    <span className="truncate font-semibold text-[var(--color-text-primary)]">{item.target}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[11px] font-sans ${
+                        item.readOnly
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                          : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {item.readOnly ? '只读 RO' : '读写 RW'}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[11px] font-sans ${
+                        item.layer === '服务层'
+                          ? 'bg-[var(--color-brand-primary)]/15 text-[var(--color-brand-primary)]'
+                          : item.layer === '自动默认'
+                            ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                            : 'bg-[var(--color-surface-secondary)] text-[var(--color-text-tertiary)]'
+                      }`}
+                    >
+                      {item.layer}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </CollapsibleSection>
 
       {/* 就绪检查 */}

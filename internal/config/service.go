@@ -14,10 +14,13 @@ type ServiceConfig struct {
 	Version     string   `yaml:"version"`
 	Description string   `yaml:"description"`
 	Icon        string   `yaml:"icon"`
-	Autostart   *bool    `yaml:"autostart"` // pointer to distinguish unset from false
-	Command     []string `yaml:"command"`
-	Runtime     string   `yaml:"runtime"`
-	User        string   `yaml:"user"`
+	Autostart          *bool       `yaml:"autostart"` // pointer to distinguish unset from false
+	Command            CommandArgs `yaml:"command"`
+	Runtime            string      `yaml:"runtime"`
+	System             string      `yaml:"system"`
+	ReadOnlyHostSystem bool        `yaml:"readonly_host_system"`
+	Mounts             []string    `yaml:"mounts"`
+	User               string      `yaml:"user"`
 	Group       string   `yaml:"group"`
 	UID         int      `yaml:"uid"`    // UID 模式：直接指定 uid（与 user 互斥）
 	GID         int      `yaml:"gid"`    // UID 模式：直接指定 gid（0 表示 = uid）
@@ -41,8 +44,8 @@ type ReadinessConfig struct {
 	Fd              int      `yaml:"fd"`               // type=fd_notify
 	Port            int      `yaml:"port"`             // type=tcp_check
 	URL             string   `yaml:"url"`              // type=http_check
-	ExpectedStatus  int      `yaml:"expected_status"`  // type=http_check, 默认 200
-	Check           []string `yaml:"check"`            // type=script
+	ExpectedStatus  int         `yaml:"expected_status"` // type=http_check, 默认 200
+	Check           CommandArgs `yaml:"check"`           // type=script
 	IntervalSeconds int      `yaml:"interval_seconds"` // 默认 1
 	TimeoutSeconds  int      `yaml:"timeout_seconds"`  // 默认 5
 }

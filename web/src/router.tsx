@@ -16,6 +16,7 @@ import SettingsPage from '@/pages/Settings'
 
 const OperationsPage = lazy(() => import('@/pages/Operations'))
 const NotificationsPage = lazy(() => import('@/pages/Notifications'))
+const SystemsPage = lazy(() => import('@/pages/Systems'))
 
 // 懒加载页面兜底
 function PageLoading() {
@@ -48,6 +49,10 @@ export const router = createBrowserRouter([
       {
         path: 'extensions/:name',
         element: <ExtensionDetailPage />,
+      },
+      {
+        path: 'systems',
+        element: <Suspense fallback={<PageLoading />}><SystemsPage /></Suspense>,
       },
       {
         path: 'cron',

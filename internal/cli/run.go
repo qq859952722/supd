@@ -255,6 +255,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 	apiServer.SetOperationProvider(api.NewCoreOperationProvider(opRegistry, opRunner, dbStore))
 	// 节点 08-3：注入通知中心 Provider（store 最小面，含 changes epoch/seq）。
 	apiServer.SetNotificationProvider(api.NewCoreNotificationProvider(dbStore))
+	// 虚拟系统管理 Provider（仅元数据与生命周期，不暴露命令执行接口）
+	apiServer.SetVirtualSystemProvider(&api.CoreVirtualSystemProvider{
+		BaseDir:   dir,
+		Discovery: result.Discovery,
+	})
 
 	// REQ-F-028: 设置 runtime 别名解析所需的三层来源
 	executor.SetRuntimes(cfg.Runtimes, result.Discovery.Runtimes)

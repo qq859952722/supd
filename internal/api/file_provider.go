@@ -324,6 +324,16 @@ func strictValidateByFileName(path string, content []byte) error {
 		}
 		config.SetDefaults(&cfg)
 		return config.ValidateConfig(&cfg)
+	case "system.yaml":
+		var sc config.SystemConfig
+		if err := config.StrictUnmarshal(content, &sc, config.DefaultSafeYAMLOptions); err != nil {
+			return err
+		}
+		expectedName := filepath.Base(filepath.Dir(path))
+		if expectedName == "." || expectedName == string(filepath.Separator) || expectedName == "systems" {
+			expectedName = ""
+		}
+		return config.ValidateSystem(&sc, expectedName)
 	}
 	return nil
 }

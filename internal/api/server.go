@@ -39,9 +39,10 @@ type Server struct {
 	logProvider          LogProvider
 	watchProvider        WatchProvider
 	serviceHistoryGetter ServiceHistoryGetter
-	operationProvider    OperationProvider
-	notificationProvider NotificationProvider
-	eventRing            *EventRingBuffer
+	operationProvider     OperationProvider
+	notificationProvider  NotificationProvider
+	virtualSystemProvider VirtualSystemProvider
+	eventRing             *EventRingBuffer
 	longPollLimiter      *LongPollLimiter
 	pathValidator        *PathValidator
 	draining             atomic.Bool
@@ -199,6 +200,14 @@ func (s *Server) UpdateDiscovery(d *watch.DiscoveryResult) {
 	if p, ok := s.watchProvider.(*CoreWatchProvider); ok {
 		p.SetDiscovery(d)
 	}
+	if p, ok := s.virtualSystemProvider.(*CoreVirtualSystemProvider); ok {
+		p.SetDiscovery(d)
+	}
+}
+
+// SetVirtualSystemProvider 注入虚拟系统管理 Provider。
+func (s *Server) SetVirtualSystemProvider(p VirtualSystemProvider) {
+	s.virtualSystemProvider = p
 }
 
 // setupRoutes 注册所有 API 路由。
@@ -350,6 +359,18 @@ func (s *Server) setupRoutes() {
 
 			r.Route("/{name}", func(r chi.Router) {
 				r.Delete("/", s.handleDeleteRuntime)
+			})
+		})
+
+		// 虚拟系统管理（仅元数据与生命周期，不暴露命令执行接口）
+		r.Route("/systems", func(r chi.Router) {
+			r.Get("/", s.handleListVirtualSystems)        // GET  /api/systems
+			r.Post("/import", s.handleImportVirtualSystem) // POST /api/systems/import
+			r.Route("/{name}", func(r chi.Router) {
+				r.Get("/", s.handleGetVirtualSystem)          // GET    /api/systems/{name}
+				r.Put("/", s.handleUpdateVirtualSystem)       // PUT    /api/systems/{name}
+				r.Post("/clone", s.handleCloneVirtualSystem)  // POST   /api/systems/{name}/clone
+				r.Delete("/", s.handleDeleteVirtualSystem)    // DELETE /api/systems/{name}
 			})
 		})
 
