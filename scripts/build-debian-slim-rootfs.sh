@@ -34,7 +34,7 @@ PACKAGES=(
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   echo ">>> 使用 Docker (debian:bookworm-slim, linux/${ARCH}) 构建 RootFS..."
   CID="$(docker create --platform "linux/${ARCH}" debian:bookworm-slim /bin/sh -c "
-    set -euo pipefail
+    set -eu
     export DEBIAN_FRONTEND=noninteractive
 
     # 先通过官方源/清华 HTTP 源安装 ca-certificates，再切换为 HTTPS 清华 TUNA 源
