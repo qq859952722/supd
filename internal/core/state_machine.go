@@ -1,6 +1,9 @@
 package core
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // StateEvent 状态转移事件类型
 type StateEvent string
@@ -87,13 +90,15 @@ type requestKind int
 const (
 	reqTransition requestKind = iota
 	reqSubscribe
+	reqReset
 )
 
 type smRequest struct {
-	kind   requestKind
-	event  StateEvent
-	result chan transitionResp
-	subCh  chan StateTransition
+	kind       requestKind
+	event      StateEvent
+	resetState ServiceState
+	result     chan transitionResp
+	subCh      chan StateTransition
 }
 
 type transitionResp struct {
@@ -108,6 +113,8 @@ type StateMachine struct {
 	stateVal  atomic.Value   // 当前状态，atomic访问
 	reqCh     chan smRequest // 请求channel
 	done      chan struct{}  // 关闭信号
+	closeOnce sync.Once      // B-EX-001 修复：防止重复 Close panic
+	metaMu    sync.RWMutex   // 保护 name 与 publisher 并发读写
 	name      string         // 服务名，用于事件发布
 	publisher EventPublisher // 事件发布器，可为nil
 }
@@ -125,13 +132,23 @@ func NewStateMachine() *StateMachine {
 
 // SetName 设置服务名，用于事件发布
 func (sm *StateMachine) SetName(name string) {
+	sm.metaMu.Lock()
 	sm.name = name
+	sm.metaMu.Unlock()
 }
 
 // SetPublisher 设置事件发布器
 // REQ-2.9.7: 状态转移时发布service_state事件
 func (sm *StateMachine) SetPublisher(publisher EventPublisher) {
+	sm.metaMu.Lock()
 	sm.publisher = publisher
+	sm.metaMu.Unlock()
+}
+
+func (sm *StateMachine) getMeta() (string, EventPublisher) {
+	sm.metaMu.RLock()
+	defer sm.metaMu.RUnlock()
+	return sm.name, sm.publisher
 }
 
 // Current 返回当前状态
@@ -139,18 +156,18 @@ func (sm *StateMachine) Current() ServiceState {
 	return sm.stateVal.Load().(ServiceState)
 }
 
-// ResetTo 重置状态到指定值（管理操作，绕过转移规则）
+// ResetTo 重置状态到指定值（管理操作，绕过转移规则但通过 reqCh 串行执行避免与 Transition 竞态）
 // 用于 clear-failed 等管理操作，仅在 failed/down 等终态使用
 func (sm *StateMachine) ResetTo(state ServiceState) {
-	old := sm.stateVal.Load().(ServiceState)
-	sm.stateVal.Store(state)
-	if sm.publisher != nil {
-		sm.publisher.Publish("service_state", map[string]any{
-			"service":   sm.name,
-			"old_state": string(old),
-			"new_state": string(state),
-			"event":     "admin_reset",
-		})
+	result := make(chan transitionResp, 1)
+	select {
+	case sm.reqCh <- smRequest{kind: reqReset, resetState: state, result: result}:
+		select {
+		case <-result:
+		case <-sm.done:
+		}
+	case <-sm.done:
+		sm.stateVal.Store(state)
 	}
 }
 
@@ -183,9 +200,11 @@ func (sm *StateMachine) Subscribe() <-chan StateTransition {
 	}
 }
 
-// Close 关闭状态机，停止后台goroutine
+// Close 关闭状态机，停止后台goroutine（幂等）
 func (sm *StateMachine) Close() {
-	close(sm.done)
+	sm.closeOnce.Do(func() {
+		close(sm.done)
+	})
 }
 
 // run 事件处理循环，所有状态变更在此goroutine中串行执行，保证原子性
@@ -202,6 +221,28 @@ func (sm *StateMachine) run() {
 			switch req.kind {
 			case reqSubscribe:
 				subscribers = append(subscribers, req.subCh)
+			case reqReset:
+				old := sm.stateVal.Load().(ServiceState)
+				sm.stateVal.Store(req.resetState)
+				t := StateTransition{From: old, To: req.resetState, Event: StateEvent("admin_reset")}
+				for _, ch := range subscribers {
+					select {
+					case ch <- t:
+					default:
+					}
+				}
+				name, pub := sm.getMeta()
+				if pub != nil {
+					pub.Publish("service_state", map[string]any{
+						"service":   name,
+						"old_state": string(old),
+						"new_state": string(req.resetState),
+						"event":     "admin_reset",
+					})
+				}
+				if req.result != nil {
+					req.result <- transitionResp{newState: req.resetState, ok: true}
+				}
 			case reqTransition:
 				current := sm.stateVal.Load().(ServiceState)
 				key := transitionKey{from: current, event: req.event}
@@ -217,22 +258,23 @@ func (sm *StateMachine) run() {
 						}
 					}
 					// REQ-2.9.7: 状态转移成功时发布service_state事件
-					if sm.publisher != nil {
-						sm.publisher.Publish("service_state", map[string]any{
-							"service":   sm.name,
+					name, pub := sm.getMeta()
+					if pub != nil {
+						pub.Publish("service_state", map[string]any{
+							"service":   name,
 							"old_state": string(current),
 							"new_state": string(newState),
 							"event":     string(req.event),
 						})
 						// P-03-001 修复：补充 service_ready/service_failed 事件
 						if newState == StateReady {
-							sm.publisher.Publish("service_ready", map[string]any{
-								"service":   sm.name,
+							pub.Publish("service_ready", map[string]any{
+								"service":   name,
 								"old_state": string(current),
 							})
 						} else if newState == StateFailed {
-							sm.publisher.Publish("service_failed", map[string]any{
-								"service":   sm.name,
+							pub.Publish("service_failed", map[string]any{
+								"service":   name,
 								"old_state": string(current),
 							})
 						}

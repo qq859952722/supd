@@ -56,9 +56,20 @@ func (p *CoreStateProvider) SetDiscovery(d *watch.DiscoveryResult) {
 	}
 }
 
+// SetConfig 热重载时并发安全更新全局配置引用。
+func (p *CoreStateProvider) SetConfig(cfg *config.Config) {
+	if p == nil || cfg == nil {
+		return
+	}
+	p.mu.Lock()
+	p.Config = cfg
+	p.mu.Unlock()
+}
+
 func (p *CoreStateProvider) GetServiceState(name string) (ServiceStateInfo, bool) {
 	p.mu.RLock()
 	sm, ok := p.StateMachines[name]
+	disc := p.Discovery
 	p.mu.RUnlock()
 	if !ok {
 		return ServiceStateInfo{}, false
@@ -72,8 +83,8 @@ func (p *CoreStateProvider) GetServiceState(name string) (ServiceStateInfo, bool
 
 	// 从 discovery 获取配置
 	// D-05-01 修复：Discovery 为 nil 时跳过（热重载期间可能短暂为 nil）
-	if p.Discovery != nil {
-		if svc, ok := p.Discovery.Services[name]; ok {
+	if disc != nil {
+		if svc, ok := disc.Services[name]; ok {
 			info.ConfigPath = svc.ConfigPath
 			if svc.Config != nil {
 				info.Config = svc.Config

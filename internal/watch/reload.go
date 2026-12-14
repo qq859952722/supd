@@ -106,9 +106,15 @@ func (rm *ReloadManager) compareServices(oldResult, newResult *DiscoveryResult, 
 			if envPath == "" {
 				envPath = oldSvc.EnvPath // 被删除时用旧路径记录
 			}
-			// A-06-001 修复：对比 old/new env.yaml 内容，内容相同则不生成变更
-			oldContent := readFileIfExists(oldSvc.EnvPath)
-			newContent := readFileIfExists(newSvc.EnvPath)
+			// A-06-001 修复：优先对比扫描时刻记录的 EnvContent 快照，避免两次读取同一当前磁盘路径恒相等
+			oldContent := oldSvc.EnvContent
+			if oldContent == nil && oldSvc.EnvPath != "" {
+				oldContent = readFileIfExists(oldSvc.EnvPath)
+			}
+			newContent := newSvc.EnvContent
+			if newContent == nil && newSvc.EnvPath != "" {
+				newContent = readFileIfExists(newSvc.EnvPath)
+			}
 			// 路径变化或内容变化时才生成变更
 			if oldSvc.EnvPath != newSvc.EnvPath || !bytes.Equal(oldContent, newContent) {
 				envChanges := ClassifyChange(envPath, nil, nil)

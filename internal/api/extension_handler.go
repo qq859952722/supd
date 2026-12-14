@@ -96,9 +96,17 @@ func (s *Server) handleListExtensions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	exts := s.extProvider.ListExtensions()
 	summaries := make([]ExtensionSummary, 0, len(exts))
 	for _, ext := range exts {
+		if q != "" {
+			if !strings.Contains(strings.ToLower(ext.Name), q) &&
+				!strings.Contains(strings.ToLower(ext.Description), q) &&
+				!strings.Contains(strings.ToLower(ext.Service), q) {
+				continue
+			}
+		}
 		summary := ExtensionSummary{
 			Name:         ext.Name,
 			Version:      ext.Version,
@@ -752,6 +760,16 @@ func (s *Server) handleCreateServiceExtension(w http.ResponseWriter, r *http.Req
 	}
 
 	svcName := chi.URLParam(r, "name")
+	if !isValidServiceName(svcName) {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid service name: %q", svcName))
+		return
+	}
+	if s.stateProvider != nil {
+		if _, exists := s.stateProvider.GetServiceState(svcName); !exists {
+			respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", svcName))
+			return
+		}
+	}
 
 	var meta config.ExtensionMeta
 	if err := decodeJSONBody(r, &meta); err != nil {

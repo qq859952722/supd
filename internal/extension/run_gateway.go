@@ -22,6 +22,8 @@ type RunSpec struct {
 	// Context 触发上下文；调用方可注入操作参数（TempEnv 等）与 RunID。
 	// Context.RunID 必须等于 SubmitRun 的 runID；操作参数通过 Context 的操作字段注入。
 	Context TriggerContext
+	// Ctx 可选取消上下文（A-09-001 修复）；为空时回退 context.Background()。
+	Ctx context.Context
 }
 
 // TerminalResult 统一终态结果。复用既有任务终态结构（state+时间+摘要），不新增状态枚举。
@@ -75,15 +77,19 @@ type RunGateway interface {
 // 生命周期边界：回调注册表为进程内存态，supd 重启后随进程重建，本实现不承诺
 // 跨重启投递；重启后由 Operation 持久层状态（Store）接管恢复，Runner 等待逻辑
 // 只存在于进程内。
+// maxFiredCache fired 集合有界上限（G-06-001 修复：防止长期运行内存缓慢增长）。
+const maxFiredCache = 2000
+
 type runGateway struct {
 	dispatcher *Dispatcher
 	taskMgr    *TaskManager
 	discovery  *watch.DiscoveryResult // 供解析扩展 meta；宿主在热重载时更新引用
 
-	mu        sync.Mutex
-	callbacks map[string]func(TerminalResult) // runID -> 尚未触发的回调
-	cached    map[string]TerminalResult       // runID -> 终态先于注册时缓存的结果
-	fired     map[string]bool                 // runID -> 终态回调已投递
+	mu         sync.Mutex
+	callbacks  map[string]func(TerminalResult) // runID -> 尚未触发的回调
+	cached     map[string]TerminalResult       // runID -> 终态先于注册时缓存的结果
+	fired      map[string]bool                 // runID -> 终态回调已投递
+	firedOrder []string                        // fired 插入序，用于有界淘汰
 }
 
 // NewRunGateway 创建 RunGateway。
@@ -106,7 +112,9 @@ func (g *runGateway) SetDiscovery(d *watch.DiscoveryResult) {
 	if d == nil {
 		return
 	}
+	g.mu.Lock()
 	g.discovery = d
+	g.mu.Unlock()
 }
 
 // SubmitRun 提交一个 Run。
@@ -121,7 +129,10 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 	if g.dispatcher == nil {
 		return g.failSubmit(spec, runID, errors.New("run gateway: dispatcher not available"))
 	}
-	if g.discovery == nil {
+	g.mu.Lock()
+	disc := g.discovery
+	g.mu.Unlock()
+	if disc == nil {
 		return g.failSubmit(spec, runID, errors.New("run gateway: discovery not available"))
 	}
 
@@ -132,7 +143,7 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 	var svcName string
 	var err error
 	if spec.ServiceName != "" {
-		if svc, ok := g.discovery.Services[spec.ServiceName]; ok {
+		if svc, ok := disc.Services[spec.ServiceName]; ok {
 			if ext, ok := svc.Extensions[spec.ExtensionName]; ok {
 				extEntry, svcName = ext, spec.ServiceName
 			}
@@ -141,7 +152,7 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 			return g.failSubmit(spec, runID, fmt.Errorf("service %s: extension %s not found", spec.ServiceName, spec.ExtensionName))
 		}
 	} else {
-		extEntry, svcName, err = findExtensionByName(g.discovery, spec.ExtensionName)
+		extEntry, svcName, err = findExtensionByName(disc, spec.ExtensionName)
 		if err != nil {
 			return g.failSubmit(spec, runID, err)
 		}
@@ -181,7 +192,7 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 		if tc.ServiceDir == "" {
 			tc.ServiceDir = filepath.Join(g.dispatcher.baseDir, "services", svcName)
 		}
-		if svcEntry, ok := g.discovery.Services[svcName]; ok && svcEntry.Config != nil {
+		if svcEntry, ok := disc.Services[svcName]; ok && svcEntry.Config != nil {
 			if spec.Context.ServiceSpec.IsEmpty() {
 				tc.ServiceSpec = svcEntry.Config.ToCredentialSpec()
 			}
@@ -198,7 +209,11 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 	}
 
 	// 复用既有执行/收口路径（同一底层函数，汇聚同一收口点）。
-	result, runErr := g.dispatcher.executeWithConcurrency(context.Background(), meta, tc, actionID, nil)
+	runCtx := spec.Ctx
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	result, runErr := g.dispatcher.executeWithConcurrency(runCtx, meta, tc, actionID, nil)
 
 	// 统一终态收口：result 非空（含被拒/被替换/killed的既有终态）→ 记录并回拨；
 	// result 为空且错误 → 若已有 planned 预登记则更新为 failed 收口，否则不创建记录。
@@ -280,6 +295,19 @@ func (g *runGateway) recordPlannedFailed(spec RunSpec, runID string, cause error
 	g.emitTerminal(runID, newTerminalResult(failed))
 }
 
+func (g *runGateway) markFiredLocked(runID string) {
+	if g.fired[runID] {
+		return
+	}
+	if len(g.firedOrder) >= maxFiredCache {
+		oldest := g.firedOrder[0]
+		g.firedOrder = g.firedOrder[1:]
+		delete(g.fired, oldest)
+	}
+	g.fired[runID] = true
+	g.firedOrder = append(g.firedOrder, runID)
+}
+
 // emitTerminal 投递终态回调：幂等（同一 runID 至多一次）；未注册时缓存结果待注册补调。
 func (g *runGateway) emitTerminal(runID string, tr TerminalResult) {
 	g.mu.Lock()
@@ -289,7 +317,7 @@ func (g *runGateway) emitTerminal(runID string, tr TerminalResult) {
 	}
 	if fn, ok := g.callbacks[runID]; ok {
 		delete(g.callbacks, runID)
-		g.fired[runID] = true
+		g.markFiredLocked(runID)
 		g.mu.Unlock()
 		fn(tr)
 		return
@@ -311,7 +339,7 @@ func (g *runGateway) OnRunTerminal(runID string, fn func(result TerminalResult))
 	}
 	if cached, ok := g.cached[runID]; ok {
 		delete(g.cached, runID)
-		g.fired[runID] = true
+		g.markFiredLocked(runID)
 		g.mu.Unlock()
 		fn(cached)
 		return

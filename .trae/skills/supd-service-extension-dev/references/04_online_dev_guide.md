@@ -28,7 +28,8 @@
 | `supd run --log-level debug` | 以 debug 日志级别启动 |
 | `supd run --no-pid1` | 禁用 PID 1 子进程回收（**Docker 容器内禁用**，仅用于调试） |
 | `supd run --workdir <path>` | 指定工作目录 |
-| `supd validate [path] [-o json]` | 校验 `config.yaml` 语法（**仅支持 config.yaml，不直接校验服务/扩展目录**；服务/扩展用本 skill 的 `scripts/validate_dev.py`） |
+| `supd validate [path] [-o json]` | 校验 `config.yaml` 以及工作区下的服务、扩展、虚拟系统（`systems/`）与挂载冲突/单文件 `rw` 警告 |
+| `supd sys list/import/clone/rm/shell` | 管理虚拟系统 RootFS：列举、导入 tar 归档、克隆、删除或进入交互维护 Shell |
 | `supd runtimes list` | 列出已注册运行时（含 source/available） |
 | `supd runtimes install <name> <path>` | 注册运行时别名（写入 `config.yaml` 的 `runtimes` 映射；支持绝对路径或相对 `<baseDir>` 的路径，不下载二进制） |
 | `supd runtimes remove <name>` | 移除运行时别名（从 `config.yaml` 删除映射，不删除二进制文件） |
@@ -42,7 +43,7 @@
 容器内置 Dropbear SSH 服务器，端口 2222。Dropbear 作为 supd 管理的**普通服务**运行（`services/dropbear-ssh/`），由 `supd init` 自动生成。
 
 - **默认设置**：`autostart: false`（默认关闭，通过 Web UI 或 API 显式启动）。
-- **运行身份**：`run_as: root`（需 root 权限处理 host key 生成与用户登录切换；非 root 时 dropbear 启动失败）。
+- **运行身份**：`user: root`（需 root 权限处理 host key 生成与用户登录切换；非 root 时 dropbear 启动失败）。
 - **就绪检测**：`tcp_check` 端口 2222。
 - **host key**：由 `dropbear -R` 在首次启动时动态生成（每容器独立，避免镜像硬编码共享密钥）。
 - **认证模式**：由 `services/dropbear-ssh/env.yaml` 中的 `SSH_PUBLIC_KEY` 环境变量控制。
@@ -372,6 +373,17 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 | GET | `/api/notifications/changes?epoch=<uuid>&since=<seq>&wait=30` | changes 长轮询（全局并发 50 / 单客户端 5，epoch 不符返回 reload） |
 
 > **注意**：不存在任何通知写入 API（`POST /api/notifications` 被明确否定）；通知唯一写入面是服务/扩展 stdout 的 `::notify::` 协议。
+
+### 4.10 虚拟系统 API（v0.2.0 新增，6 个）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/systems` | 列出所有虚拟系统（含 OS 识别、空间占用、绑定服务统计） |
+| GET | `/api/systems/{name}` | 获取单个虚拟系统配置详情 |
+| PUT | `/api/systems/{name}` | 更新虚拟系统配置（`system.yaml`） |
+| DELETE | `/api/systems/{name}` | 删除虚拟系统（若被服务引用则返回 409 `SYSTEM_IN_USE`） |
+| POST | `/api/systems/{name}/clone` | 克隆已有虚拟系统 |
+| POST | `/api/systems/import` | 流式上传 RootFS 压缩包创建虚拟系统 |
 
 ---
 

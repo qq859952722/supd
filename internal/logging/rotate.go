@@ -96,8 +96,13 @@ func (r *RotatingLogWriter) Write(line []byte) (int, error) {
 	return n, nil
 }
 
-// Close 关闭日志写入器
+// Close 关闭日志写入器（加锁并判空，防止轮转失败后二次 Close panic）
 func (r *RotatingLogWriter) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.writer == nil {
+		return nil
+	}
 	return r.writer.Close()
 }
 

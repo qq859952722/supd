@@ -141,8 +141,11 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 		return fmt.Errorf("bind mount rootfs %q: %w", newRoot, err)
 	}
 
-	// 绑定基础伪文件系统：/proc、/dev、/tmp
-	procTarget := filepath.Join(newRoot, "proc")
+	// 绑定基础伪文件系统：/proc、/dev、/tmp（统一经 secureJoinInRoot 防止 rootfs 内符号链接逃逸）
+	procTarget, err := secureJoinInRoot(newRoot, "/proc")
+	if err != nil {
+		return fmt.Errorf("resolve /proc in rootfs: %w", err)
+	}
 	if err := os.MkdirAll(procTarget, 0755); err != nil {
 		return fmt.Errorf("mkdir /proc in rootfs: %w", err)
 	}
@@ -150,7 +153,10 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 		return fmt.Errorf("bind mount /proc: %w", err)
 	}
 
-	devTarget := filepath.Join(newRoot, "dev")
+	devTarget, err := secureJoinInRoot(newRoot, "/dev")
+	if err != nil {
+		return fmt.Errorf("resolve /dev in rootfs: %w", err)
+	}
 	if err := os.MkdirAll(devTarget, 0755); err != nil {
 		return fmt.Errorf("mkdir /dev in rootfs: %w", err)
 	}
@@ -158,7 +164,10 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 		return fmt.Errorf("bind mount /dev: %w", err)
 	}
 
-	tmpTarget := filepath.Join(newRoot, "tmp")
+	tmpTarget, err := secureJoinInRoot(newRoot, "/tmp")
+	if err != nil {
+		return fmt.Errorf("resolve /tmp in rootfs: %w", err)
+	}
 	if err := os.MkdirAll(tmpTarget, 01777); err != nil {
 		return fmt.Errorf("mkdir /tmp in rootfs: %w", err)
 	}
@@ -166,13 +175,16 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 		return fmt.Errorf("mount tmpfs /tmp: %w", err)
 	}
 
-	// 按需只读继承宿主机网络配置文件
+	// 按需只读继承宿主机网络配置文件（严格限制在 newRoot 内解析，禁止跟随宿主机逃逸符号链接）
 	if spec.InheritHostNetFiles {
 		for _, netFile := range []string{"/etc/resolv.conf", "/etc/hosts", "/etc/localtime"} {
 			if _, err := os.Stat(netFile); err != nil {
 				continue
 			}
-			dst := filepath.Join(newRoot, netFile)
+			dst, err := secureJoinInRoot(newRoot, netFile)
+			if err != nil {
+				return fmt.Errorf("resolve host net file target %s in rootfs: %w", netFile, err)
+			}
 			if err := bindMountSingle(netFile, dst, true); err != nil {
 				return fmt.Errorf("bind host net file %s: %w", netFile, err)
 			}
@@ -181,7 +193,10 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 
 	// 叠加业务 mounts（已按 系统级 < 默认 /opt/<svc> < 服务级 合并）
 	for _, m := range spec.Mounts {
-		dst := filepath.Join(newRoot, m.Target)
+		dst, err := secureJoinInRoot(newRoot, m.Target)
+		if err != nil {
+			return fmt.Errorf("resolve mount target %s in rootfs: %w", m.Target, err)
+		}
 		if err := bindMountSingle(m.Source, dst, m.ReadOnly); err != nil {
 			return fmt.Errorf("mount %s -> %s: %w", m.Source, m.Target, err)
 		}
@@ -243,6 +258,84 @@ func setupHostMountsOnly(spec *IsolationSpec) error {
 		}
 	}
 	return nil
+}
+
+// secureJoinInRoot 在 pivot_root 之前将虚拟根内路径安全解析到 root 下，
+// 任何符号链接（含绝对符号链接）均被限制在 root 内部解析，防止写入或挂载逃逸到宿主机文件系统。
+func secureJoinInRoot(root, unsafePath string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	const maxSymlinkHops = 40
+	hops := 0
+
+	// 使用栈逐段解析路径分量
+	rel := strings.TrimPrefix(filepath.Clean("/"+unsafePath), "/")
+	parts := []string{}
+	if rel != "" && rel != "." {
+		parts = strings.Split(rel, string(filepath.Separator))
+	}
+
+	resolved := make([]string, 0, len(parts))
+	for i := 0; i < len(parts); i++ {
+		seg := parts[i]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+			continue
+		}
+		candidate := filepath.Join(append([]string{absRoot}, append(resolved, seg)...)...)
+		fi, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				resolved = append(resolved, seg)
+				continue
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("symlink loop detected while resolving %q", unsafePath)
+			}
+			linkTarget, err := os.Readlink(candidate)
+			if err != nil {
+				return "", err
+			}
+			var linkParts []string
+			if filepath.IsAbs(linkTarget) {
+				// 绝对符号链接必须在虚拟根内重新定位，绝不能指向宿主机 /
+				resolved = resolved[:0]
+				cleaned := strings.TrimPrefix(filepath.Clean(linkTarget), "/")
+				if cleaned != "" && cleaned != "." {
+					linkParts = strings.Split(cleaned, string(filepath.Separator))
+				}
+			} else {
+				linkParts = strings.Split(linkTarget, string(filepath.Separator))
+			}
+			// 将符号链接目标分量插入当前剩余路径前部
+			rest := parts[i+1:]
+			nextParts := make([]string, 0, len(linkParts)+len(rest))
+			nextParts = append(nextParts, linkParts...)
+			nextParts = append(nextParts, rest...)
+			parts = nextParts
+			i = -1
+			continue
+		}
+		resolved = append(resolved, seg)
+	}
+
+	finalPath := filepath.Join(append([]string{absRoot}, resolved...)...)
+	checkRel, err := filepath.Rel(absRoot, finalPath)
+	if err != nil || checkRel == ".." || strings.HasPrefix(checkRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("resolved path %q escapes rootfs %q", finalPath, absRoot)
+	}
+	return finalPath, nil
 }
 
 func ensureMountTarget(src, dst string) error {
@@ -315,7 +408,7 @@ func applyCredential(spec identity.CredentialSpec) error {
 	}
 	if err := unix.Setgroups(gids); err != nil {
 		// 非特权 userns 中 /proc/self/setgroups=deny 时若仅单组等于当前 gid，允许跳过
-		if !errors.Is(err, unix.EPERM) || int(cred.Gid) != os.Getegid() {
+		if !errors.Is(err, unix.EPERM) || len(cred.Groups) > 1 || int(cred.Gid) != os.Getegid() {
 			return fmt.Errorf("setgroups %v: %w", gids, err)
 		}
 	}

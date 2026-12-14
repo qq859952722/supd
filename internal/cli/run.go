@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -202,6 +203,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 			supdLifecycleTrigger.OnPreStart(ctx)
 		},
 	}
+	// R-03-001 修复：Docker bind mount 挂载宿主机 ./etc:/etc/supd 会遮盖镜像预置的 /etc/supd/runtimes/tjs 符号链接，
+	// 启动前若宿主机/容器存在 /usr/local/bin/tjs 且 <baseDir>/runtimes/tjs 缺失，则自动补建软链接（只读挂载时静默跳过）。
+	ensureBuiltinTjsLink(dir)
 	// 在 discovery/watcher 启动前恢复被异常中断的目录导入事务。
 	api.RecoverInterruptedImports(dir)
 	bootstrap := core.NewBootstrap(bsCfg)
@@ -224,8 +228,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	logStartupSummary(summary)
 
 	// 节点 06：打开 SQLite 存储层（失败阻止启动，错误含路径与迁移版本）。
+	// A-EXP-001 修复：失败时清理已启动服务与 watcher，避免孤儿进程残留
 	dbStore, err := store.Open(dir)
 	if err != nil {
+		bootstrap.Cleanup()
 		return fmt.Errorf("打开存储失败 (%s): %w", filepath.Join(dir, "data", "supd.db"), err)
 	}
 	// 节点 08：创建通知路由器（NotificationSink），替换节点 03 测试 Sink。
@@ -236,6 +242,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	opRegistry.Rebuild(result.Discovery)
 	opGateway := extension.NewRunGateway(dispatcher, taskMgr, result.Discovery)
 	opRunner := extension.NewOperationRunner(opGateway, dbStore, opRegistry)
+	opRunner.SetAppContext(ctx)
 	// 重启恢复（07-6）：将未完成 Execution 标记为中断（执行记录 interrupted_at；run 状态保留原值；
 	// 不恢复子进程——supd 重启不恢复子进程）。Runner 内存态由进程重建，无子进程恢复逻辑。
 	if rerr := opRunner.RecoverInterruptedExecutions(ctx); rerr != nil {
@@ -318,6 +325,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// P1-006: 使用 ZombieReaper 结构体，支持 Stop 方法，与 SignalHandler 设计一致
 	if core.IsPID1() && !runNoPID1 {
 		reaper := system.NewZombieReaper()
+		reaper.SetManagedPIDCheck(func(pid int) bool {
+			return result.ProcessMgr.HasPID(pid) || core.IsManagedPID(pid)
+		})
 		reaper.Start()
 		defer reaper.Stop()
 	}
@@ -371,7 +381,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// N-04-001: 传入 apiServer 以便热重载后更新 providers 的 Discovery 引用
 	reloadMgr := watch.NewReloadManager(watch.NewDiscovery(dir, logDir, cfg.ExtensionDirs...))
 	go handleWatcherEvents(result.Watcher, reloadMgr, result, dir, logDir,
-		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, svcOperator, opRegistry, opGateway)
+		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord)
 
 	infof("supd 运行中 (按 Ctrl+C 停止)")
 
@@ -384,7 +394,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			// N-04-001: 同时更新 API Server providers 的 Discovery 引用
 			applyReload(result, dir, logDir, reloadMgr,
 				serviceLifecycleTrigger, supdLifecycleTrigger,
-				cronScheduler, eventRing, "sighup", apiServer, dispatcher, svcOperator, opRegistry, opGateway)
+				cronScheduler, eventRing, "sighup", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord)
 		case <-ctx.Done():
 			infof("收到退出信号或服务器停止，开始退出...")
 			goto shutdown
@@ -605,6 +615,7 @@ func handleWatcherEvents(
 	svcOperator *api.CoreServiceOperator,
 	opRegistry *extension.OperationRegistry,
 	opGateway extension.RunGateway,
+	shutdownCoord *core.ShutdownCoordinator,
 ) {
 	if watcher == nil {
 		return
@@ -613,9 +624,33 @@ func handleWatcherEvents(
 	for range eventCh {
 		applyReload(result, baseDir, logDir, reloadMgr,
 			serviceLifecycleTrigger, supdLifecycleTrigger,
-			cronScheduler, eventRing, "watcher", apiServer, dispatcher, svcOperator, opRegistry, opGateway)
+			cronScheduler, eventRing, "watcher", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord)
 	}
 }
+
+// ensureBuiltinTjsLink 在容器内置 /usr/local/bin/tjs 存在但 <baseDir>/runtimes/tjs 缺失时自动补建符号链接，
+// 防止 docker-compose bind mount（./etc:/etc/supd）遮盖镜像预置的 tjs 运行时入口。
+func ensureBuiltinTjsLink(baseDir string) {
+	const systemTjs = "/usr/local/bin/tjs"
+	fi, err := os.Stat(systemTjs)
+	if err != nil || fi.IsDir() || fi.Mode().Perm()&0111 == 0 {
+		return
+	}
+	runtimesDir := filepath.Join(baseDir, "runtimes")
+	linkPath := filepath.Join(runtimesDir, "tjs")
+	if _, err := os.Lstat(linkPath); err == nil {
+		return
+	}
+	if err := os.MkdirAll(runtimesDir, 0755); err != nil {
+		return
+	}
+	if err := os.Symlink(systemTjs, linkPath); err != nil {
+		slog.Debug("自动补建 tjs 运行时符号链接跳过", "path", linkPath, "error", err)
+	}
+}
+
+// applyReloadMu 串行化 watcher 与 SIGHUP 两条热重载路径，防止并发写 pendingChanges 与共享状态撕裂（B-EXP-002 修复）
+var applyReloadMu sync.Mutex
 
 // applyReload 应用一次热重载：扫描、对比、更新 Discovery 引用、刷新 triggers/cron、发送事件
 // N-04-01/N-04-02 修复：抽出公共逻辑，watcher 事件和 SIGHUP 信号共用
@@ -634,7 +669,11 @@ func applyReload(
 	svcOperator *api.CoreServiceOperator,
 	opRegistry *extension.OperationRegistry,
 	opGateway extension.RunGateway,
+	shutdownCoord *core.ShutdownCoordinator,
 ) {
+	applyReloadMu.Lock()
+	defer applyReloadMu.Unlock()
+
 	slog.Info("检测到配置变更，执行热重载", "source", source)
 	oldDiscovery := result.Discovery
 	var newCfg *config.Config
@@ -671,8 +710,11 @@ func applyReload(
 			cfgResult := reloadMgr.ReloadConfig(cfgPath, result.Config, newCfg)
 			reloadResult.ImmediateChanges = append(reloadResult.ImmediateChanges, cfgResult.ImmediateChanges...)
 			reloadResult.PendingChanges = append(reloadResult.PendingChanges, cfgResult.PendingChanges...)
-			// 扫描、runtime 与 env_files 使用最新配置；新增 watcher 根需重启 supd 后生效。
-			*result.Config = *newCfg
+			// B-06-002 修复：替换新 Config 指针并通知 API providers 锁内刷新，禁止无锁原地覆写共享结构体
+			result.Config = newCfg
+			if apiServer != nil {
+				apiServer.UpdateConfig(newCfg)
+			}
 			if dispatcher != nil {
 				dispatcher.SetGlobalEnvFiles(newCfg.EnvFiles)
 				dispatcher.SetRuntimes(newCfg.Runtimes, newDiscovery.Runtimes)
@@ -722,6 +764,29 @@ func applyReload(
 	// providers 持有 Discovery 指针值拷贝，reload 后需要显式更新，否则 API 响应仍使用旧 Discovery
 	if apiServer != nil {
 		apiServer.UpdateDiscovery(newDiscovery)
+	}
+
+	// R-01-001 修复：同步更新 ShutdownCoordinator 的依赖图、状态机与停止配置，防止运行期新增服务在关机时漏停
+	if shutdownCoord != nil {
+		dg := core.NewDependencyGraph()
+		stopCfgs := make(map[string]core.StopConfig, len(newDiscovery.Services))
+		for name, svcEntry := range newDiscovery.Services {
+			if svcEntry.Config == nil {
+				continue
+			}
+			dg.AddService(name, svcEntry.Config.DependsOn)
+			scfg := core.DefaultStopConfig()
+			if svcEntry.Config.Stop != nil {
+				if svcEntry.Config.Stop.GraceSeconds > 0 {
+					scfg.GraceSeconds = svcEntry.Config.Stop.GraceSeconds
+				}
+				if svcEntry.Config.Stop.TimeoutSeconds > 0 {
+					scfg.TimeoutSeconds = svcEntry.Config.Stop.TimeoutSeconds
+				}
+			}
+			stopCfgs[name] = scfg
+		}
+		shutdownCoord.UpdateServices(dg, result.StateMachines, stopCfgs)
 	}
 
 	// N-04-02: 发送 config_reloaded 事件（规格 §2.9.7）

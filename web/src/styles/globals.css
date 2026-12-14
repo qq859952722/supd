@@ -27,6 +27,7 @@
   --color-surface-primary: #111827;
   --color-surface-secondary: #1e293b;
   --color-surface-tertiary: #253049;
+  --color-surface-elevated: #1e293b;
   --color-surface-hover: #1e3a5f;
   --color-surface-active: #264063;
   --color-surface-error: rgba(239, 68, 68, 0.1);
@@ -53,14 +54,17 @@
   /* 品牌色 - 青蓝色 */
   --color-brand-primary: #06b6d4;
   --color-brand-primary-hover: #22d3ee;
+  --color-brand-hover: #22d3ee;
   --color-brand-primary-active: #0891b2;
   --color-brand-secondary: #0e7490;
 
   /* 强调色 - 琥珀色 */
   --color-accent-warning: #f59e0b;
   --color-accent-warning-hover: #fbbf24;
+  --color-warning: #f59e0b;
   --color-accent-danger: #ef4444;
   --color-accent-danger-hover: #f87171;
+  --color-status-danger: #ef4444;
 
   /* 按钮色 */
   --color-btn-primary-bg: #06b6d4;

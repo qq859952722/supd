@@ -111,11 +111,15 @@ func ReapOrphans(baseDir string) []string {
 			continue
 		}
 
-		// 确认是孤儿进程，SIGKILL 整个进程组
+		// 确认是孤儿进程，SIGKILL 整个进程组（守卫 PGID > 0，绝不允许 Kill(0) 误杀自身进程组）
 		slog.Warn("检测到孤儿进程，正在清理",
 			"service", name, "pid", rec.PID, "pgid", rec.PGID)
-		if err := syscall.Kill(-rec.PGID, syscall.SIGKILL); err != nil {
-			// 进程组可能已不存在，尝试 kill 单个 PID
+		if rec.PGID > 0 {
+			if err := syscall.Kill(-rec.PGID, syscall.SIGKILL); err != nil {
+				// 进程组可能已不存在，尝试 kill 单个 PID
+				_ = syscall.Kill(rec.PID, syscall.SIGKILL)
+			}
+		} else {
 			_ = syscall.Kill(rec.PID, syscall.SIGKILL)
 		}
 		reaped = append(reaped, name)

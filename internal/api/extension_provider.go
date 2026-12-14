@@ -186,8 +186,14 @@ func (p *CoreExtensionProvider) GetExtensionForService(service, name string) (*E
 }
 
 func (p *CoreExtensionProvider) CreateExtension(meta *config.ExtensionMeta, service string) error {
+	if meta == nil || meta.Name == "" || strings.Contains(meta.Name, "/") || strings.Contains(meta.Name, "\\") || strings.Contains(meta.Name, "..") {
+		return fmt.Errorf("invalid extension name")
+	}
 	var dir string
 	if service != "" {
+		if strings.Contains(service, "/") || strings.Contains(service, "\\") || strings.Contains(service, "..") {
+			return fmt.Errorf("invalid service name: %q", service)
+		}
 		dir = filepath.Join(p.BaseDir, "services", service, "extensions", meta.Name)
 	} else {
 		dir = filepath.Join(p.BaseDir, "extensions", meta.Name)

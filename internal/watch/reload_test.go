@@ -286,30 +286,30 @@ func TestClassifyConfigChange_HTTPListen(t *testing.T) {
 }
 
 func TestClassifyConfigChange_AuthMode(t *testing.T) {
-	// REQ-F-027: auth_mode → NeedSupdRestart
+	// A-06-002: DynamicAuthMiddleware 已支持 auth_mode 运行期立即生效
 	old := &config.Config{Settings: config.Settings{AuthMode: "local_skip"}}
 	new_ := &config.Config{Settings: config.Settings{AuthMode: "always_token"}}
 
 	changes := ClassifyChange("/etc/supd/config.yaml", old, new_)
-	assertCategoryForField(t, changes, CategoryNeedSupdRestart, "settings.auth_mode")
+	assertCategoryForField(t, changes, CategoryImmediate, "settings.auth_mode")
 }
 
 func TestClassifyConfigChange_AuthToken(t *testing.T) {
-	// REQ-F-027: auth_token → NeedSupdRestart
+	// A-06-002: DynamicAuthMiddleware + ConfigAuthProvider 已支持 auth_token 运行期立即生效
 	old := &config.Config{Settings: config.Settings{AuthToken: "old-token"}}
 	new_ := &config.Config{Settings: config.Settings{AuthToken: "new-token"}}
 
 	changes := ClassifyChange("/etc/supd/config.yaml", old, new_)
-	assertCategoryForField(t, changes, CategoryNeedSupdRestart, "settings.auth_token")
+	assertCategoryForField(t, changes, CategoryImmediate, "settings.auth_token")
 }
 
 func TestClassifyConfigChange_LocalNetworks(t *testing.T) {
-	// REQ-F-027: local_networks → NeedSupdRestart
+	// A-06-002: DynamicAuthMiddleware 已支持 local_networks 运行期立即生效
 	old := &config.Config{Settings: config.Settings{LocalNetworks: []string{"10.0.0.0/8"}}}
 	new_ := &config.Config{Settings: config.Settings{LocalNetworks: []string{"172.16.0.0/12"}}}
 
 	changes := ClassifyChange("/etc/supd/config.yaml", old, new_)
-	assertCategoryForField(t, changes, CategoryNeedSupdRestart, "settings.local_networks")
+	assertCategoryForField(t, changes, CategoryImmediate, "settings.local_networks")
 }
 
 func TestClassifyConfigChange_LogLevel(t *testing.T) {

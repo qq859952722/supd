@@ -440,6 +440,17 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// D-07-001 修复：写入 service.yaml 前执行严格 YAML 解析与 ValidateService 校验
+	var parsedSvc config.ServiceConfig
+	if err := config.SafeUnmarshal([]byte(req.Content), &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("invalid service.yaml syntax: %v", err))
+		return
+	}
+	if err := config.ValidateService(&parsedSvc); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("service config validation failed: %v", err))
+		return
+	}
+
 	// 获取配置文件路径
 	var configPath string
 	if s.stateProvider != nil {

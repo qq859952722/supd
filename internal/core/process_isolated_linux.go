@@ -5,7 +5,10 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strconv"
@@ -15,6 +18,10 @@ import (
 	supderr "github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/nsenter"
 )
+
+func isBenignPipeErr(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed)
+}
 
 // StartIsolatedProcess 通过 /proc/self/exe __enter-ns + CLONE_NEWNS 启动隔离进程。
 // extraFiles 排在规格管道之前，确保 fd_notify 保持 fd=3；spec 管道排在其后并在 Exec 前关闭。
@@ -46,6 +53,7 @@ func StartIsolatedProcess(name string, spec nsenter.IsolationSpec, extraFiles ..
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("process %s: start isolated failed: %w", name, err)
 	}
+	RegisterManagedPID(cmd.Process.Pid)
 
 	displayCmd := make([]string, len(spec.Command))
 	copy(displayCmd, spec.Command)
@@ -89,7 +97,9 @@ func buildIsolatedCmd(ctx context.Context, spec nsenter.IsolationSpec, extraFile
 
 	// 异步写入规格并关闭写端，避免规格超过内核管道缓冲时阻塞
 	go func() {
-		_, _ = w.Write(payload)
+		if _, werr := w.Write(payload); werr != nil && !isBenignPipeErr(werr) {
+			slog.Debug("write isolation spec pipe failed", "error", werr)
+		}
 		_ = w.Close()
 	}()
 

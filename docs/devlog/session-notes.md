@@ -10,7 +10,7 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.2.0（虚拟系统与虚拟路径隔离；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.2.1（双引擎审计全量整改与稳定性加固；版本升级见 `version-upgrade-guide.md`）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -97,10 +97,21 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 09-13 | 运行时优化-37项运行测试矩阵补齐 | 方案 §五 A~G 组 37 项真实实例运行测试全部执行通过：builtin 收敛/自动发现严格过滤(9)/config 逃生通道(3)/上传原子化(8)/env 缺失静默(6)/watcher 热更新(4)/WARN 去重(3)；证据 `tmp/运行时优化-运行测试记录-20260913.md`；e2e 实例已停无残留 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
 | 09-14 | v0.1.4 发布 | 运行时与环境日志优化发布（PATCH）：质量门禁全绿 + 真实实例冒烟通过（builtin 收敛/严格扫描/wasm 400/env 静默/无残留 WARN）；README/version-upgrade-guide/session-notes 升 v0.1.4；提交 + push + tag v0.1.4 | [notes/2026-09-14.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-14.md) |
 | 12-13 | 虚拟系统与虚拟路径隔离 | 评估并全量实施虚拟系统（`systems/`）与服务虚拟路径（`mounts`）Mount Namespace 隔离方案：新增 `nsenter`/`launcher`/`CommandArgs`/`MountSpec`/`SystemConfig`、扩展继承与 `SUPD_SERVICE_DIR` 重写、watcher 跳过 `rootfs/`、文件白名单边界、`/api/systems` 与 `supd sys` CLI、前端设置页与服务表单隔离区块；全量单测、真实 Linux `CLONE_NEWNS`+`pivot_root` 集成测试与实机 `supd` 运行态 E2E 全部 PASS | [notes/2026-12-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-13.md) |
+| 12-14 | 双引擎全面审计、三轮整改与 v0.2.1 发布 | 升级 `tmp/audit_plan.md` 至 v3.0（18 类 100 项），完成三轮深度审计与全量 P0/P1/P2 修复（含 Token 轮换 `/api/auth/verify` 动态同步、`applyDebounce` 策略切换防 nil panic、PID 1 全局受管 PID 防抢收扩展、`Server.UpdateConfig` 统一刷新、热重载并发竞态消除与前端路由懒加载 0 warning）；全量 16 包 `-race`/隔离 3/3/前端 60/60/Skill 12 示例/实机动态 E2E 全绿；清理审计过程文件并发布 `v0.2.1` | [notes/2026-12-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-14.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-13：虚拟系统与虚拟路径隔离完整实施与运行态验证）
+## 七、最近会话重点（2026-12-14：主会话第三轮双引擎复审、P0/P1/P2 全量整改与 v0.2.1 发布）
+
+- **P0/P1/P2 全量整改**：修复运行期轮换 Token 后 `POST /api/auth/verify` 仍校验旧 Token 锁死登录（`D-02-001`）、`ActionTracker.applyDebounce` 热重载切走 `debounce` 时 TOCTOU nil panic（`B-05-001`）、PID 1 `ZombieReaper` 抢收扩展子进程（新增 `core.RegisterManagedPID`/`IsManagedPID`，`A-13-001`）、`Server.UpdateConfig` 通过 `configUpdater` 统一刷新全部 provider（`D-EX-001`/`J-01-001`）、`Dispatcher.globalEnvFiles` 与 `CoreServiceOperator` 并发读写竞态（`B-06-001`/`B-06-002`）、`OperationRunner`/`runReadinessCheck` 取消传播（`A-09-001`/`A-EX-001`）、`StateMachine.ResetTo` 串行化与幂等 `Close`（`B-EX-001`）；以及热重载分类器补全字段与动态认证归类、`/api/reload` 返回 `error_details: []`、YAML 非标准 Tag 拒绝、NUL 字节前置拦截、前端路由懒加载消除 629KB Vite 告警（`index.js` 降至 388KB）、清理废弃 `actions[].args` 与死代码 `rewindableReader`、`build-debian-slim-rootfs.sh` 原子输出。
+- **验收与发版**：前端 `pnpm build`（0 warning）+ `tsc --strict` + `pnpm test`（60/60 PASS）、`go vet ./...`（0 警告）、`go build -o supd ./cmd/supd/`（24M）、`go test -race ./... -count=1`（16/16 包全 PASS 0 竞态）、`unshare -rm` 隔离测试（3/3 PASS）、`validate_dev.py`（12/12 PASS）、实机动态 E2E（Token 轮换验证 / reload `error_details: []` / SPA / SIGTERM exit 0）全部 PASS；已清理 `tmp/` 审计过程文件（仅保留 `tmp/audit_plan.md`），升级至 **`v0.2.1`** 并推送 GitHub。详情见 [notes/2026-12-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-14.md)。
+
+### 更早会话重点（2026-12-14：主会话双引擎复审与 21 项全量修复验收）
+
+- **二轮深审与全量修复（21 项：🔴2 / 🟠9 / 🟡7 / 🔵3）**：修复 `runGateway.SubmitRun` 无锁读 `g.discovery` Data Race、`ShutdownCoordinator` 动态同步与 `ListRunning()` 兜底清理运行期新建服务（消孤儿进程）、`ActionTracker.UpdatePolicy` 释放 `debouncePending` 防 goroutine 泄漏、`Executor.SetRuntimes` 加锁、`applyReload` 消除 `*result.Config` 无锁覆写、`ExtractRootFSArchive` `xz`/`zstd` 提前出错先 Kill 防 `Wait` 死锁、`nsenter` `/proc`/`/dev`/`/tmp` 走 `secureJoinInRoot`、`DynamicAuthMiddleware` 无条件挂载、Raw body 导入虚拟系统补 `triggerReload`、`discoverServices` 跳过仅含 `data/` 的已删服务残留目录、`ValidateUpload` 流式 `Seek` 防 OOM、API 创建服务统一 `ValidateService`、500 响应隐藏内部路径、虚拟系统磁盘占用缓存、`Files.tsx` 改 `apiUpload`、`Settings`/`Events`/`LogViewer`/`vite.config.ts`/`docker-compose.yml` 卫生清理。
+- **验证**：`pnpm build && pnpm test && tsc --noEmit --strict`（60/60 PASS）、`go vet ./... && go build -o supd ./cmd/supd`（24M 嵌入最新前端）、`go test -race ./... -count=1`（16/16 包 PASS，0 竞态）、`unshare -rm` 隔离集成测试（3/3 PASS）、`validate_dev.py` 12 示例 0 错误、以及实机动态 E2E（非法版本 400 / 删服务保留 `data/` 后 reload 0 错误 / 运行期新建服务 SIGTERM 零孤儿）全部 PASS。详情见 [notes/2026-12-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-14.md)。
+
+### 更早会话重点（2026-12-13：虚拟系统与虚拟路径隔离完整实施与运行态验证）
 
 - **功能落地**：完整实现正交双层隔离——虚拟系统（`systems/<name>/system.yaml` + `rootfs/`）与服务虚拟路径（`service.yaml` 的 `system` / `readonly_host_system` / `mounts`），统一由 `CLONE_NEWNS` + `pivot_root(".", ".")` + `re-exec`（`/proc/self/exe __enter-ns`）驱动；`command` 与 `readiness.check` 同步支持 POSIX shell-word 字符串与数组双格式；绑定 `system` 后自动挂载 `services/<svc>` 到 `/opt/<svc>` 且默认 `workdir` 为 `/opt/<svc>`；服务私有扩展默认 `inherit_service_env: true` 并自动将 `SUPD_SERVICE_DIR` 重写为 `/opt/<svc>`。
 - **核心模块**：`internal/nsenter/`、`internal/core/launcher.go`、`internal/config/{command,mount,system}.go`、`internal/api/system_env_handler.go`、`internal/cli/sys.go`、`web/src/components/settings/VirtualSystemsSection.tsx`、`web/src/components/service/ServiceForm.tsx`。

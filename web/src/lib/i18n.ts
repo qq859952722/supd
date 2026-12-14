@@ -242,7 +242,6 @@ export const t = {
   },
   operations: {
     title: '操作中心',
-    cardsTitle: '可用操作',
     empty: '暂无可用操作',
     descEmpty: '（无说明）',
     registrants: '注册者',
@@ -268,9 +267,7 @@ export const t = {
     drawerTitle: '执行详情',
     phaseGlobal: '全局阶段',
     phaseService: '服务阶段',
-    runState: '状态',
     runLog: '日志',
-    runLink: '查看扩展',
     topicLink: '查看关联执行',
     confirmRun: '确认运行该操作？',
     confirmRunDesc: '此操作标记为危险，执行后可能影响服务运行。',

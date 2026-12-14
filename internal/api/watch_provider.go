@@ -1,6 +1,8 @@
 package api
 
 import (
+	"sync"
+
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/watch"
 )
@@ -8,6 +10,7 @@ import (
 // --- WatchProvider 适配器 ---
 
 type CoreWatchProvider struct {
+	mu        sync.RWMutex
 	Watcher   *watch.Watcher
 	Discovery *watch.DiscoveryResult
 	BaseDir   string
@@ -21,7 +24,26 @@ func (p *CoreWatchProvider) SetDiscovery(d *watch.DiscoveryResult) {
 	if p == nil || d == nil {
 		return
 	}
+	p.mu.Lock()
 	p.Discovery = d
+	p.mu.Unlock()
+}
+
+// SetConfig 热重载时并发安全更新全局配置引用。
+func (p *CoreWatchProvider) SetConfig(cfg *config.Config) {
+	if p == nil || cfg == nil {
+		return
+	}
+	p.mu.Lock()
+	p.Config = cfg
+	p.mu.Unlock()
+}
+
+// snapshot 返回当前 Discovery 与 Config 的一致快照。
+func (p *CoreWatchProvider) snapshot() (*watch.DiscoveryResult, *config.Config) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.Discovery, p.Config
 }
 
 // Enabled 返回运行期热重载是否可用（watcher 未被运行时错误禁用）。
@@ -38,18 +60,20 @@ func (p *CoreWatchProvider) Reason() string {
 }
 
 func (p *CoreWatchProvider) ReloadConfig() error {
+	_, cfg := p.snapshot()
 	var extensionDirs []string
-	if p.Config != nil {
-		extensionDirs = p.Config.ExtensionDirs
+	if cfg != nil {
+		extensionDirs = cfg.ExtensionDirs
 	}
 	disc := watch.NewDiscovery(p.BaseDir, p.LogDir, extensionDirs...)
 	newDiscovery := disc.Scan()
-	p.Discovery = newDiscovery
+	p.SetDiscovery(newDiscovery)
 	return nil
 }
 
 func (p *CoreWatchProvider) GetDiscovery() *DiscoveryResultInfo {
-	if p.Discovery == nil {
+	disc, _ := p.snapshot()
+	if disc == nil {
 		return nil
 	}
 
@@ -58,7 +82,7 @@ func (p *CoreWatchProvider) GetDiscovery() *DiscoveryResultInfo {
 		GlobalExts: make(map[string]ExtensionDiscoveryInfo),
 	}
 
-	for name, svc := range p.Discovery.Services {
+	for name, svc := range disc.Services {
 		sdi := ServiceDiscoveryInfo{
 			Name:       name,
 			ConfigPath: svc.ConfigPath,
@@ -74,7 +98,7 @@ func (p *CoreWatchProvider) GetDiscovery() *DiscoveryResultInfo {
 		result.Services[name] = sdi
 	}
 
-	for name, ext := range p.Discovery.GlobalExts {
+	for name, ext := range disc.GlobalExts {
 		result.GlobalExts[name] = ExtensionDiscoveryInfo{
 			Name:       name,
 			ConfigPath: ext.ConfigPath,

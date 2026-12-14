@@ -24,19 +24,58 @@ func ReadLines(r io.Reader, limit int, fn func(line string)) error {
 		limit = len(TruncationMarker) + 1
 	}
 
-	br := bufio.NewReaderSize(r, limit)
+	br := bufio.NewReaderSize(r, limit+16)
+	var buf strings.Builder
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			emitLine(line, limit, fn)
-		}
-		if err != nil {
-			if err == io.EOF {
-				return nil
+		buf.Reset()
+		overflow := false
+		for {
+			chunk, err := br.ReadSlice('\n')
+			if len(chunk) > 0 && !overflow {
+				remaining := (limit + 2) - buf.Len() // 预留 \r\n
+				if remaining > 0 {
+					if len(chunk) <= remaining {
+						buf.Write(chunk)
+					} else {
+						buf.Write(chunk[:remaining])
+						overflow = true
+					}
+				} else {
+					overflow = true
+				}
 			}
-			return err
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			if buf.Len() > 0 {
+				raw := buf.String()
+				if overflow {
+					emitOverflowLine(raw, limit, fn)
+				} else {
+					emitLine(raw, limit, fn)
+				}
+			}
+			if err != nil {
+				if err == io.EOF {
+					return nil
+				}
+				return err
+			}
+			break
 		}
 	}
+}
+
+func emitOverflowLine(raw string, limit int, fn func(string)) {
+	line := stripDelim(raw)
+	keep := limit - len(TruncationMarker)
+	if keep < 0 {
+		keep = 0
+	}
+	if len(line) > keep {
+		line = line[:keep]
+	}
+	fn(line + TruncationMarker)
 }
 
 // emitLine 去掉行尾换行后交给 fn，必要时按 limit 截断并追加 TruncationMarker。

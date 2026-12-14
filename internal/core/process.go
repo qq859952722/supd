@@ -10,6 +10,44 @@ import (
 	"time"
 )
 
+// managedPIDRegistry 记录由 core.StartProcess / StartIsolatedProcess 启动的受管子进程 PID
+// （含服务、扩展等），防止 PID 1 ZombieReaper 抢先 Wait4 收割导致 exec.Cmd.Wait() 报 ECHILD（A-13-001 修复）。
+var (
+	managedPIDMu   sync.RWMutex
+	managedPIDSet  = make(map[int]struct{})
+)
+
+// RegisterManagedPID 注册由 supd 内部通过 exec.Cmd.Wait 管理的子进程 PID。
+func RegisterManagedPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	managedPIDMu.Lock()
+	managedPIDSet[pid] = struct{}{}
+	managedPIDMu.Unlock()
+}
+
+// UnregisterManagedPID 注销已由 exec.Cmd.Wait 回收的受管子进程 PID。
+func UnregisterManagedPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	managedPIDMu.Lock()
+	delete(managedPIDSet, pid)
+	managedPIDMu.Unlock()
+}
+
+// IsManagedPID 判断指定 PID 是否正由 supd 内部 exec.Cmd.Wait 托管。
+func IsManagedPID(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	managedPIDMu.RLock()
+	_, ok := managedPIDSet[pid]
+	managedPIDMu.RUnlock()
+	return ok
+}
+
 // Process 代表一个被监督的子进程
 // REQ-F-006: fork+exec+进程组
 // REQ-F-011: 进程管理核心机制
@@ -70,6 +108,7 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdoutPipe.Close()
 		return nil, fmt.Errorf("process %s: stderr pipe: %w", name, err)
 	}
 
@@ -77,6 +116,7 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("process %s: start failed: %w", name, err)
 	}
+	RegisterManagedPID(cmd.Process.Pid)
 
 	p := &Process{
 		name:   name,
@@ -97,8 +137,9 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 // 安全：多次调用不会 panic，后续调用返回首次结果
 func (p *Process) Wait() (exitCode int, signaled bool, sig syscall.Signal) {
 	p.waitOnce.Do(func() {
+		defer close(p.done)
+		defer UnregisterManagedPID(p.pid)
 		err := p.cmd.Wait()
-		close(p.done)
 
 		if err == nil {
 			// 进程正常退出，exit code = 0

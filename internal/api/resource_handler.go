@@ -79,16 +79,17 @@ func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if s.stateProvider != nil {
-		if _, exists := s.stateProvider.GetServiceState(name); !exists {
-			respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
-			return
-		}
+	if s.stateProvider == nil {
+		respondError(w, errors.ErrInternal, "state provider not configured")
+		return
 	}
-
 	info, exists := s.stateProvider.GetServiceState(name)
-	if !exists || info.PID == 0 {
-		respondJSON(w, http.StatusOK, ResourceResponse{})
+	if !exists {
+		respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
+		return
+	}
+	if info.PID == 0 {
+		respondJSON(w, http.StatusOK, ResourceResponse{Ports: []PortInfo{}})
 		return
 	}
 
@@ -136,15 +137,16 @@ func (s *Server) handleServiceProcesses(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if s.stateProvider != nil {
-		if _, exists := s.stateProvider.GetServiceState(name); !exists {
-			respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
-			return
-		}
+	if s.stateProvider == nil {
+		respondError(w, errors.ErrInternal, "state provider not configured")
+		return
 	}
-
 	info, exists := s.stateProvider.GetServiceState(name)
-	if !exists || info.PID == 0 {
+	if !exists {
+		respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
+		return
+	}
+	if info.PID == 0 {
 		respondJSON(w, http.StatusOK, ProcessListResponse{Processes: []ProcessInfo{}})
 		return
 	}
@@ -159,5 +161,8 @@ func (s *Server) handleServiceProcesses(w http.ResponseWriter, r *http.Request) 
 		processes = collectProcessTreeByCommand(info.PID, cmdPattern)
 	}
 
+	if processes == nil {
+		processes = []ProcessInfo{}
+	}
 	respondJSON(w, http.StatusOK, ProcessListResponse{Processes: processes})
 }

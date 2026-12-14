@@ -4,6 +4,10 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -74,9 +78,11 @@ func (h *SignalHandler) Stop() {
 //   - reapZombies 用 Wait4(-1, WNOHANG) 循环批量回收所有死亡子进程，
 //     与触发信号数量无关
 type ZombieReaper struct {
-	sigChld chan os.Signal
-	stopCh  chan struct{}
-	stopped chan struct{}
+	sigChld   chan os.Signal
+	stopCh    chan struct{}
+	stopped   chan struct{}
+	mu        sync.RWMutex
+	isManaged func(pid int) bool
 }
 
 // NewZombieReaper 创建僵尸进程回收器
@@ -86,6 +92,14 @@ func NewZombieReaper() *ZombieReaper {
 		stopCh:  make(chan struct{}),
 		stopped: make(chan struct{}),
 	}
+}
+
+// SetManagedPIDCheck 注册受管子进程 PID 判定回调，避免 PID 1 回收器抢先 Wait4(-1)
+// 偷走由 exec.Cmd.Wait() 同步等待的受管服务进程退出码。
+func (r *ZombieReaper) SetManagedPIDCheck(fn func(pid int) bool) {
+	r.mu.Lock()
+	r.isManaged = fn
+	r.mu.Unlock()
 }
 
 // Start 启动僵尸进程回收 goroutine
@@ -102,9 +116,9 @@ func (r *ZombieReaper) Start() {
 		for {
 			select {
 			case <-r.sigChld:
-				reapZombies()
+				r.reap()
 			case <-ticker.C:
-				reapZombies()
+				r.reap()
 			case <-r.stopCh:
 				signal.Stop(r.sigChld)
 				return
@@ -125,6 +139,62 @@ func (r *ZombieReaper) Stop() {
 		close(r.stopCh)
 	}
 	<-r.stopped
+}
+
+func (r *ZombieReaper) reap() {
+	r.mu.RLock()
+	fn := r.isManaged
+	r.mu.RUnlock()
+	if fn == nil {
+		reapZombies()
+		return
+	}
+	reapUnmanagedZombies(fn)
+}
+
+// reapUnmanagedZombies 扫描 /proc 中父进程为当前进程的僵尸子进程，
+// 仅对非受管孤儿子进程调用 Wait4(pid, WNOHANG)，防止抢收 exec.Cmd.Wait() 正在等待的受管进程。
+func reapUnmanagedZombies(isManaged func(pid int) bool) {
+	myPID := os.Getpid()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || pid == myPID {
+			continue
+		}
+		if isManaged(pid) {
+			continue
+		}
+		statBytes, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		// /proc/<pid>/stat 格式: "<pid> (<comm>) <state> <ppid> ..."
+		raw := string(statBytes)
+		rparen := strings.LastIndexByte(raw, ')')
+		if rparen < 0 || rparen+2 >= len(raw) {
+			continue
+		}
+		fields := strings.Fields(raw[rparen+2:])
+		if len(fields) < 2 || fields[0] != "Z" {
+			continue
+		}
+		ppid, err := strconv.Atoi(fields[1])
+		if err != nil || ppid != myPID {
+			continue
+		}
+		var status syscall.WaitStatus
+		wpid, err := syscall.Wait4(pid, &status, syscall.WNOHANG, nil)
+		if err == nil && wpid > 0 {
+			slog.Debug("回收非受管僵尸孤儿进程", "pid", wpid, "status", status)
+		}
+	}
 }
 
 // reapZombies 回收所有已结束的子进程（WNOHANG 非阻塞）

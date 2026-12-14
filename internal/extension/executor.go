@@ -67,8 +67,10 @@ func NewExecutor(logDir, baseDir string) *Executor {
 // REQ-F-028: 三层运行时来源（config > scan > builtin）
 // REQ-F-029: 运行时可用性校验
 func (e *Executor) SetRuntimes(configRuntimes map[string]string, discoveredRuntimes map[string]string) {
+	e.mu.Lock()
 	e.runtimes = configRuntimes
 	e.discoveredRuntimes = discoveredRuntimes
+	e.mu.Unlock()
 }
 
 // execContext 构建后的执行上下文（Steps 1-5 输出）
@@ -182,7 +184,11 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 	// Step 3: 构造命令：<runtime 路径> entry 或 entry
 	runtimePath := ""
 	if meta.Runtime != "" {
-		registry := config.BuildRegistryAt(e.baseDir, e.runtimes, e.discoveredRuntimes)
+		e.mu.RLock()
+		cfgRuntimes := e.runtimes
+		discRuntimes := e.discoveredRuntimes
+		e.mu.RUnlock()
+		registry := config.BuildRegistryAt(e.baseDir, cfgRuntimes, discRuntimes)
 		rt, err := config.Resolve(registry, meta.Runtime)
 		if err != nil {
 			return nil, fmt.Errorf("extension %s runtime %q: %w", meta.Name, meta.Runtime, err)
@@ -331,7 +337,19 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 					update.resultLevel = r.ResultStatus
 					update.resultMsg = r.Message
 				}
-				protocolCh <- update
+				// A-03-002 修复：非阻塞 latest-wins 写入，防止输出 >64 条 ::result:: 时死锁 stdout reader
+				select {
+				case protocolCh <- update:
+				default:
+					select {
+					case <-protocolCh:
+					default:
+					}
+					select {
+					case protocolCh <- update:
+					default:
+					}
+				}
 				// 实时回调：更新 TaskManager 中的结果消息
 				if onProgress != nil {
 					onProgress(update.progress, update.resultMsg)
@@ -515,15 +533,19 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 	}
 
 	// Step 6: 启动进程（隔离或原生）
+	shortRunID := ec.runID
+	if len(shortRunID) > 8 {
+		shortRunID = shortRunID[:8]
+	}
 	var process *core.Process
 	if ec.isolation != nil {
 		process, err = core.StartIsolatedProcess(
-			fmt.Sprintf("ext:%s[%s]", meta.Name, ec.runID[:8]),
+			fmt.Sprintf("ext:%s[%s]", meta.Name, shortRunID),
 			*ec.isolation,
 		)
 	} else {
 		process, err = core.StartProcess(
-			fmt.Sprintf("ext:%s[%s]", meta.Name, ec.runID[:8]),
+			fmt.Sprintf("ext:%s[%s]", meta.Name, shortRunID),
 			ec.command,
 			ec.envSlice,
 			ec.workDir,

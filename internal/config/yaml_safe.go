@@ -75,7 +75,43 @@ func safeParse(data []byte, opts SafeYAMLOptions) (*yaml.Node, error) {
 		return nil, err
 	}
 
+	// 第五步：H-01-001 拒绝非标准自定义 YAML 标签（如 !!python/object 或 !custom）
+	visitedTag := make(map[*yaml.Node]bool)
+	if err := validateNodeTags(&node, visitedTag); err != nil {
+		return nil, err
+	}
+
 	return &node, nil
+}
+
+var allowedYAMLTags = map[string]bool{
+	"":            true,
+	"!!null":      true,
+	"!!bool":      true,
+	"!!int":       true,
+	"!!float":     true,
+	"!!str":       true,
+	"!!seq":       true,
+	"!!map":       true,
+	"!!timestamp": true,
+	"!!binary":    true,
+	"!!merge":     true,
+}
+
+func validateNodeTags(node *yaml.Node, visited map[*yaml.Node]bool) error {
+	if node == nil || visited[node] {
+		return nil
+	}
+	visited[node] = true
+	if node.Tag != "" && !allowedYAMLTags[node.Tag] {
+		return fmt.Errorf("yaml disallowed tag %q at line %d", node.Tag, node.Line)
+	}
+	for _, child := range node.Content {
+		if err := validateNodeTags(child, visited); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SafeUnmarshal 安全YAML解析，先解析到Node树校验深度和别名数，再解码到目标结构体

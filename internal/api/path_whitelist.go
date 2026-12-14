@@ -126,6 +126,9 @@ func (v *PathValidator) safeResolve(absPath string) (string, error) {
 
 // Validate 校验读路径并返回解析后的绝对路径。
 func (v *PathValidator) Validate(requestedPath string) (string, error) {
+	if strings.ContainsRune(requestedPath, 0) {
+		return "", errors.NewServiceError(errors.ErrInvalidRequest, "path must not contain NUL byte")
+	}
 	if strings.Contains(requestedPath, "..") {
 		return "", errors.NewServiceError(errors.ErrInvalidRequest,
 			fmt.Sprintf("path must not contain '..': %s", requestedPath))

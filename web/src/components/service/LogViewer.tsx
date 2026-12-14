@@ -74,13 +74,7 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const isAutoScroll = useRef(true)
   const sinceRef = useRef<string>('')
-  const pausedRef = useRef(false)
   const abortRef = useRef<AbortController | null>(null)
-
-  // 同步暂停状态到 ref（避免长轮询循环读到旧值）
-  useEffect(() => {
-    pausedRef.current = isPaused
-  }, [isPaused])
 
   useEffect(() => {
     if (isAutoScroll.current && containerRef.current) {
@@ -94,14 +88,24 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
     isAutoScroll.current = scrollHeight - scrollTop - clientHeight < 50
   }, [])
 
+  // E-EXP-001 修复：切换服务时清空旧日志与游标
+  useEffect(() => {
+    setLogs([])
+    sinceRef.current = ''
+  }, [serviceName])
+
   // 长轮询循环：wait=true 让后端挂起最多 30s，有新日志立即返回
   // spec L1133/L1251: 实时数据用长轮询（30 秒挂起，有数据立即返回）
   useEffect(() => {
-    if (!serviceName) return
+    if (!serviceName || isPaused) return
     let cancelled = false
 
     const poll = async () => {
-      while (!cancelled && !pausedRef.current) {
+      while (!cancelled) {
+        if (document.visibilityState === 'hidden') {
+          await new Promise((resolve) => setTimeout(resolve, 1_000))
+          continue
+        }
         const controller = new AbortController()
         abortRef.current = controller
         try {
@@ -138,6 +142,7 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
             })
           }
         } catch {
+          if (cancelled) break
           // 错误时短暂等待后重试，避免紧密循环
           await new Promise((resolve) => setTimeout(resolve, 2_000))
         }
@@ -150,7 +155,7 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
       cancelled = true
       abortRef.current?.abort()
     }
-  }, [serviceName])
+  }, [serviceName, isPaused])
 
   const handleClear = () => setLogs([])
 

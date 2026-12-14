@@ -189,11 +189,6 @@ func (p *CoreOperationProvider) GetOperation(ctx context.Context, id string) (*O
 	if !ok {
 		return nil, false
 	}
-	responders := info.Responders
-	if responders == nil {
-		// nil 切片序列化为 null，与 R2-17 同理统一兜底为空数组。
-		responders = []extension.ResponderRef{}
-	}
 	return &OperationDetail{
 		OperationCard: cardFromInfo(*info, p.registry.Warnings(id)),
 	}, true

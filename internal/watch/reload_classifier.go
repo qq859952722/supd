@@ -172,6 +172,18 @@ func classifyServiceChange(filePath string, old, new_ *config.ServiceConfig) []C
 	if old.Group != new_.Group {
 		needRestartFields = append(needRestartFields, "group")
 	}
+	if old.UID != new_.UID {
+		needRestartFields = append(needRestartFields, "uid")
+	}
+	if old.GID != new_.GID {
+		needRestartFields = append(needRestartFields, "gid")
+	}
+	if !intSliceEqual(old.Groups, new_.Groups) {
+		needRestartFields = append(needRestartFields, "groups")
+	}
+	if old.Runtime != new_.Runtime {
+		needRestartFields = append(needRestartFields, "runtime")
+	}
 	if old.Workdir != new_.Workdir {
 		needRestartFields = append(needRestartFields, "workdir")
 	}
@@ -314,19 +326,11 @@ func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) [
 func classifyConfigChange(filePath string, old, new_ *config.Config) []ClassifiedChange {
 	var changes []ClassifiedChange
 
-	// http_listen/auth_mode/auth_token/local_networks → NeedSupdRestart
+	// http_listen/extension_dirs → NeedSupdRestart
+	// A-06-002 修复：auth_mode/auth_token/local_networks 已由 DynamicAuthMiddleware 动态立即生效，移入 immediateFields
 	needSupdRestartFields := []string{}
 	if old.Settings.HTTPListen != new_.Settings.HTTPListen {
 		needSupdRestartFields = append(needSupdRestartFields, "settings.http_listen")
-	}
-	if old.Settings.AuthMode != new_.Settings.AuthMode {
-		needSupdRestartFields = append(needSupdRestartFields, "settings.auth_mode")
-	}
-	if old.Settings.AuthToken != new_.Settings.AuthToken {
-		needSupdRestartFields = append(needSupdRestartFields, "settings.auth_token")
-	}
-	if !sliceEqual(old.Settings.LocalNetworks, new_.Settings.LocalNetworks) {
-		needSupdRestartFields = append(needSupdRestartFields, "settings.local_networks")
 	}
 	// extension_dirs 的扫描结果可立即刷新，但 fsnotify 根集合仅在启动时建立。
 	if !sliceEqual(old.ExtensionDirs, new_.ExtensionDirs) {
@@ -341,8 +345,17 @@ func classifyConfigChange(filePath string, old, new_ *config.Config) []Classifie
 		})
 	}
 
-	// log_*/shutdown_grace_seconds/extension_*/max_upload_size_mb/run_history_retention_seconds/file_history_versions → Immediate
+	// auth_*/local_networks/log_*/shutdown_grace_seconds/extension_*/max_upload_size_mb/run_history_retention_seconds/file_history_versions → Immediate
 	immediateFields := []string{}
+	if old.Settings.AuthMode != new_.Settings.AuthMode {
+		immediateFields = append(immediateFields, "settings.auth_mode")
+	}
+	if old.Settings.AuthToken != new_.Settings.AuthToken {
+		immediateFields = append(immediateFields, "settings.auth_token")
+	}
+	if !sliceEqual(old.Settings.LocalNetworks, new_.Settings.LocalNetworks) {
+		immediateFields = append(immediateFields, "settings.local_networks")
+	}
 	if old.Settings.LogMaxSizeMB != new_.Settings.LogMaxSizeMB {
 		immediateFields = append(immediateFields, "settings.log_max_size_mb")
 	}
@@ -614,6 +627,18 @@ func triggerSupdLifecyclesEqual(a, b []config.TriggerSupdLifecycle) bool {
 	return true
 }
 
+func intSliceEqual(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // actionsEqual 比较两个 Action 切片是否相等
 func actionsEqual(a, b []config.Action) bool {
 	if len(a) != len(b) {
@@ -622,7 +647,8 @@ func actionsEqual(a, b []config.Action) bool {
 	for i := range a {
 		if a[i].ID != b[i].ID ||
 			a[i].Label != b[i].Label ||
-			a[i].ButtonStyle != b[i].ButtonStyle {
+			a[i].ButtonStyle != b[i].ButtonStyle ||
+			!sliceEqual(a[i].Operations, b[i].Operations) {
 			return false
 		}
 	}

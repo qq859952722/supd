@@ -1,6 +1,7 @@
 package api
 
 import (
+	stderrors "errors"
 	"io"
 	"net/http"
 
@@ -52,14 +53,22 @@ func (s *Server) handleUploadRuntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 限制上传大小
+	// D-06-002 修复：始终强制设置 MaxBytesReader（config 未配置时默认 100MB）
+	maxBytes := int64(MaxUploadSize)
 	if s.config != nil && s.config.Settings.MaxUploadSizeMB > 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, int64(s.config.Settings.MaxUploadSizeMB)*1024*1024)
+		maxBytes = int64(s.config.Settings.MaxUploadSizeMB) * 1024 * 1024
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
-		respondError(w, errors.ErrFileTooLarge, "request body too large")
+		// D-06-002 修复：区分 MaxBytesError(413) 与网络中断/读取错误(400)
+		var maxErr *http.MaxBytesError
+		if stderrors.As(err, &maxErr) {
+			respondError(w, errors.ErrFileTooLarge, "request body too large")
+			return
+		}
+		respondError(w, errors.ErrInvalidRequest, "failed to read request body")
 		return
 	}
 

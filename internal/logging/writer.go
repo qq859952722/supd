@@ -20,6 +20,7 @@ type LogWriter struct {
 	path      string
 	stopCh    chan struct{}
 	flushDone chan struct{}
+	closeOnce sync.Once
 }
 
 // NewLogWriter 创建日志写入器，自动创建目录
@@ -58,8 +59,9 @@ func (w *LogWriter) flushLoop() {
 		case <-ticker.C:
 			w.mu.Lock()
 			if err := w.buf.Flush(); err != nil {
-				// 不通过 log/slog 避免递归；写 stderr 是最后手段
+				// 不通过 log/slog 避免递归；写 stderr 是最后手段，并重置 bufio.Writer 清除粘性错误
 				fmt.Fprintf(os.Stderr, "supd: log flush failed for %s: %v\n", w.path, err)
+				w.buf.Reset(w.file)
 			}
 			w.mu.Unlock()
 		case <-w.stopCh:
@@ -74,28 +76,39 @@ func (w *LogWriter) flushLoop() {
 func (w *LogWriter) Write(line []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.buf.Write(line)
+	n, err := w.buf.Write(line)
+	if err != nil {
+		// G-01-001 修复：清除 bufio.Writer 粘性错误，避免磁盘恢复后永久无法写入
+		w.buf.Reset(w.file)
+		return n, err
+	}
+	return n, nil
 }
 
 // Close 关闭日志文件
 // G-01-001: 停止定期 Flush goroutine，Flush 剩余缓冲数据后关闭文件
 // C-01-002 修复：检查 Flush 错误，避免丢失最后一批日志行（最多 64KB）
 func (w *LogWriter) Close() error {
-	// 先停止定期 Flush goroutine（不持有 mutex，避免死锁）
-	close(w.stopCh)
-	<-w.flushDone
+	var closeErr error
+	w.closeOnce.Do(func() {
+		// 先停止定期 Flush goroutine（不持有 mutex，避免死锁）
+		close(w.stopCh)
+		<-w.flushDone
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	// Flush 剩余缓冲数据，失败时优先返回 Flush 错误（文件仍尝试关闭）
-	if err := w.buf.Flush(); err != nil {
-		// C-01-001 修复：文件 Close 失败记录到 stderr fallback
-		if cerr := w.file.Close(); cerr != nil {
-			stderrWarn("log writer close after flush failed failed", cerr)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		// Flush 剩余缓冲数据，失败时优先返回 Flush 错误（文件仍尝试关闭）
+		if err := w.buf.Flush(); err != nil {
+			// C-01-001 修复：文件 Close 失败记录到 stderr fallback
+			if cerr := w.file.Close(); cerr != nil {
+				stderrWarn("log writer close after flush failed failed", cerr)
+			}
+			closeErr = fmt.Errorf("flush log buffer: %w", err)
+			return
 		}
-		return fmt.Errorf("flush log buffer: %w", err)
-	}
-	return w.file.Close()
+		closeErr = w.file.Close()
+	})
+	return closeErr
 }
 
 // Sync 刷盘

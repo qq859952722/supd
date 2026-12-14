@@ -136,7 +136,10 @@ func NewActionTracker(policy ConcurrencyPolicy, debounceMs int) *ActionTracker {
 // REQ-F-018, 2.2.7: 同一 action 多次触发的行为由 concurrency 字段控制
 // parentCtx: 父 context，取消时会传播到任务 context
 func (t *ActionTracker) Apply(parentCtx context.Context, runID string, execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
-	switch t.policy {
+	t.mu.Lock()
+	policy := t.policy
+	t.mu.Unlock()
+	switch policy {
 	case PolicyReplace:
 		return t.applyReplace(parentCtx, runID, execute)
 	case PolicySerialize:
@@ -294,6 +297,20 @@ func (t *ActionTracker) applyDebounce(parentCtx context.Context, runID string, e
 
 	t.mu.Lock()
 
+	// B-05-001 修复：持锁复查策略与 debouncer 是否在热重载切换策略时变为 nil，避免 TOCTOU nil pointer panic
+	if t.policy != PolicyDebounce || t.debouncer == nil {
+		policy := t.policy
+		t.mu.Unlock()
+		switch policy {
+		case PolicySerialize:
+			return t.applySerialize(parentCtx, runID, execute)
+		case PolicyParallel:
+			return t.applyParallel(parentCtx, runID, execute)
+		default:
+			return t.applyReplace(parentCtx, runID, execute)
+		}
+	}
+
 	// 如果有之前的 debounce 待执行任务，取消它
 	if t.debouncePending != nil {
 		t.debouncePending.resultCh <- applyResult{
@@ -318,9 +335,24 @@ func (t *ActionTracker) applyDebounce(parentCtx context.Context, runID string, e
 
 	t.mu.Unlock()
 
-	// 等待结果
-	ar := <-resultCh
-	return ar.result, ar.err
+	// 等待结果或响应父 context 取消（B-04-001 修复：防止停机或请求取消时 goroutine 永久悬挂）
+	select {
+	case ar := <-resultCh:
+		return ar.result, ar.err
+	case <-parentCtx.Done():
+		t.mu.Lock()
+		if t.debouncePending != nil && t.debouncePending.runID == runID {
+			t.debouncePending = nil
+			if t.debouncer != nil {
+				t.debouncer.Stop()
+			}
+		}
+		t.mu.Unlock()
+		return &RunResult{
+			RunID: runID,
+			State: TaskCanceled,
+		}, parentCtx.Err()
+	}
 }
 
 // executeDebouncePending 执行 debounce 待执行任务
@@ -545,6 +577,8 @@ func (m *ConcurrencyManager) GetTracker(serviceName, extName, actionID string, p
 	m.mu.RUnlock()
 
 	if ok {
+		// A-04-001 修复：热重载修改 concurrency 策略或 debounce 秒数时同步刷新已有 tracker
+		tracker.UpdatePolicy(policy, debounceMs)
 		return tracker
 	}
 
@@ -554,12 +588,44 @@ func (m *ConcurrencyManager) GetTracker(serviceName, extName, actionID string, p
 	// Double-check after acquiring write lock
 	tracker, ok = m.trackers[key]
 	if ok {
+		tracker.UpdatePolicy(policy, debounceMs)
 		return tracker
 	}
 
 	tracker = NewActionTracker(policy, debounceMs)
 	m.trackers[key] = tracker
 	return tracker
+}
+
+// UpdatePolicy 并发安全地更新已有 tracker 的并发策略与防抖时长
+func (t *ActionTracker) UpdatePolicy(policy ConcurrencyPolicy, debounceMs int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.policy = policy
+	if policy == PolicyDebounce && debounceMs <= 0 {
+		debounceMs = 1000
+	}
+	if debounceMs != t.debounceMs || (policy == PolicyDebounce && t.debouncer == nil) {
+		t.debounceMs = debounceMs
+		if t.debouncer != nil {
+			t.debouncer.Stop()
+		}
+		// B-05-001 修复：停用旧 debouncer 时释放等待中的 debouncePending，防止调用方 goroutine 永久悬挂
+		if t.debouncePending != nil {
+			t.debouncePending.resultCh <- applyResult{
+				result: &RunResult{
+					RunID: t.debouncePending.runID,
+					State: TaskCanceled,
+				},
+			}
+			t.debouncePending = nil
+		}
+		if policy == PolicyDebounce && debounceMs > 0 {
+			t.debouncer = NewDebouncer(time.Duration(debounceMs) * time.Millisecond)
+		} else {
+			t.debouncer = nil
+		}
+	}
 }
 
 // MarkDraining 标记关机阶段。调用方应在提交新扩展任务前检查 IsDraining。

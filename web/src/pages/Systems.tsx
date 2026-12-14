@@ -97,7 +97,7 @@ export default function SystemsPage() {
   // 编辑抽屉状态
   const [editingSystem, setEditingSystem] = useState<VirtualSystemItem | null>(null)
 
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['virtual-systems'],
     queryFn: () => apiGet<VirtualSystemsResponse>('/api/systems'),
   })
@@ -250,7 +250,18 @@ export default function SystemsPage() {
 
       {/* 虚拟系统紧凑卡片网格 */}
       {isLoading ? (
-        <div className="py-12 text-center text-sm text-[var(--color-text-tertiary)]">加载虚拟系统列表...</div>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+          {[1, 2, 3].map((i) => (
+            <div key={i} className="h-40 rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-primary)] animate-pulse" />
+          ))}
+        </div>
+      ) : isError ? (
+        <Card>
+          <CardContent className="py-12 text-center space-y-3">
+            <p className="text-sm font-medium text-[var(--color-text-error)]">加载虚拟系统列表失败</p>
+            <Button variant="default" size="sm" onClick={() => refetch()}>重试</Button>
+          </CardContent>
+        </Card>
       ) : filteredSystems.length === 0 ? (
         <Card>
           <CardContent className="py-12 text-center space-y-3">

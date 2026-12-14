@@ -1,4 +1,4 @@
-// REQ-D-009: 22 个标准错误码 + HTTP 状态码映射 + 统一错误响应格式
+// REQ-D-009: 26 个标准错误码（含 4 个虚拟系统/隔离错误码）+ HTTP 状态码映射 + 统一错误响应格式
 
 package cli
 
@@ -24,6 +24,10 @@ var cliErrorMessages = map[string]string{
 	"FILE_PERMISSION":        "文件权限不足",
 	"FILE_TOO_LARGE":         "文件大小超过上传限制",
 	"FILE_ACCESS_DENIED":     "文件访问被拒绝",
+	"SYSTEM_NOT_FOUND":       "虚拟系统不存在",
+	"SYSTEM_EXISTS":          "虚拟系统已存在",
+	"SYSTEM_IN_USE":          "虚拟系统正被服务使用，无法删除",
+	"ISOLATION_UNSUPPORTED":  "当前环境不支持隔离运行（需 Linux 且具备 CAP_SYS_ADMIN 权限）",
 	"INVALID_REQUEST":        "请求参数错误",
 	"INTERNAL_ERROR":         "服务器内部错误，请查看服务端日志",
 }

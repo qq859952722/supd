@@ -490,9 +490,13 @@ func FileContentFromArchive(r io.Reader, names []string) (map[string][]byte, err
 
 		base := filepath.Base(header.Name)
 		if want[base] {
-			data, err := io.ReadAll(tr)
+			const maxPreviewFileBytes = 10 << 20 // 10MB 防 gzip 压缩炸弹 OOM
+			data, err := io.ReadAll(io.LimitReader(tr, maxPreviewFileBytes+1))
 			if err != nil {
 				return nil, err
+			}
+			if int64(len(data)) > maxPreviewFileBytes {
+				return nil, fmt.Errorf("archive entry %s exceeds max allowed preview size (%d bytes)", header.Name, maxPreviewFileBytes)
 			}
 			result[header.Name] = data
 		}

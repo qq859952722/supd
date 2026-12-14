@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/robfig/cron/v3"
 )
@@ -24,17 +25,28 @@ var shellMetaChars = map[rune]bool{
 	'\r': true,
 }
 
-// extensionHardLimit 扩展执行时长硬上限（秒）
+// extensionHardLimit 扩展执行时长硬上限（秒，原子变量保证并发安全）
 // K-02-001: 默认为编译期常量 ExtensionHardLimitSeconds（REQ-2.2.8: 1800）
-// 运行时可通过 SetExtensionHardLimit 从 config.yaml 的 settings.extension_hard_limit_seconds 注入
-var extensionHardLimit = ExtensionHardLimitSeconds
+var extensionHardLimit atomic.Int64
+
+func init() {
+	extensionHardLimit.Store(int64(ExtensionHardLimitSeconds))
+}
 
 // SetExtensionHardLimit 从 config.yaml 注入 extension_hard_limit_seconds
 // 允许校验时使用用户配置的硬上限而非编译期常量
 func SetExtensionHardLimit(seconds int) {
 	if seconds > 0 {
-		extensionHardLimit = seconds
+		extensionHardLimit.Store(int64(seconds))
 	}
+}
+
+func getExtensionHardLimit() int {
+	v := int(extensionHardLimit.Load())
+	if v <= 0 {
+		return ExtensionHardLimitSeconds
+	}
+	return v
 }
 
 // validateEntryPath 校验扩展 entry 路径安全性。
@@ -77,6 +89,9 @@ func ValidateExtension(meta *ExtensionMeta) error {
 	if !serviceNameRegex.MatchString(meta.Name) {
 		return fmt.Errorf("name: invalid value %q, must match ^[a-z][a-z0-9-]*$", meta.Name)
 	}
+	if len(meta.Name) > 64 {
+		return fmt.Errorf("name: length %d exceeds max 64 characters", len(meta.Name))
+	}
 	if meta.Version == "" {
 		return fmt.Errorf("version: required")
 	}
@@ -97,8 +112,9 @@ func ValidateExtension(meta *ExtensionMeta) error {
 		return fmt.Errorf("timeout_seconds: must be positive, got %d", meta.TimeoutSeconds)
 	}
 	// K-02-001: 使用可配置的 extensionHardLimit 而非编译期常量
-	if meta.TimeoutSeconds > extensionHardLimit {
-		return fmt.Errorf("timeout_seconds: must be <= %d, got %d", extensionHardLimit, meta.TimeoutSeconds)
+	hardLimit := getExtensionHardLimit()
+	if meta.TimeoutSeconds > hardLimit {
+		return fmt.Errorf("timeout_seconds: must be <= %d, got %d", hardLimit, meta.TimeoutSeconds)
 	}
 
 	// concurrency 格式校验
@@ -176,18 +192,16 @@ func ValidateExtension(meta *ExtensionMeta) error {
 	}
 
 	// UID 模式数值校验：run_as_uid > 0（0=未设置），run_as_gid >= 0（0=等于 uid），groups 元素 > 0
-	// 防止负数经 uint32 转换回绕成大数（如 -1 → 4294967295）导致行为意外
-	if meta.RunAsUID != 0 {
-		if meta.RunAsUID < 0 {
-			return fmt.Errorf("run_as_uid: must be positive, got %d", meta.RunAsUID)
-		}
-		if meta.RunAsGID < 0 {
-			return fmt.Errorf("run_as_gid: must be non-negative, got %d (0 means = run_as_uid)", meta.RunAsGID)
-		}
-		for i, g := range meta.RunAsGroups {
-			if g <= 0 {
-				return fmt.Errorf("run_as_groups[%d]: must be positive, got %d", i, g)
-			}
+	// K-01-001 修复：无论 run_as_uid 是否设置均拦截负数 gid 与非正 groups
+	if meta.RunAsUID < 0 {
+		return fmt.Errorf("run_as_uid: must be positive, got %d", meta.RunAsUID)
+	}
+	if meta.RunAsGID < 0 {
+		return fmt.Errorf("run_as_gid: must be non-negative, got %d (0 means = run_as_uid)", meta.RunAsGID)
+	}
+	for i, g := range meta.RunAsGroups {
+		if g <= 0 {
+			return fmt.Errorf("run_as_groups[%d]: must be positive, got %d", i, g)
 		}
 	}
 

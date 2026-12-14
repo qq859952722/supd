@@ -26,29 +26,42 @@ var publicPaths = map[string]bool{
 	"/api/auth/verify": true,
 }
 
-// AuthMiddleware 返回基于认证模式的 chi 中间件。
+// AuthMiddleware 返回基于静态认证参数的 chi 中间件（兼容现有测试与独立调用）。
 // REQ-P-002: none 模式完全免认证
 // REQ-P-003: local_skip 模式，内网 IP 免认证，外网需 token
-// REQ-P-004: always_token 模式，任何访问都需 token
+// REQ-P-004: always_token 模式，任何 API 访问都需 token（放行非 /api/ 前端静态资源以展示登录弹窗）
 func AuthMiddleware(authMode string, authToken string, localNetworks []string) func(http.Handler) http.Handler {
-	networks := parseNetworks(localNetworks)
+	return DynamicAuthMiddleware(func() (string, string, []string) {
+		return authMode, authToken, localNetworks
+	})
+}
 
+// DynamicAuthMiddleware 每次请求动态读取最新认证配置（修复 D-02-002 运行期修改 auth_mode/token 不生效），
+// 并放行非 /api/ 的前端静态资源（修复 D-02-001 always_token 模式下 Web UI 首页 401 无法加载）。
+func DynamicAuthMiddleware(getConfig func() (authMode, authToken string, localNetworks []string)) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// 非 /api/ 路径属于 Web UI 静态资源与 SPA 路由，必须放行以加载登录页
+			if !strings.HasPrefix(r.URL.Path, "/api/") {
+				next.ServeHTTP(w, r)
+				return
+			}
 			// D-02-001 修复：公共端点跳过认证（health/auth-verify 自身不暴露敏感信息）
 			if publicPaths[r.URL.Path] {
 				next.ServeHTTP(w, r)
 				return
 			}
 
+			authMode, authToken, localNetworks := getConfig()
 			switch authMode {
-			case "none":
+			case "", "none":
 				// REQ-P-002: none 模式完全免认证
 				next.ServeHTTP(w, r)
 				return
 
 			case "local_skip":
 				// REQ-P-003: local_skip 模式
+				networks := parseNetworks(localNetworks)
 				clientIP := extractClientIP(r)
 				if isLocalIP(clientIP, networks) {
 					next.ServeHTTP(w, r)

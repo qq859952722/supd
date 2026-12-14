@@ -41,7 +41,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) eventFetcher(sinceNano int64, limit int) ([]any, int64, bool, error) {
 	events, hasMore := s.eventRing.Since(sinceNano, limit)
 
-	var result []any
+	result := make([]any, 0, len(events))
 	var newestNano int64
 	for _, e := range events {
 		event := Event{
@@ -78,7 +78,7 @@ func (s *Server) handleRecentEvents(w http.ResponseWriter, r *http.Request) {
 	// N-05-I2 修复：使用 Recent 获取最新 limit 条事件（而非 Since 返回的最旧事件）
 	events := s.eventRing.Recent(limit)
 
-	var result []Event
+	result := make([]Event, 0, len(events))
 	for _, e := range events {
 		result = append(result, Event{
 			Time:    e.Time.Format(time.RFC3339Nano),

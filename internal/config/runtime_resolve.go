@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/supdorg/supd/internal/errors"
 )
@@ -112,10 +114,15 @@ func List(registry *RuntimeRegistry) []*RuntimeEntry {
 }
 
 // BuildRegistryAt 按三层优先级构建运行时注册表，并将 config 来源的相对路径基于 baseDir 解析。
+// 裸命令或别名引用（不含路径分隔符）保留原值，交由 PATH 查找或别名解析器处理。
 func BuildRegistryAt(baseDir string, configRuntimes map[string]string, scanRuntimes map[string]string) *RuntimeRegistry {
 	resolved := make(map[string]string, len(configRuntimes))
 	for alias, path := range configRuntimes {
-		resolved[alias] = ResolvePath(baseDir, path)
+		if strings.Contains(path, "/") || strings.Contains(path, string(filepath.Separator)) {
+			resolved[alias] = ResolvePath(baseDir, path)
+		} else {
+			resolved[alias] = path
+		}
 	}
 	return BuildRegistry(resolved, scanRuntimes)
 }

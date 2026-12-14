@@ -58,6 +58,7 @@ type Dispatcher struct {
 	logDir           string
 	hardLimitSeconds int                 // REQ-F-019: config.yaml 的 extension_hard_limit_seconds
 	concurrencyMgr   *ConcurrencyManager // REQ-F-018: 并发策略管理器
+	mu               sync.RWMutex        // B-06-001 修复：保护 eventPublisher 与 globalEnvFiles 并发读写
 	eventPublisher   core.EventPublisher // P-03-001 修复：事件发布器
 	globalEnvFiles   []string            // config.yaml env_files；相对路径基于 baseDir
 }
@@ -77,12 +78,31 @@ func NewDispatcher(executor *Executor, baseDir, logDir string, hardLimitSeconds 
 // SetEventPublisher 注入事件发布器
 // P-03-001 修复：用于发布扩展执行相关事件
 func (d *Dispatcher) SetEventPublisher(publisher core.EventPublisher) {
+	d.mu.Lock()
 	d.eventPublisher = publisher
+	d.mu.Unlock()
 }
 
 // SetGlobalEnvFiles 注入 config.yaml 的全局环境文件加载顺序。
 func (d *Dispatcher) SetGlobalEnvFiles(paths []string) {
+	d.mu.Lock()
 	d.globalEnvFiles = append([]string(nil), paths...)
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) getEventPublisher() core.EventPublisher {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.eventPublisher
+}
+
+func (d *Dispatcher) getGlobalEnvFiles() []string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.globalEnvFiles) == 0 {
+		return nil
+	}
+	return append([]string(nil), d.globalEnvFiles...)
 }
 
 // SetRuntimes 更新扩展执行器使用的 runtime 配置与扫描结果。
@@ -524,8 +544,8 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 	// 传入 ctx 作为父 context，确保外部取消能传播到扩展任务
 
 	// P-03-001 修复：发布 extension_started 事件
-	if d.eventPublisher != nil {
-		d.eventPublisher.Publish("extension_started", map[string]any{
+	if pub := d.getEventPublisher(); pub != nil {
+		pub.Publish("extension_started", map[string]any{
 			"run_id":       runID,
 			"extension":    meta.Name,
 			"action":       actionID,
@@ -567,7 +587,7 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 	}
 
 	// P-03-001 修复：根据执行结果发布对应事件
-	if d.eventPublisher != nil && result != nil {
+	if pub := d.getEventPublisher(); pub != nil && result != nil {
 		eventType := "extension_completed"
 		switch result.State {
 		case TaskFailed:
@@ -577,7 +597,7 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 		case TaskTimeout:
 			eventType = "extension_timeout"
 		}
-		d.eventPublisher.Publish(eventType, map[string]any{
+		pub.Publish(eventType, map[string]any{
 			"run_id":    result.RunID,
 			"extension": result.ExtensionName,
 			"action":    result.ActionID,
@@ -619,9 +639,10 @@ func (d *Dispatcher) buildMergedEnv(tc TriggerContext) []string {
 	var layers []*config.EnvFile
 
 	// Layer 1: config.yaml env_files；未注入时保留旧行为，扫描 env/ 目录。
-	paths := make([]string, 0, len(d.globalEnvFiles))
-	if len(d.globalEnvFiles) > 0 {
-		for _, path := range d.globalEnvFiles {
+	globalEnvFiles := d.getGlobalEnvFiles()
+	paths := make([]string, 0, len(globalEnvFiles))
+	if len(globalEnvFiles) > 0 {
+		for _, path := range globalEnvFiles {
 			if path != "" {
 				paths = append(paths, config.ResolvePath(d.baseDir, path))
 			}

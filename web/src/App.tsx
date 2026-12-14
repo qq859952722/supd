@@ -96,32 +96,41 @@ function AppLayout() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
-  // S-07: 接入真实数据源 — 服务列表用于全局搜索
+  // S-07: 接入真实数据源 — 服务列表用于全局搜索（E-02-001 修复：后台轮询全部传 silent=true 避免断网 toast 风暴）
   const { data: servicesData } = useQuery({
     queryKey: ['services-list'],
-    queryFn: () => apiGet<{ services: Array<{ name: string; status: string }> }>('/api/services'),
+    queryFn: () => apiGet<{ services: Array<{ name: string; status: string }> }>('/api/services', undefined, true),
     refetchInterval: 10_000,
   })
 
   // S-07: 接入真实数据源 — 扩展列表用于全局搜索
   const { data: extensionsData } = useQuery({
     queryKey: ['extensions-list'],
-    queryFn: () => apiGet<Array<{ name: string; description?: string; service?: string }>>('/api/extensions'),
+    queryFn: () => apiGet<Array<{ name: string; description?: string; service?: string }>>('/api/extensions', undefined, true),
     refetchInterval: 10_000,
   })
 
   // E-07-001: 文件树用于全局搜索（§2.9.7 要求搜索文件名）
   const { data: filesTreeData } = useQuery({
     queryKey: ['files-tree-search'],
-    queryFn: () => apiGet<SearchFileNode[]>('/api/files/tree'),
+    queryFn: () => apiGet<SearchFileNode[]>('/api/files/tree', undefined, true),
     refetchInterval: 60_000,
+    enabled: searchOpen,
   })
 
-  // E-07-001: 最近事件用于全局搜索（§2.9.7 要求搜索事件内容）
+  // E-07-001 / G-03-001 修复：改用轻量 /api/system/events/recent 且仅打开搜索框时拉取，避免占用长轮询槽位
   const { data: eventsSearchData } = useQuery({
     queryKey: ['events-search'],
-    queryFn: () => apiGet<{ data: Array<{ time: string; type: string; payload: Record<string, unknown> }> }>('/api/events', { limit: 200 }),
+    queryFn: async () => {
+      const list = await apiGet<Array<{ time: string; type: string; payload: Record<string, unknown> }>>(
+        '/api/system/events/recent',
+        { limit: 200 },
+        true,
+      )
+      return { data: list ?? [] }
+    },
     refetchInterval: 30_000,
+    enabled: searchOpen,
   })
 
   // S-07: 接入真实数据源 — 运行中任务用于底部浮窗
@@ -136,7 +145,7 @@ function AppLayout() {
       progress?: number
       started_at: string
       finished_at?: string
-    }>>('/api/extensions/runs?include_recent=true'),
+    }>>('/api/extensions/runs?include_recent=true', undefined, true),
     refetchInterval: 3_000,
   })
 

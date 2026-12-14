@@ -33,6 +33,10 @@ const errorCodeMessages: Record<string, string> = {
   FILE_PERMISSION: '文件权限不足',
   FILE_TOO_LARGE: '文件大小超过上传限制',
   FILE_ACCESS_DENIED: '文件访问被拒绝',
+  SYSTEM_NOT_FOUND: '虚拟系统不存在',
+  SYSTEM_EXISTS: '虚拟系统已存在',
+  SYSTEM_IN_USE: '虚拟系统正被服务使用，无法删除',
+  ISOLATION_UNSUPPORTED: '当前环境不支持隔离运行（需 Linux 且具备 CAP_SYS_ADMIN 权限）',
   INVALID_REQUEST: '请求参数错误',
   INTERNAL_ERROR: '服务器内部错误，请查看服务端日志',
   NOT_FOUND: '接口不存在',
@@ -118,7 +122,16 @@ async function handleResponse<T>(response: Response, silent = false): Promise<T>
     return undefined as T
   }
 
-  const body = await response.json()
+  // E-02-002 修复：容错解析非 JSON 响应体（如反代 HTML 502/504），避免裸抛 SyntaxError
+  const rawText = await response.text()
+  let body: unknown = undefined
+  if (rawText) {
+    try {
+      body = JSON.parse(rawText)
+    } catch {
+      body = { code: response.ok ? '' : 'INTERNAL_ERROR', message: rawText.slice(0, 200) }
+    }
+  }
 
   if (!response.ok) {
     if (response.status === 401) {
@@ -128,8 +141,8 @@ async function handleResponse<T>(response: Response, silent = false): Promise<T>
     // P-01-01: 后端错误响应格式为 {"error": {"code":..., "message":..., "details":...}}
     // 兼容直接返回错误对象的场景
     const errorObj: ApiError = (body && typeof body === 'object' && 'error' in body && body.error && typeof body.error === 'object')
-      ? body.error as ApiError
-      : body as ApiError
+      ? (body as { error: ApiError }).error
+      : (body && typeof body === 'object' ? body as ApiError : { code: 'INTERNAL_ERROR', message: `请求失败 (${response.status})` })
     const err = new ApiException(response.status, errorObj)
     // 全局错误提示：非silent且非401错误展示 toast
     if (!silent && response.status !== 401) {
@@ -139,6 +152,35 @@ async function handleResponse<T>(response: Response, silent = false): Promise<T>
   }
 
   return body as T
+}
+
+/** 带认证头的上传请求（FormData / 二进制），统一错误处理与 401 登出 */
+export async function apiUpload<T>(
+  url: string,
+  body: FormData | BodyInit,
+  silent = false,
+  extraHeaders?: Record<string, string>,
+): Promise<T> {
+  const headers: Record<string, string> = { ...(extraHeaders ?? {}) }
+  const token = getToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  const response = await safeFetch(url, { method: 'POST', headers, body }, silent)
+  return handleResponse<T>(response, silent)
+}
+
+/** 带认证头的原始响应请求（用于文件导出/二进制下载） */
+export async function apiFetchRaw(url: string, init?: RequestInit): Promise<Response> {
+  const headers: Record<string, string> = {}
+  const token = getToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  if (init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
+    Object.assign(headers, init.headers)
+  }
+  return safeFetch(url, { ...init, headers }, true)
 }
 
 /** REQ-I-001: GET请求 */

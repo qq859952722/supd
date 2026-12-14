@@ -216,7 +216,7 @@ func TestCreateServiceFullConfig(t *testing.T) {
 		Restart:    &RestartRequest{Policy: "always", MaxRetries: 3, BackoffMs: 500},
 		Stop:       &StopRequest{GraceSeconds: 10, TimeoutSeconds: 30},
 		Logging:    &LoggingRequest{Enabled: &logEnabled, MaxSizeMB: 10, MaxFiles: 3},
-		Signals:    &SignalsRequest{Reload: "SIGHUP", RotateLogs: "SIGUSR1"},
+		Signals:    &SignalsRequest{Reload: "HUP", RotateLogs: "USR1"},
 	}
 	body, _ := json.Marshal(req)
 	resp := doAPICall(t, server, http.MethodPost, "/api/services", body)
@@ -228,7 +228,7 @@ func TestCreateServiceFullConfig(t *testing.T) {
 		t.Fatalf("read service.yaml: %v", err)
 	}
 	content := string(data)
-	for _, want := range []string{"readiness", "http_check", "restart", "always", "stop", "logging", "signals", "SIGHUP", "web", "demo"} {
+	for _, want := range []string{"readiness", "http_check", "restart", "always", "stop", "logging", "signals", "HUP", "web", "demo"} {
 		if !strings.Contains(content, want) {
 			t.Errorf("service.yaml missing %q; content: %s", want, content)
 		}

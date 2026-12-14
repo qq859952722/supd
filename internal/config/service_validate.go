@@ -10,8 +10,9 @@ import (
 // REQ-D-007: ^[a-z][a-z0-9-]*$
 var serviceNameRegex = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 
-// versionRegex 服务和扩展统一使用三段数字版本格式。
+// versionRegex 扩展使用三段数字版本格式；服务版本兼容 1 / 1.0 / 1.0.0 以保持向后兼容。
 var versionRegex = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+var serviceVersionRegex = regexp.MustCompile(`^[0-9]+(\.[0-9]+){0,2}([a-zA-Z0-9._+-]*)?$`)
 
 // allowedSignals 允许的自定义信号
 var allowedSignals = map[string]bool{
@@ -96,10 +97,16 @@ func validateService(sc *ServiceConfig) error {
 	if !serviceNameRegex.MatchString(sc.Name) {
 		return fmt.Errorf("name: invalid value %q, must match ^[a-z][a-z0-9-]*$", sc.Name)
 	}
+	if len(sc.Name) > 64 {
+		return fmt.Errorf("name: length %d exceeds max 64 characters", len(sc.Name))
+	}
 
-	// version 必填
+	// version 必填且须符合语义版本格式（兼容 1.0 与 1.0.0，K-01-001 修复）
 	if sc.Version == "" {
 		return fmt.Errorf("version: is required")
+	}
+	if !serviceVersionRegex.MatchString(sc.Version) {
+		return fmt.Errorf("version: invalid value %q, must be a valid version (e.g. 1.0.0)", sc.Version)
 	}
 
 	// command 必填，且至少1个元素
@@ -188,18 +195,16 @@ func validateService(sc *ServiceConfig) error {
 	}
 
 	// UID 模式数值校验：uid > 0（0=未设置），gid >= 0（0=等于 uid），groups 元素 > 0
-	// 防止负数经 uint32 转换回绕成大数（如 -1 → 4294967295）导致行为意外
-	if sc.UID != 0 {
-		if sc.UID < 0 {
-			return fmt.Errorf("uid: must be positive, got %d", sc.UID)
-		}
-		if sc.GID < 0 {
-			return fmt.Errorf("gid: must be non-negative, got %d (0 means = uid)", sc.GID)
-		}
-		for i, g := range sc.Groups {
-			if g <= 0 {
-				return fmt.Errorf("groups[%d]: must be positive, got %d", i, g)
-			}
+	// K-01-001 修复：无论 uid 是否设置均拦截负数 gid 与非正 groups，防止孤立非法值绕过校验
+	if sc.UID < 0 {
+		return fmt.Errorf("uid: must be positive, got %d", sc.UID)
+	}
+	if sc.GID < 0 {
+		return fmt.Errorf("gid: must be non-negative, got %d (0 means = uid)", sc.GID)
+	}
+	for i, g := range sc.Groups {
+		if g <= 0 {
+			return fmt.Errorf("groups[%d]: must be positive, got %d", i, g)
 		}
 	}
 

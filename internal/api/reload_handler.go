@@ -16,10 +16,10 @@ func (s *Server) triggerReload() (newDiscovery *watch.DiscoveryResult, errCount 
 		return nil, -1, nil // -1 表示 watch provider 未配置（调用方需特殊处理）
 	}
 
-	oldDiscovery := wp.Discovery
+	oldDiscovery, wpCfg := wp.snapshot()
 	var extensionDirs []string
-	if wp.Config != nil {
-		extensionDirs = wp.Config.ExtensionDirs
+	if wpCfg != nil {
+		extensionDirs = wpCfg.ExtensionDirs
 	}
 	disc := watch.NewDiscovery(wp.BaseDir, wp.LogDir, extensionDirs...)
 	newDiscovery = disc.Scan()
@@ -30,16 +30,14 @@ func (s *Server) triggerReload() (newDiscovery *watch.DiscoveryResult, errCount 
 	// 更新所有 providers 的 Discovery 引用
 	s.UpdateDiscovery(newDiscovery)
 
-	// 收集扫描错误摘要（C-03-001：不再静默吞错）
+	// 收集扫描错误摘要（C-03-001：不再静默吞错；N-04-001 修复：始终初始化为非 nil 切片，避免 JSON 序列化为 null）
 	errCount = len(newDiscovery.Errors)
-	if errCount > 0 {
-		errDetails = make([]map[string]string, 0, errCount)
-		for _, e := range newDiscovery.Errors {
-			errDetails = append(errDetails, map[string]string{
-				"path":    e.Path,
-				"message": e.Message,
-			})
-		}
+	errDetails = make([]map[string]string, 0, errCount)
+	for _, e := range newDiscovery.Errors {
+		errDetails = append(errDetails, map[string]string{
+			"path":    e.Path,
+			"message": e.Message,
+		})
 	}
 
 	// 发送 config_reloaded 事件（规格 §2.9.7）

@@ -175,7 +175,9 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 		for i, raw := range svcConfig.Mounts {
 			if parsed, perr := config.ParseMountSpec(raw); perr == nil && !filepath.IsAbs(parsed.Source) && !svcMounts[i].ReadOnly {
 				if _, serr := os.Stat(svcMounts[i].Source); os.IsNotExist(serr) {
-					_ = os.MkdirAll(svcMounts[i].Source, 0755)
+					if mkErr := os.MkdirAll(svcMounts[i].Source, 0755); mkErr != nil {
+						return nil, nil, fmt.Errorf("service %s create writable mount source %q: %w", name, svcMounts[i].Source, mkErr)
+					}
 				}
 			}
 		}

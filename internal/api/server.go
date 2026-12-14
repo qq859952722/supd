@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	chiMiddleware "github.com/go-chi/chi/v5/middleware"
@@ -167,41 +168,73 @@ func (s *Server) setupMiddleware() {
 	r.Use(panicRecoverer)
 	r.Use(s.shutdownMiddleware)
 
-	// 认证中间件
-	if s.config != nil {
-		authMode := s.config.Settings.AuthMode
-		authToken := s.config.Settings.AuthToken
-		localNetworks := s.config.Settings.LocalNetworks
-		if authMode != "" {
-			r.Use(AuthMiddleware(authMode, authToken, localNetworks))
+	// 动态认证中间件：无条件注册，每次请求动态读取最新 Settings（修复 D-02-001 空 auth_mode 启动后运行期切换无效）
+	r.Use(DynamicAuthMiddleware(func() (string, string, []string) {
+		if csp, ok := s.settingsProvider.(*ConfigSettingsProvider); ok {
+			if st := csp.GetSettings(); st != nil {
+				return st.AuthMode, st.AuthToken, st.LocalNetworks
+			}
 		}
+		if s.config != nil {
+			s.httpServerMu.RLock()
+			cfg := s.config
+			s.httpServerMu.RUnlock()
+			if cfg != nil {
+				return cfg.Settings.AuthMode, cfg.Settings.AuthToken, cfg.Settings.LocalNetworks
+			}
+		}
+		return "", "", nil
+	}))
+}
+
+type discoveryUpdater interface {
+	SetDiscovery(*watch.DiscoveryResult)
+}
+
+type configUpdater interface {
+	SetConfig(*config.Config)
+}
+
+func (s *Server) registeredProviders() []any {
+	return []any{
+		s.stateProvider,
+		s.serviceOperator,
+		s.extProvider,
+		s.cronProvider,
+		s.settingsProvider,
+		s.runtimeProvider,
+		s.systemProvider,
+		s.authProvider,
+		s.watchProvider,
+		s.virtualSystemProvider,
 	}
 }
 
-// UpdateDiscovery 热重载后更新所有持有 Discovery 引用的 providers
-// N-04-001 修复：API providers 持有 Discovery 指针值拷贝，reload 后需要显式更新
+// UpdateDiscovery 热重载后更新所有支持刷新 Discovery 引用的 providers
+// N-04-001 / J-01-001 修复：统一通过 discoveryUpdater 接口遍历刷新
 func (s *Server) UpdateDiscovery(d *watch.DiscoveryResult) {
 	if d == nil {
 		return
 	}
-	// 使用类型断言调用各 provider 的 SetDiscovery 方法
-	if p, ok := s.stateProvider.(*CoreStateProvider); ok {
-		p.SetDiscovery(d)
+	for _, p := range s.registeredProviders() {
+		if u, ok := p.(discoveryUpdater); ok {
+			u.SetDiscovery(d)
+		}
 	}
-	if p, ok := s.serviceOperator.(*CoreServiceOperator); ok {
-		p.SetDiscovery(d)
+}
+
+// UpdateConfig 热重载后并发安全地更新所有支持刷新 Config 引用的 providers（B-06-002 / D-EX-001 / J-01-001 修复）。
+func (s *Server) UpdateConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
 	}
-	if p, ok := s.extProvider.(*CoreExtensionProvider); ok {
-		p.SetDiscovery(d)
-	}
-	if p, ok := s.cronProvider.(*CoreCronProvider); ok {
-		p.SetDiscovery(d)
-	}
-	if p, ok := s.watchProvider.(*CoreWatchProvider); ok {
-		p.SetDiscovery(d)
-	}
-	if p, ok := s.virtualSystemProvider.(*CoreVirtualSystemProvider); ok {
-		p.SetDiscovery(d)
+	s.httpServerMu.Lock()
+	s.config = cfg
+	s.httpServerMu.Unlock()
+	for _, p := range s.registeredProviders() {
+		if u, ok := p.(configUpdater); ok {
+			u.SetConfig(cfg)
+		}
 	}
 }
 
@@ -210,8 +243,7 @@ func (s *Server) SetVirtualSystemProvider(p VirtualSystemProvider) {
 	s.virtualSystemProvider = p
 }
 
-// setupRoutes 注册所有 API 路由。
-// REQ-I-001: 65 个 API 端点
+// setupRoutes 注册所有 API 路由（含服务/扩展/文件/设置/操作/通知/虚拟系统共 97 端点）。
 func (s *Server) setupRoutes() {
 	r := s.router
 
@@ -455,7 +487,10 @@ func (s *Server) Start(addrReady func(addr string)) error {
 		return err
 	}
 	actual := ln.Addr().String()
-	server := &http.Server{Handler: s.router}
+	server := &http.Server{
+		Handler:           s.router,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	s.httpServerMu.Lock()
 	s.httpServer = server
 	s.httpServerMu.Unlock()

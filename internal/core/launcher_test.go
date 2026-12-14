@@ -1,0 +1,147 @@
+package core
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/watch"
+)
+
+func TestBuildServiceIsolationSpec_MissingAndInvalidSystem(t *testing.T) {
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "svc1")
+	_ = os.MkdirAll(svcDir, 0755)
+	entry := &watch.ServiceEntry{
+		Name:       "svc1",
+		ConfigPath: filepath.Join(svcDir, "service.yaml"),
+		Config: &config.ServiceConfig{
+			Name:    "svc1",
+			Command: config.CommandArgs{"/bin/true"},
+			System:  "nonexistent",
+		},
+	}
+
+	if _, _, err := BuildServiceIsolationSpec(ServiceLaunchOptions{
+		BaseDir:      baseDir,
+		ServiceEntry: entry,
+	}); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("expected missing system error, got %v", err)
+	}
+
+	// 无效 system（含 ParseError）
+	if _, _, err := BuildServiceIsolationSpec(ServiceLaunchOptions{
+		BaseDir:      baseDir,
+		ServiceEntry: entry,
+		Systems: map[string]*watch.SystemEntry{
+			"nonexistent": {Name: "nonexistent", ParseError: "broken yaml"},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "broken yaml") {
+		t.Fatalf("expected invalid system error, got %v", err)
+	}
+}
+
+func TestBuildServiceIsolationSpec_VirtualSystemAutoOptAndRelativeRwMkdir(t *testing.T) {
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "myapp")
+	_ = os.MkdirAll(svcDir, 0755)
+
+	rootfsDir := filepath.Join(baseDir, "systems", "deb12", "rootfs")
+	_ = os.MkdirAll(rootfsDir, 0755)
+
+	entry := &watch.ServiceEntry{
+		Name:       "myapp",
+		ConfigPath: filepath.Join(svcDir, "service.yaml"),
+		Config: &config.ServiceConfig{
+			Name:    "myapp",
+			Command: config.CommandArgs{"/bin/echo", "ok"},
+			System:  "deb12",
+			Mounts:  []string{"./data:/var/lib/myapp:rw"},
+		},
+	}
+	sysEntry := &watch.SystemEntry{
+		Name:       "deb12",
+		RootFSPath: rootfsDir,
+		Config: &config.SystemConfig{
+			Name: "deb12",
+			Env:  map[string]string{"SYS_ENV": "yes"},
+		},
+	}
+
+	spec, env, err := BuildServiceIsolationSpec(ServiceLaunchOptions{
+		BaseDir:      baseDir,
+		ServiceEntry: entry,
+		Systems:      map[string]*watch.SystemEntry{"deb12": sysEntry},
+	})
+	if err != nil {
+		t.Fatalf("BuildServiceIsolationSpec failed: %v", err)
+	}
+	if spec.RootFS != rootfsDir {
+		t.Fatalf("RootFS = %q, want %q", spec.RootFS, rootfsDir)
+	}
+	if spec.Workdir != "/opt/myapp" {
+		t.Fatalf("Workdir = %q, want /opt/myapp", spec.Workdir)
+	}
+	// 确认相对 rw 源目录 ./data 已自动创建
+	if fi, err := os.Stat(filepath.Join(svcDir, "data")); err != nil || !fi.IsDir() {
+		t.Fatalf("expected relative rw mount source dir auto-created, got err=%v", err)
+	}
+	// 确认包含自动挂载 /opt/myapp 与业务挂载 /var/lib/myapp
+	hasOpt, hasData := false, false
+	for _, m := range spec.Mounts {
+		if m.Target == "/opt/myapp" && m.Source == svcDir {
+			hasOpt = true
+		}
+		if m.Target == "/var/lib/myapp" && !m.ReadOnly {
+			hasData = true
+		}
+	}
+	if !hasOpt || !hasData {
+		t.Fatalf("expected both /opt/myapp and /var/lib/myapp mounts, got %+v", spec.Mounts)
+	}
+	// 确认虚拟系统环境变量 SYS_ENV 已注入
+	hasSysEnv := false
+	for _, kv := range env {
+		if kv == "SYS_ENV=yes" {
+			hasSysEnv = true
+			break
+		}
+	}
+	if !hasSysEnv {
+		t.Fatalf("expected SYS_ENV=yes in env")
+	}
+}
+
+func TestBuildServiceIsolationSpec_HostMountsOnly(t *testing.T) {
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "hostsvc")
+	cfgDir := filepath.Join(svcDir, "cfg")
+	_ = os.MkdirAll(cfgDir, 0755)
+
+	entry := &watch.ServiceEntry{
+		Name:       "hostsvc",
+		ConfigPath: filepath.Join(svcDir, "service.yaml"),
+		Config: &config.ServiceConfig{
+			Name:               "hostsvc",
+			Command:            config.CommandArgs{"/bin/true"},
+			ReadOnlyHostSystem: true,
+			Mounts:             []string{"./cfg:/etc/hostsvc:ro"},
+		},
+	}
+
+	spec, _, err := BuildServiceIsolationSpec(ServiceLaunchOptions{
+		BaseDir:      baseDir,
+		ServiceEntry: entry,
+	})
+	if err != nil {
+		t.Fatalf("BuildServiceIsolationSpec host-only failed: %v", err)
+	}
+	if spec.RootFS != "" || !spec.ReadOnlyHostSystem {
+		t.Fatalf("expected host-only readonly_host_system spec, got %+v", spec)
+	}
+	if len(spec.Mounts) != 1 || spec.Mounts[0].Target != "/etc/hostsvc" || !spec.Mounts[0].ReadOnly {
+		t.Fatalf("unexpected mounts: %+v", spec.Mounts)
+	}
+}

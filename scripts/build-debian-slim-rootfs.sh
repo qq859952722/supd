@@ -67,7 +67,10 @@ EOF
 
   docker start -a "${CID}"
   echo ">>> 导出 RootFS 至 ${ABS_OUTPUT}..."
-  docker export "${CID}" | gzip -9 > "${ABS_OUTPUT}"
+  TMP_OUTPUT="${ABS_OUTPUT}.tmp.$$"
+  trap 'rm -f "${TMP_OUTPUT}"; docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+  docker export "${CID}" | gzip -9 > "${TMP_OUTPUT}"
+  mv -f "${TMP_OUTPUT}" "${ABS_OUTPUT}"
   echo ">>> 完成: $(ls -lh "${ABS_OUTPUT}")"
   exit 0
 fi
@@ -76,7 +79,7 @@ fi
 if command -v unshare >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
   echo ">>> 未检测到 Docker，回退使用清华 TUNA Debian 12 rootfs + unshare -rm 构建 (${ARCH})..."
   LXC_BASE="https://mirrors.tuna.tsinghua.edu.cn/lxc-images/images/debian/bookworm/${ARCH}/default"
-  LATEST="$(curl -fsSL "${LXC_BASE}/" | grep -oE '202[0-9]{5}_[0-9]{2}:[0-9]{2}' | sort -u | tail -n 1)"
+  LATEST="$(curl -fsSL "${LXC_BASE}/" | grep -oE '20[0-9]{6}_[0-9]{2}:[0-9]{2}' | sort -u | tail -n 1)"
   if [ -z "${LATEST}" ]; then
     echo "错误：无法从 ${LXC_BASE}/ 获取最新 Debian 12 rootfs 版本" >&2
     exit 1
@@ -142,8 +145,10 @@ rm -f "${ROOTFS}/etc/apt/apt.conf.d/99-supd-build-nosandbox"
 umount -l "${ROOTFS}/tmp" "${ROOTFS}/dev" "${ROOTFS}/proc" 2>/dev/null || true
 
 echo ">>> 打包 RootFS 至 ${ABS_OUTPUT}..."
+TMP_OUTPUT="${ABS_OUTPUT}.tmp.$$"
 tar --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='./tmp/*' \
-  -czf "${ABS_OUTPUT}" -C "${ROOTFS}" .
+  -czf "${TMP_OUTPUT}" -C "${ROOTFS}" .
+mv -f "${TMP_OUTPUT}" "${ABS_OUTPUT}"
 echo ">>> 完成: $(ls -lh "${ABS_OUTPUT}")"
 UNSHARE_EOF
   exit 0

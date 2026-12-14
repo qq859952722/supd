@@ -12,45 +12,131 @@ import (
 	"strings"
 )
 
+const (
+	// MaxRootFSExtractBytes 单次 RootFS 解压允许的最大总字节数（4 GiB，防 tar/gzip bomb）
+	MaxRootFSExtractBytes int64 = 4 << 30
+	// MaxRootFSFiles 单次 RootFS 解压允许的最大条目数
+	MaxRootFSFiles = 200000
+)
+
 // ExtractRootFSArchive 流式解压虚拟系统 rootfs 归档（支持 .tar/.tar.gz/.tgz/.tar.xz/.txz/.tar.zst/.tzst），
-// 保留文件权限与软链接，并拦截路径穿越。
+// 保留文件权限与软链接，统一在 Go 层校验路径穿越、软链接父目录穿透、硬链接越界与解压总大小上限。
 func ExtractRootFSArchive(archivePath, destDir string) error {
 	lower := strings.ToLower(archivePath)
-	// .tar.xz / .tar.zst 优先使用系统 tar 命令
-	if strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".txz") ||
-		strings.HasSuffix(lower, ".tar.zst") || strings.HasSuffix(lower, ".tzst") {
-		tarBin, err := exec.LookPath("tar")
+
+	var reader io.Reader
+	var cmd *exec.Cmd
+	var cmdStdout io.ReadCloser
+
+	switch {
+	case strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".txz"):
+		bin, err := exec.LookPath("xz")
 		if err != nil {
-			return fmt.Errorf("解压 %s 需要系统 tar 工具: %w", archivePath, err)
+			return fmt.Errorf("解压 %s 需要系统 xz 工具: %w", archivePath, err)
 		}
-		c := exec.Command(tarBin, "-xf", archivePath, "-C", destDir)
-		if out, err := c.CombinedOutput(); err != nil {
-			return fmt.Errorf("tar 解压失败: %w (%s)", err, strings.TrimSpace(string(out)))
+		c := exec.Command(bin, "-dc", archivePath)
+		stdout, err := c.StdoutPipe()
+		if err != nil {
+			return fmt.Errorf("创建 xz 输出管道失败: %w", err)
 		}
-		return nil
-	}
-
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	var reader io.Reader = f
-	if strings.HasSuffix(lower, ".gz") || strings.HasSuffix(lower, ".tgz") {
-		gzr, err := gzip.NewReader(f)
+		if err := c.Start(); err != nil {
+			return fmt.Errorf("启动 xz 解压失败: %w", err)
+		}
+		reader = stdout
+		cmd = c
+		cmdStdout = stdout
+	case strings.HasSuffix(lower, ".tar.zst") || strings.HasSuffix(lower, ".tzst"):
+		bin, err := exec.LookPath("zstd")
+		if err != nil {
+			return fmt.Errorf("解压 %s 需要系统 zstd 工具: %w", archivePath, err)
+		}
+		c := exec.Command(bin, "-dc", archivePath)
+		stdout, err := c.StdoutPipe()
+		if err != nil {
+			return fmt.Errorf("创建 zstd 输出管道失败: %w", err)
+		}
+		if err := c.Start(); err != nil {
+			return fmt.Errorf("启动 zstd 解压失败: %w", err)
+		}
+		reader = stdout
+		cmd = c
+		cmdStdout = stdout
+	default:
+		f, err := os.Open(archivePath)
 		if err != nil {
 			return err
 		}
-		defer gzr.Close()
-		reader = gzr
+		defer f.Close()
+		reader = f
+		if strings.HasSuffix(lower, ".gz") || strings.HasSuffix(lower, ".tgz") {
+			gzr, err := gzip.NewReader(f)
+			if err != nil {
+				return err
+			}
+			defer gzr.Close()
+			reader = gzr
+		}
 	}
 
+	extractErr := extractRootFSTarStream(reader, destDir)
+	if cmd != nil {
+		// C-04-001 修复：解压中途报错提前返回时，先关闭读端并终止解压子进程再 Wait，防止管道写满死锁
+		if extractErr != nil {
+			if cmdStdout != nil {
+				_ = cmdStdout.Close()
+			}
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		}
+		waitErr := cmd.Wait()
+		if extractErr == nil && waitErr != nil {
+			return fmt.Errorf("归档解压子进程退出失败: %w", waitErr)
+		}
+	}
+	return extractErr
+}
+
+// ensureNoSymlinkParent 检查 absDest 下 relDir 的每一级父目录均不是符号链接，防止 tar 前置软链接写穿透。
+func ensureNoSymlinkParent(absDest, target string) error {
+	rel, err := filepath.Rel(absDest, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("目标路径越界: %s", target)
+	}
+	if rel == "." {
+		return nil
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur := absDest
+	// 仅检查父目录链（不含最后一级自身，允许覆盖普通文件/重建符号链接）
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝通过符号链接父目录写入: %s", cur)
+		}
+	}
+	return nil
+}
+
+func extractRootFSTarStream(reader io.Reader, destDir string) error {
 	tr := tar.NewReader(reader)
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
 		return err
 	}
+	var totalBytes int64
+	var fileCount int
+
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -59,6 +145,11 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		if err != nil {
 			return err
 		}
+		fileCount++
+		if fileCount > MaxRootFSFiles {
+			return fmt.Errorf("归档条目数超出安全上限 (%d)", MaxRootFSFiles)
+		}
+
 		cleanName := filepath.Clean(hdr.Name)
 		if cleanName == "." || cleanName == "/" {
 			continue
@@ -69,9 +160,15 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("归档包含非法路径穿越项: %s", hdr.Name)
 		}
+		if err := ensureNoSymlinkParent(absDest, target); err != nil {
+			return fmt.Errorf("归档项 %s 安全校验失败: %w", hdr.Name, err)
+		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("拒绝覆盖符号链接为目录: %s", hdr.Name)
+			}
 			if err := os.MkdirAll(target, hdr.FileInfo().Mode().Perm()); err != nil {
 				return err
 			}
@@ -79,16 +176,25 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return err
 			}
+			if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				_ = os.Remove(target)
+			}
 			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, hdr.FileInfo().Mode().Perm())
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
-				_ = out.Close()
-				return err
+			remaining := MaxRootFSExtractBytes - totalBytes
+			n, copyErr := io.Copy(out, io.LimitReader(tr, remaining+1))
+			closeErr := out.Close()
+			if copyErr != nil {
+				return copyErr
 			}
-			if err := out.Close(); err != nil {
-				return err
+			if closeErr != nil {
+				return closeErr
+			}
+			totalBytes += n
+			if totalBytes > MaxRootFSExtractBytes {
+				return fmt.Errorf("归档解压体积超出安全上限 (%d bytes)", MaxRootFSExtractBytes)
 			}
 		case tar.TypeSymlink:
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
@@ -99,7 +205,18 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 				return err
 			}
 		case tar.TypeLink:
-			linkTarget := filepath.Join(absDest, strings.TrimPrefix(filepath.Clean(hdr.Linkname), "/"))
+			cleanLink := strings.TrimPrefix(filepath.Clean(hdr.Linkname), "/")
+			linkTarget := filepath.Join(absDest, cleanLink)
+			linkRel, err := filepath.Rel(absDest, linkTarget)
+			if err != nil || linkRel == ".." || strings.HasPrefix(linkRel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("归档硬链接目标越界: %s -> %s", hdr.Name, hdr.Linkname)
+			}
+			if err := ensureNoSymlinkParent(absDest, linkTarget); err != nil {
+				return fmt.Errorf("归档硬链接父目录不安全: %s -> %s: %w", hdr.Name, hdr.Linkname, err)
+			}
+			if fi, err := os.Lstat(linkTarget); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("拒绝硬链接到符号链接: %s -> %s", hdr.Name, hdr.Linkname)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return err
 			}

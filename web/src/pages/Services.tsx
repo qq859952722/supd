@@ -4,8 +4,7 @@
 
 import { useState, useMemo, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost } from '@/lib/api-client'
-import { useAuthStore } from '@/stores/auth'
+import { apiGet, apiPost, apiUpload } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import type { ServiceState, ServicesResponse } from '@/types/service'
 import { ServiceCard } from '@/components/service/ServiceCard'
@@ -143,8 +142,14 @@ export function Services() {
         icon: config.icon || undefined,
         workdir: config.workdir || undefined,
         runtime: config.runtime || undefined,
+        system: config.system || undefined,
+        readonly_host_system: config.readonly_host_system || undefined,
+        mounts: config.mounts?.length ? config.mounts : undefined,
         user: config.user || undefined,
         group: config.group || undefined,
+        uid: config.uid,
+        gid: config.gid,
+        groups: config.groups?.length ? config.groups : undefined,
         depends_on: config.depends_on?.length ? config.depends_on : undefined,
         tags: config.tags?.length ? config.tags : undefined,
         autostart: config.autostart,
@@ -173,21 +178,13 @@ export function Services() {
     mutationFn: async (file: File) => {
       const formData = new FormData()
       formData.append('file', file)
-      const token = useAuthStore.getState().token
-      const headers: HeadersInit = {}
-      if (token) headers['Authorization'] = `Bearer ${token}`
-      const res = await fetch('/api/services/import', { method: 'POST', headers, body: formData })
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}))
-        throw new Error(body.message || `上传失败 (${res.status})`)
-      }
-      return res.json() as Promise<ImportPreviewResponse>
+      return apiUpload<ImportPreviewResponse>('/api/services/import', formData, true)
     },
     onSuccess: (data) => {
       setImportPreview(data)
       setShowImportDialog(true)
     },
-    onError: (err: Error) => toast.error(err.message || '导入预览失败'),
+    onError: (err: unknown) => toast.error(getErrorMessage(err, '导入预览失败')),
   })
 
   // 确认导入
@@ -196,15 +193,7 @@ export function Services() {
       const formData = new FormData()
       formData.append('file', file)
       formData.append('name', name)
-      const token = useAuthStore.getState().token
-      const headers: HeadersInit = {}
-      if (token) headers['Authorization'] = `Bearer ${token}`
-      const res = await fetch('/api/services/import/confirm', { method: 'POST', headers, body: formData })
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}))
-        throw new Error(body.message || `导入失败 (${res.status})`)
-      }
-      return res.json()
+      return apiUpload('/api/services/import/confirm', formData, true)
     },
     onSuccess: () => {
       toast.success('服务导入成功，重新扫描配置后生效')

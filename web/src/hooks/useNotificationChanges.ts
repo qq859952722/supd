@@ -53,12 +53,18 @@ export function useNotificationChanges(): { hasUnread: boolean } {
         const res = await pollNotificationChanges(epochRef.current, seqRef.current, 30, abort.signal)
         if (cancelled) return
         delayMs = 1000
-        if (res.epoch) setEpoch(res.epoch)
+        const prevSeq = seqRef.current
+        if (res.epoch) {
+          epochRef.current = res.epoch
+          setEpoch(res.epoch)
+        }
+        seqRef.current = res.seq
         setSeq(res.seq)
-        if (res.reload || res.seq > seqRef.current) {
-          // epoch 不符或新写 → 刷新铃铛红点、通知中心列表与操作中心状态
+        if (res.reload || res.seq > prevSeq) {
+          // epoch 不符或新写 → 刷新铃铛红点、通知中心列表/详情与操作中心状态
           setTopicVersion((v) => v + 1)
           queryClient.invalidateQueries({ queryKey: ['notification-topics'] })
+          queryClient.invalidateQueries({ queryKey: ['notification-topic'] })
           // 操作执行产生通知/关闭 Topic 都会推进 GlobalSeq；一并刷新
           // 操作卡片（含上次执行摘要）、执行历史与已打开的执行详情抽屉
           // （UpdateRunState 同样推进 GlobalSeq，页面停留期间保持更新）。

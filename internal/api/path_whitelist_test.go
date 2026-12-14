@@ -391,8 +391,8 @@ func TestPathValidator_NullByteInjection(t *testing.T) {
 		{
 			name:        "null byte in middle of path",
 			path:        "services/myservice\x00/service.yaml",
-			shouldBlock: false,
-			reason:      "null byte in filename, no '..', falls under baseDir (filesystem will reject on access)",
+			shouldBlock: true,
+			reason:      "D-04-001: NUL byte must be explicitly rejected at Validate entry",
 		},
 		{
 			name:        "URL encoded null byte %00",
@@ -403,8 +403,8 @@ func TestPathValidator_NullByteInjection(t *testing.T) {
 		{
 			name:        "null byte at end",
 			path:        "services/myservice/service.yaml\x00",
-			shouldBlock: false,
-			reason:      "trailing null byte, no '..', falls under baseDir (filesystem rejects)",
+			shouldBlock: true,
+			reason:      "D-04-001: trailing NUL byte must be explicitly rejected at Validate entry",
 		},
 		{
 			name:        "null byte followed by absolute path",

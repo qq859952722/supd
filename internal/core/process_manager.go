@@ -35,10 +35,11 @@ func (pm *ProcessManager) SetPIDFileDir(dir string) {
 // Register 注册进程
 func (pm *ProcessManager) Register(name string, proc *Process) {
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
 	pm.procs[name] = proc
-	if pm.pidFileDir != "" {
-		if err := writePIDFile(pm.pidFileDir, name, proc); err != nil {
+	pidDir := pm.pidFileDir
+	pm.mu.Unlock()
+	if pidDir != "" {
+		if err := writePIDFile(pidDir, name, proc); err != nil {
 			slog.Warn("写入 PID 文件失败", "service", name, "error", err)
 		}
 	}
@@ -47,10 +48,11 @@ func (pm *ProcessManager) Register(name string, proc *Process) {
 // Unregister 注销进程
 func (pm *ProcessManager) Unregister(name string) {
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
 	delete(pm.procs, name)
-	if pm.pidFileDir != "" {
-		removePIDFile(pm.pidFileDir, name)
+	pidDir := pm.pidFileDir
+	pm.mu.Unlock()
+	if pidDir != "" {
+		removePIDFile(pidDir, name)
 	}
 }
 
@@ -60,6 +62,21 @@ func (pm *ProcessManager) Get(name string) (*Process, bool) {
 	defer pm.mu.RUnlock()
 	p, ok := pm.procs[name]
 	return p, ok
+}
+
+// HasPID 判断指定 PID 是否属于当前受管服务进程
+func (pm *ProcessManager) HasPID(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	for _, p := range pm.procs {
+		if p != nil && p.PID() == pid {
+			return true
+		}
+	}
+	return false
 }
 
 // SendSignal 向指定服务的进程组发送信号

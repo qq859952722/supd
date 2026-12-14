@@ -33,6 +33,7 @@ type ServiceEntry struct {
 	Name       string                     // 服务名
 	ConfigPath string                     // service.yaml 路径
 	EnvPath    string                     // env.yaml 路径（可选）
+	EnvContent []byte                     // env.yaml 扫描时刻内容快照（A-06-001 修复）
 	Config     *config.ServiceConfig      // 解析后的配置
 	Extensions map[string]*ExtensionEntry // 服务级扩展
 }
@@ -81,6 +82,23 @@ func NewDiscovery(baseDir, logDir string, extensionDirs ...string) *Discovery {
 // 合法服务/扩展名只含 [a-z0-9-]（不含点），故含 ".bak" 的目录名一定是备份。
 func isBackupDir(name string) bool {
 	return strings.Contains(name, ".bak")
+}
+
+// isPreservedDataOnlyDir 判断服务目录是否仅包含删除服务后保留的 data/ 目录。
+func isPreservedDataOnlyDir(svcDir string) bool {
+	entries, err := os.ReadDir(svcDir)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	hasData := false
+	for _, e := range entries {
+		if e.Name() == "data" && e.IsDir() {
+			hasData = true
+			continue
+		}
+		return false
+	}
+	return hasData
 }
 
 // Scan 执行全部5种发现规则
@@ -225,6 +243,10 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 
 		// REQ-F-025: 子目录中必须包含 service.yaml
 		if _, err := os.Stat(configPath); err != nil {
+			// N-04-001 修复：删除服务保留 data/ 后仅剩 data/ 子目录，属于合法残留数据目录，静默跳过避免 reload 永久报 partial
+			if isPreservedDataOnlyDir(svcDir) {
+				continue
+			}
 			result.Errors = append(result.Errors, DiscoveryError{
 				Path:    svcDir,
 				Message: "missing service.yaml",
@@ -253,6 +275,9 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 		envPath := filepath.Join(svcDir, "env.yaml")
 		if _, err := os.Stat(envPath); err == nil {
 			svcEntry.EnvPath = envPath
+			if content, rerr := os.ReadFile(envPath); rerr == nil {
+				svcEntry.EnvContent = content
+			}
 		}
 
 		// REQ-F-025: 服务级扩展发现

@@ -3,7 +3,7 @@
 
 import { useParams, useNavigate } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPut, apiDelete } from '@/lib/api-client'
+import { apiGet, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -118,7 +118,7 @@ function OverviewTab({ ext, name }: { ext: Record<string, unknown>; name: string
     // REQ-2.12.1: 调用后端 export 端点下载 .tar.gz
     try {
       const url = `/api/extensions/${encodeURIComponent(name)}/export`
-      const response = await fetch(url)
+      const response = await apiFetchRaw(url)
       if (!response.ok) throw new Error(`导出失败: ${response.status}`)
       const blob = await response.blob()
       const downloadUrl = URL.createObjectURL(blob)

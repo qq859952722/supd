@@ -30,8 +30,6 @@ services:
     cap_add:
       - SYS_PTRACE               # 允许精确读取非 root 服务的 socket inode，用于端口探测
       - SYS_ADMIN                # 仅启用虚拟系统（systems/）或服务虚拟路径（mounts）时需要
-    environment:
-      ALLID: "abc,claw"
     restart: unless-stopped
     volumes:
       - ./etc:/etc/supd

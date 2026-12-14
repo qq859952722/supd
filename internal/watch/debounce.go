@@ -38,7 +38,10 @@ func NewDebouncer(interval time.Duration) *Debouncer {
 // Push 推入一个变更事件
 // REQ-F-026: 事件进入防抖队列，同一文件路径后到的事件覆盖前面的
 func (d *Debouncer) Push(event ChangeEvent) {
-	d.events <- event
+	select {
+	case d.events <- event:
+	case <-d.done:
+	}
 }
 
 // Events 获取去重后的事件批次通道

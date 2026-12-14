@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.yaml.in/yaml/v4"
@@ -114,8 +115,11 @@ type CreateServiceRequest struct {
 	ReadOnlyHostSystem bool               `json:"readonly_host_system,omitempty"`
 	Mounts             []string           `json:"mounts,omitempty"`
 	User               string             `json:"user,omitempty"`
-	Group       string   `json:"group,omitempty"`
-	Workdir     string   `json:"workdir,omitempty"`
+	Group              string             `json:"group,omitempty"`
+	UID                *int               `json:"uid,omitempty"`
+	GID                *int               `json:"gid,omitempty"`
+	Groups             []int              `json:"groups,omitempty"`
+	Workdir            string             `json:"workdir,omitempty"`
 	DependsOn   []string `json:"depends_on,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
 	// E-09-002/F-01-001 修复：补充完整配置块（与 service.yaml 字段一致）
@@ -363,11 +367,20 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 构建配置并序列化
+	// 构建配置、序列化并统一调用配置层校验（确保 API 创建与磁盘加载校验完全一致，K-01-001 修复）
 	svcConfig := serviceRequestToConfig(req)
 	data, err := yaml.Marshal(svcConfig)
 	if err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to marshal service config: %v", err))
+		return
+	}
+	var parsedSvc config.ServiceConfig
+	if err := config.SafeUnmarshal(data, &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid service config: %v", err))
+		return
+	}
+	if err := config.ValidateService(&parsedSvc); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
 
@@ -513,10 +526,11 @@ func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// REQ-I-006: 删除整个服务目录含extensions/，保留data/目录
+	// 修复 D-EX-001：备份目录必须放在 svcDir 外部同级目录（同文件系统零拷贝且不被 RemoveAll(svcDir) 误删）
 	dataDir := filepath.Join(svcDir, "data")
 	dataBackup := ""
 	if info, err := os.Stat(dataDir); err == nil && info.IsDir() {
-		dataBackup = dataDir + ".bak"
+		dataBackup = filepath.Join(filepath.Dir(svcDir), fmt.Sprintf(".data-preserve-%s-%d", name, time.Now().UnixNano()))
 		if err := os.Rename(dataDir, dataBackup); err != nil {
 			respondError(w, errors.ErrInternal, fmt.Sprintf("failed to backup data directory: %v", err))
 			return
@@ -593,6 +607,15 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 	}
 	if len(req.Mounts) > 0 {
 		cfg["mounts"] = req.Mounts
+	}
+	if req.UID != nil {
+		cfg["uid"] = *req.UID
+	}
+	if req.GID != nil {
+		cfg["gid"] = *req.GID
+	}
+	if len(req.Groups) > 0 {
+		cfg["groups"] = req.Groups
 	}
 	// E-09-002/F-01-001 修复：补充完整配置块
 	if req.Readiness != nil {

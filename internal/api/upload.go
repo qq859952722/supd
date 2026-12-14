@@ -35,8 +35,13 @@ func ValidateUpload(w http.ResponseWriter, r *http.Request, maxUploadMB int) (*U
 	maxBytes := int64(maxUploadMB) * 1024 * 1024
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
-	// 2. 解析 multipart form
-	if err := r.ParseMultipartForm(int64(maxBytes)); err != nil {
+	// 2. 解析 multipart form（G-04-001 修复：内存阈值上限 32MB，超出自动落盘临时文件避免 OOM）
+	const multipartMemLimit int64 = 32 << 20
+	parseMem := maxBytes
+	if parseMem > multipartMemLimit {
+		parseMem = multipartMemLimit
+	}
+	if err := r.ParseMultipartForm(parseMem); err != nil {
 		var maxErr *http.MaxBytesError
 		if stderrors.As(err, &maxErr) {
 			return nil, errors.NewServiceError(errors.ErrFileTooLarge,
@@ -76,45 +81,31 @@ func ValidateUpload(w http.ResponseWriter, r *http.Request, maxUploadMB int) (*U
 			fmt.Sprintf("filename contains '..': %s", header.Filename))
 	}
 
-	// 5. 获取实际文件大小
-	// H-03-001 修复：使用 io.LimitReader 限制读取量，避免 io.ReadAll 无上限读取
-	// MaxBytesReader 已在请求层限制总大小，此处再以 maxBytes+1 兜底并检测超限
+	// 5. 获取实际文件大小（G-04-001 修复：优先流式计数 + Seek 复用 multipart.File，避免 100MB 全量读入内存）
 	size := header.Size
 	if size <= 0 {
-		// 如果 Content-Length 为0，尝试读取确定大小
 		lr := io.LimitReader(file, maxBytes+1)
-		buf, readErr := io.ReadAll(lr)
-		if readErr != nil && !stderrors.Is(readErr, io.EOF) {
-			// I-03-002 修复：Close 错误记录日志，便于诊断资源清理失败
+		n, copyErr := io.Copy(io.Discard, lr)
+		if copyErr != nil && !stderrors.Is(copyErr, io.EOF) {
 			if err := file.Close(); err != nil {
 				slog.Warn("close upload file failed", "filename", header.Filename, "error", err)
 			}
 			return nil, errors.NewServiceError(errors.ErrInternal,
-				fmt.Sprintf("read file content: %v", readErr))
+				fmt.Sprintf("read file content: %v", copyErr))
 		}
-		size = int64(len(buf))
-		// 用一个包装器让调用者可以重新读取
-		file = &rewindableReader{data: buf}
+		if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
+			if err := file.Close(); err != nil {
+				slog.Warn("close upload file failed", "filename", header.Filename, "error", err)
+			}
+			return nil, errors.NewServiceError(errors.ErrInternal,
+				fmt.Sprintf("rewind upload file: %v", seekErr))
+		}
+		size = n
 		header.Size = size
-	} else {
-		// 包装为可重读的 reader
-		lr := io.LimitReader(file, maxBytes+1)
-		data, readErr := io.ReadAll(lr)
-		if readErr != nil && !stderrors.Is(readErr, io.EOF) {
-			// I-03-002 修复：Close 错误记录日志，便于诊断资源清理失败
-			if err := file.Close(); err != nil {
-				slog.Warn("close upload file failed", "filename", header.Filename, "error", err)
-			}
-			return nil, errors.NewServiceError(errors.ErrInternal,
-				fmt.Sprintf("read file content: %v", readErr))
-		}
-		file = &rewindableReader{data: data}
-		header.Size = int64(len(data))
-		size = int64(len(data))
 	}
 
 	// 6. 再次校验大小
-	if size > int64(MaxUploadSize) {
+	if size > int64(MaxUploadSize) || (maxBytes > 0 && size > maxBytes) {
 		// I-03-002 修复：Close 错误记录日志，便于诊断资源清理失败
 		if err := file.Close(); err != nil {
 			slog.Warn("close upload file failed", "filename", header.Filename, "error", err)
@@ -130,53 +121,6 @@ func ValidateUpload(w http.ResponseWriter, r *http.Request, maxUploadMB int) (*U
 		Header:   header,
 	}, nil
 }
-
-// rewindableReader 可重复读取的字节流，实现 multipart.File 接口
-type rewindableReader struct {
-	data   []byte
-	offset int
-}
-
-func (r *rewindableReader) Read(p []byte) (int, error) {
-	if r.offset >= len(r.data) {
-		return 0, io.EOF
-	}
-	n := copy(p, r.data[r.offset:])
-	r.offset += n
-	return n, nil
-}
-
-func (r *rewindableReader) ReadAt(p []byte, off int64) (int, error) {
-	if off >= int64(len(r.data)) {
-		return 0, io.EOF
-	}
-	n := copy(p, r.data[off:])
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
-}
-
-func (r *rewindableReader) Seek(offset int64, whence int) (int64, error) {
-	var newOffset int64
-	switch whence {
-	case io.SeekStart:
-		newOffset = offset
-	case io.SeekCurrent:
-		newOffset = int64(r.offset) + offset
-	case io.SeekEnd:
-		newOffset = int64(len(r.data)) + offset
-	default:
-		return 0, fmt.Errorf("invalid whence: %d", whence)
-	}
-	if newOffset < 0 {
-		return 0, fmt.Errorf("negative position")
-	}
-	r.offset = int(newOffset)
-	return newOffset, nil
-}
-
-func (r *rewindableReader) Close() error { return nil }
 
 // ValidateUploadedFilename 校验上传后的目标文件路径是否安全
 // REQ-E-006: 上传后存储路径必须在白名单目录下

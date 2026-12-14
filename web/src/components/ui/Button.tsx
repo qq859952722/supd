@@ -2,8 +2,8 @@
 import { forwardRef, type ButtonHTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
-export type ButtonStyle = 'primary' | 'default' | 'danger'
-export type ButtonSize = 'sm' | 'md' | 'lg'
+type ButtonStyle = 'primary' | 'default' | 'danger'
+type ButtonSize = 'sm' | 'md' | 'lg'
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonStyle

@@ -93,6 +93,14 @@ func (r *NotifyRouter) appendDefault(kind, source, srcType string, pn PendingNot
 func (r *NotifyRouter) warnLate(executionID string) {
 	r.mu.Lock()
 	now := time.Now()
+	// G-06-001 修复：超过阈值时惰性清理过期条目，防止长期运行无界增长
+	if len(r.lastWarn) >= 256 {
+		for k, ts := range r.lastWarn {
+			if now.Sub(ts) >= lateWarnInterval {
+				delete(r.lastWarn, k)
+			}
+		}
+	}
 	if last, ok := r.lastWarn[executionID]; ok && now.Sub(last) < lateWarnInterval {
 		r.mu.Unlock()
 		return

@@ -10,6 +10,17 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    // J-EX-001 修复：裁剪 Monaco 未使用的 ts/css/html 语言服务 Worker（~8.7MB），显著缩小 Go 单二进制嵌入体积
+    {
+      name: 'prune-unused-monaco-workers',
+      generateBundle(_, bundle) {
+        for (const fileName of Object.keys(bundle)) {
+          if (/(?:^|\/)(?:ts|css|html)\.worker-[^/]+\.js$/.test(fileName)) {
+            delete bundle[fileName]
+          }
+        }
+      },
+    },
   ],
   resolve: {
     alias: {
@@ -42,6 +53,10 @@ export default defineConfig({
             '@tanstack/react-query',
             'zustand',
             'zod',
+          ],
+          // 图标库单独拆分，消除 index 主包 >600KB 警告
+          icons: [
+            'lucide-react',
           ],
         },
       },

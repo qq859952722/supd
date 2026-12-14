@@ -1,5 +1,5 @@
 // Package errors 定义 supd 错误码体系。
-// REQ-D-009: 22 个标准错误码 + HTTP 状态码映射 + 统一错误响应格式
+// REQ-D-009: 26 个标准错误码（原 22 个 + 4 个虚拟系统/隔离错误码）+ HTTP 状态码映射 + 统一错误响应格式
 // REQ-C-016: 错误处理用 errors.Is/errors.As，禁止 == 比较
 package errors
 
@@ -76,7 +76,7 @@ const (
 	ErrInternal ErrorCode = "INTERNAL_ERROR"
 )
 
-// DefaultMessages 全部 22 个错误码的默认消息（含操作性恢复建议）。
+// DefaultMessages 全部 26 个错误码的默认消息（含操作性恢复建议）。
 // P-01-001 修复：为所有错误码在"是什么"描述后追加"怎么办"的操作建议。
 const (
 	// 认证相关
@@ -149,7 +149,7 @@ const (
 )
 
 // DefaultMessage 返回错误码对应的默认消息。
-// P-01-001: 对全部 22 个错误码返回含操作性恢复建议的消息（MsgXxx）。
+// P-01-001: 对全部 26 个错误码返回含操作性恢复建议的消息（MsgXxx）。
 // 当 handler 未提供具体消息（空字符串）时，WriteErrorResponse 使用此消息。
 func DefaultMessage(code ErrorCode) string {
 	switch code {

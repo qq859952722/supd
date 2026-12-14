@@ -14,12 +14,23 @@ import (
 // --- SystemProvider 适配器 ---
 
 type CoreSystemProvider struct {
+	mu        sync.RWMutex
 	Config    *config.Config
 	StartTime time.Time
 	BaseDir   string
 	Version   string // supd 版本号（由 cli.Version 注入，避免与 ldflags 注入的版本不一致）
 	proc      *process.Process // 缓存 gopsutil Process 对象，CPUPercent 需要基线
 	procOnce  sync.Once
+}
+
+// SetConfig 热重载后并发安全地更新 Config 引用。
+func (p *CoreSystemProvider) SetConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	p.mu.Lock()
+	p.Config = cfg
+	p.mu.Unlock()
 }
 
 // REQ-I-006: 采集 supd 自身进程的 CPU 与 RSS 内存（使用 gopsutil），
@@ -57,12 +68,21 @@ func (p *CoreSystemProvider) GetSystemStatus() SystemStatusInfo {
 		}
 	}
 
+	p.mu.RLock()
+	cfg := p.Config
+	p.mu.RUnlock()
+	var httpListen, authMode string
+	if cfg != nil {
+		httpListen = cfg.Settings.HTTPListen
+		authMode = cfg.Settings.AuthMode
+	}
+
 	return SystemStatusInfo{
 		StartTime:   p.StartTime,
 		Version:     p.Version,
 		Uptime:      int64(time.Since(p.StartTime).Seconds()),
-		HTTPListen:  p.Config.Settings.HTTPListen,
-		AuthMode:    p.Config.Settings.AuthMode,
+		HTTPListen:  httpListen,
+		AuthMode:    authMode,
 		WorkDir:     p.BaseDir,
 		CPU:         cpuPercent,
 		MemoryMB:    memMB,

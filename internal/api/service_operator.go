@@ -142,6 +142,22 @@ func (o *CoreServiceOperator) UpdateRestartEngines(cfg *config.Config, discovery
 	}
 }
 
+// SetConfig 热重载时并发安全更新全局配置引用（D-EX-001 / B-06-002 修复）。
+func (o *CoreServiceOperator) SetConfig(cfg *config.Config) {
+	if o == nil || cfg == nil {
+		return
+	}
+	o.stateMachinesMu.Lock()
+	o.Config = cfg
+	o.stateMachinesMu.Unlock()
+}
+
+func (o *CoreServiceOperator) snapshotConfigAndDiscovery() (*config.Config, *watch.DiscoveryResult) {
+	o.stateMachinesMu.RLock()
+	defer o.stateMachinesMu.RUnlock()
+	return o.Config, o.Discovery
+}
+
 // StartService 启动服务。先获取按服务名粒度的生命周期锁，
 // 与关机路径、自动重启路径互斥，避免并发 start/stop/restart 导致状态机错乱。
 func (o *CoreServiceOperator) StartService(name string) error {
@@ -154,7 +170,9 @@ func (o *CoreServiceOperator) StartService(name string) error {
 // RestartService 在同一把锁内依次调用 stopServiceLocked + startServiceLocked，避免重入死锁。
 func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	o.stateMachinesMu.RLock()
-	svcEntry, ok := o.Discovery.Services[name]
+	disc := o.Discovery
+	cfg := o.Config
+	svcEntry, ok := disc.Services[name]
 	if !ok {
 		o.stateMachinesMu.RUnlock()
 		return fmt.Errorf("service %s not found", name)
@@ -205,13 +223,19 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	}
 
 	// 统一经由 core.LaunchServiceProcess 启动（支持原生 / 仅虚拟路径 / 虚拟系统 / 叠加模式）
-	registry := config.BuildRegistryAt(o.BaseDir, o.Config.Runtimes, o.Discovery.Runtimes)
+	var cfgRuntimes map[string]string
+	var cfgEnvFiles []string
+	if cfg != nil {
+		cfgRuntimes = cfg.Runtimes
+		cfgEnvFiles = cfg.EnvFiles
+	}
+	registry := config.BuildRegistryAt(o.BaseDir, cfgRuntimes, disc.Runtimes)
 	launchRes, err := core.LaunchServiceProcess(core.ServiceLaunchOptions{
 		BaseDir:         o.BaseDir,
 		ServiceEntry:    svcEntry,
-		EnvFiles:        o.Config.EnvFiles,
+		EnvFiles:        cfgEnvFiles,
 		RuntimeRegistry: registry,
-		Systems:         o.Discovery.Systems,
+		Systems:         disc.Systems,
 		ExtraFiles:      extraFiles,
 	})
 	if err != nil {
@@ -274,7 +298,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 		o.loggersMu.Unlock()
 	}
 
-	engine := core.BuildRestartEngine(o.Config, svcConfig)
+	engine := core.BuildRestartEngine(cfg, svcConfig)
 	if svcConfig.Readiness == nil {
 		engine.RecordStart()
 	}
@@ -285,18 +309,27 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	o.RestartEngines[name] = engine
 	o.restartEnginesMu.Unlock()
 
+	// A-EX-001 修复：提前创建并注册 svcCtx，确保 readiness 检查与 supervisor 共享取消上下文，停止服务时可及时中止就绪探测
+	svcCtx, svcCancel := context.WithCancel(context.Background())
+	o.cancelFuncsMu.Lock()
+	if o.cancelFuncs == nil {
+		o.cancelFuncs = make(map[string]context.CancelFunc)
+	}
+	o.cancelFuncs[name] = svcCancel
+	o.cancelFuncsMu.Unlock()
+
 	// REQ-F-009: readiness 检查（异步执行，不阻塞 API 响应）
 	if svcConfig.Readiness != nil {
 		if preChecker != nil {
 			// fd_notify: 使用在 StartProcess 前创建的 checker
-			go o.runReadinessCheck(context.Background(), name, svcConfig.Readiness, sm, proc, engine, preChecker)
+			go o.runReadinessCheck(svcCtx, name, svcConfig.Readiness, sm, proc, engine, preChecker)
 		} else {
 			checker, cerr := core.NewReadinessCheckerWithIsolation(svcConfig.Readiness, workdir, env, serviceRoot, launchRes.Isolation)
 			if cerr != nil {
 				slog.Error("create readiness checker failed", "service", name, "error", cerr)
 				sm.Transition(core.EventReadinessTimeout)
 			} else {
-				go o.runReadinessCheck(context.Background(), name, svcConfig.Readiness, sm, proc, engine, checker)
+				go o.runReadinessCheck(svcCtx, name, svcConfig.Readiness, sm, proc, engine, checker)
 			}
 		}
 	}
@@ -311,15 +344,6 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	}
 
 	// API 启动的服务同样启动 supervisor，监控退出并应用重启策略。
-	// 创建 cancel context 用于停止退避等待中的服务
-	svcCtx, svcCancel := context.WithCancel(context.Background())
-	o.cancelFuncsMu.Lock()
-	if o.cancelFuncs == nil {
-		o.cancelFuncs = make(map[string]context.CancelFunc)
-	}
-	o.cancelFuncs[name] = svcCancel
-	o.cancelFuncsMu.Unlock()
-
 	go o.superviseService(svcCtx, name, svcEntry, sm, proc, engine)
 
 	return nil
@@ -382,16 +406,32 @@ func (o *CoreServiceOperator) runReadinessCheck(ctx context.Context, name string
 // superviseService 监督 API 启动的服务进程，处理退出后的自动重启
 // M-04-001/TD-003 修复：抽取共享 RunSupervisor，此处为薄包装
 func (o *CoreServiceOperator) superviseService(ctx context.Context, name string, svcEntry *watch.ServiceEntry, sm *core.StateMachine, proc *core.Process, engine *core.RestartEngine) {
-	// supervisor 退出时清理 cancelFuncs（仅此一处，不再三重删除）
+	// A-02-001 修复：仅当未被新 supervisor 接管时才清理 cancelFuncs，防止自动重启后旧 defer 误删新 cancelFunc
+	replaced := false
 	defer func() {
+		if replaced {
+			return
+		}
 		o.cancelFuncsMu.Lock()
 		delete(o.cancelFuncs, name)
 		o.cancelFuncsMu.Unlock()
 	}()
 
-	// 有意策略变更：一次性构建 RuntimeRegistry（与 bootstrap 一致），而非原每次重建
-	// 实际场景中 runtime discovery 在运行期间变化极罕见
-	registry := config.BuildRegistryAt(o.BaseDir, o.Config.Runtimes, o.Discovery.Runtimes)
+	// B-06-002 修复：入口处持读锁快照 Config 与 Discovery，避免与热重载并发读写竞态
+	cfgSnap, discSnap := o.snapshotConfigAndDiscovery()
+	var cfgRuntimes map[string]string
+	var cfgEnvFiles []string
+	if cfgSnap != nil {
+		cfgRuntimes = cfgSnap.Runtimes
+		cfgEnvFiles = cfgSnap.EnvFiles
+	}
+	var discRuntimes map[string]string
+	var discSystems map[string]*watch.SystemEntry
+	if discSnap != nil {
+		discRuntimes = discSnap.Runtimes
+		discSystems = discSnap.Systems
+	}
+	registry := config.BuildRegistryAt(o.BaseDir, cfgRuntimes, discRuntimes)
 
 	callbacks := core.SupervisorCallbacks{
 		AcquireLifecycleLock: o.LifecycleLocks.Lock,
@@ -405,7 +445,12 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 		},
 		RuntimeRegistry: registry,
 		BuildEnv: func(n string) []string {
-			return core.BuildServiceProcessEnv(o.BaseDir, n, o.Config.EnvFiles)
+			latestCfg, _ := o.snapshotConfigAndDiscovery()
+			var envFiles []string
+			if latestCfg != nil {
+				envFiles = latestCfg.EnvFiles
+			}
+			return core.BuildServiceProcessEnv(o.BaseDir, n, envFiles)
 		},
 		RegisterProcess: func(n string, p *core.Process) {
 			o.ProcessMgr.Register(n, p)
@@ -418,6 +463,7 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 		},
 		SpawnNextSupervisor: func(n string, entry *watch.ServiceEntry, s *core.StateMachine,
 			p *core.Process, e *core.RestartEngine) context.Context {
+			replaced = true
 			newCtx, newCancel := context.WithCancel(context.Background())
 			o.cancelFuncsMu.Lock()
 			o.cancelFuncs[n] = newCancel
@@ -432,25 +478,38 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 			}
 		},
 		BaseDir:  o.BaseDir,
-		EnvFiles: o.Config.EnvFiles,
-		Systems:  o.Discovery.Systems,
+		EnvFiles: cfgEnvFiles,
+		Systems:  discSystems,
 		RunReadiness: func(rCtx context.Context, n string, entry *watch.ServiceEntry,
 			s *core.StateMachine, p *core.Process, pre core.ReadinessChecker) error {
 			// 异步模式：返回 nil（无同步 error，RunSupervisor 不处理 newProc.Done）
 			if pre != nil {
 				go o.runReadinessCheck(rCtx, n, entry.Config.Readiness, s, p, engine, pre)
 			} else {
+				curCfg, curDisc := o.snapshotConfigAndDiscovery()
+				var curRuntimes map[string]string
+				var curEnvFiles []string
+				if curCfg != nil {
+					curRuntimes = curCfg.Runtimes
+					curEnvFiles = curCfg.EnvFiles
+				}
+				var curDiscRuntimes map[string]string
+				var curSystems map[string]*watch.SystemEntry
+				if curDisc != nil {
+					curDiscRuntimes = curDisc.Runtimes
+					curSystems = curDisc.Systems
+				}
 				workdir := core.ResolveWorkdir(entry.Config, entry)
 				var env []string
 				var isolation *nsenter.IsolationSpec
 				if entry.Config.System != "" || len(entry.Config.Mounts) > 0 {
-					reg := config.BuildRegistryAt(o.BaseDir, o.Config.Runtimes, o.Discovery.Runtimes)
+					reg := config.BuildRegistryAt(o.BaseDir, curRuntimes, curDiscRuntimes)
 					spec, isoEnv, err := core.BuildServiceIsolationSpec(core.ServiceLaunchOptions{
 						BaseDir:         o.BaseDir,
 						ServiceEntry:    entry,
-						EnvFiles:        o.Config.EnvFiles,
+						EnvFiles:        curEnvFiles,
 						RuntimeRegistry: reg,
-						Systems:         o.Discovery.Systems,
+						Systems:         curSystems,
 					})
 					if err == nil {
 						isolation = spec
@@ -458,7 +517,7 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 					}
 				}
 				if env == nil {
-					env = core.BuildServiceProcessEnv(o.BaseDir, n, o.Config.EnvFiles)
+					env = core.BuildServiceProcessEnv(o.BaseDir, n, curEnvFiles)
 				}
 				checker, cerr := core.NewReadinessCheckerWithIsolation(entry.Config.Readiness, workdir, env, filepath.Dir(entry.ConfigPath), isolation)
 				if cerr != nil {

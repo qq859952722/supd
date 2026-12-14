@@ -5,7 +5,7 @@
 import { useState, useMemo, useEffect } from 'react'
 import { useParams, Link, useSearchParams, useNavigate } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost, apiPut, apiDelete } from '@/lib/api-client'
+import { apiGet, apiPost, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import type { ServiceState } from '@/components/dashboard/ServiceOverview'
 import { Badge } from '@/components/ui/Badge'
@@ -648,7 +648,7 @@ export function ServiceDetail() {
     try {
       const params = profile && profile !== 'default' ? `?profile=${encodeURIComponent(profile)}` : ''
       const url = `/api/services/${encodeURIComponent(serviceName)}/export${params}`
-      const response = await fetch(url)
+      const response = await apiFetchRaw(url)
       if (!response.ok) throw new Error(`导出失败: ${response.status}`)
       const blob = await response.blob()
       const downloadUrl = URL.createObjectURL(blob)

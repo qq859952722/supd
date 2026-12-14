@@ -72,6 +72,8 @@ type OperationRunner struct {
 	store    *store.Store
 	registry *OperationRegistry
 	logger   *slog.Logger
+	mu       sync.RWMutex
+	appCtx   context.Context // A-09-001 修复：关联应用生命周期 context，关机时取消运行中操作
 }
 
 // NewOperationRunner 创建 OperationRunner。
@@ -81,7 +83,28 @@ func NewOperationRunner(gateway RunGateway, st *store.Store, registry *Operation
 		store:    st,
 		registry: registry,
 		logger:   slog.Default(),
+		appCtx:   context.Background(),
 	}
+}
+
+// SetAppContext 注入应用级生命周期上下文，使异步两阶段执行可响应停机取消。
+func (r *OperationRunner) SetAppContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	r.mu.Lock()
+	r.appCtx = ctx
+	r.mu.Unlock()
+}
+
+func (r *OperationRunner) appContext() context.Context {
+	r.mu.RLock()
+	ctx := r.appCtx
+	r.mu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 // normalizeParams 校验并规范化触发参数：
@@ -204,7 +227,7 @@ func (r *OperationRunner) StartExecution(ctx context.Context, opID string, param
 		r.finishNoResponders(data, outcome)
 		return outcome, nil
 	}
-	go r.runTwoPhase(context.Background(), data)
+	go r.runTwoPhase(r.appContext(), data)
 	return outcome, nil
 }
 
@@ -229,15 +252,21 @@ func (r *OperationRunner) hasResponders(data *opExec) bool {
 // finishNoResponders 无匹配响应者：写 system warning 通知 + 完成 Execution + 立即关闭 Topic（§四.4）。
 func (r *OperationRunner) finishNoResponders(data *opExec, outcome *TriggerOutcome) {
 	now := time.Now().UnixMilli()
-	_ = r.store.AppendNotification(context.Background(), store.NotificationInput{
+	if err := r.store.AppendNotification(context.Background(), store.NotificationInput{
 		TopicID:     data.topicID,
 		Level:       "warning",
 		Content:     "没有服务或全局扩展响应此操作",
 		SourceType:  store.SrcTypeSystem,
 		ExecutionID: &outcome.ExecutionID,
-	})
-	_ = r.store.FinishExecution(context.Background(), data.executionID, now)
-	_ = r.store.CloseTopic(context.Background(), data.topicID, now)
+	}); err != nil {
+		r.logger.Warn("append no-responder notification failed", "topic_id", data.topicID, "error", err)
+	}
+	if err := r.store.FinishExecution(context.Background(), data.executionID, now); err != nil {
+		r.logger.Warn("finish no-responder execution failed", "execution_id", data.executionID, "error", err)
+	}
+	if err := r.store.CloseTopic(context.Background(), data.topicID, now); err != nil {
+		r.logger.Warn("close no-responder topic failed", "topic_id", data.topicID, "error", err)
+	}
 }
 
 // runTwoPhase 执行两阶段并完成（全局 → 服务 → Finish + CloseTopic）。
@@ -248,8 +277,12 @@ func (r *OperationRunner) runTwoPhase(ctx context.Context, data *opExec) {
 		// 服务阶段 planned Run 未持久化成功时禁止执行真实扩展，避免执行历史与实际运行脱节。
 		now := time.Now().UnixMilli()
 		if r.store != nil {
-			_ = r.store.FinishExecution(ctx, data.executionID, now)
-			_ = r.store.CloseTopic(ctx, data.topicID, now)
+			if err := r.store.FinishExecution(ctx, data.executionID, now); err != nil {
+				r.logger.Warn("finish aborted execution failed", "execution_id", data.executionID, "error", err)
+			}
+			if err := r.store.CloseTopic(ctx, data.topicID, now); err != nil {
+				r.logger.Warn("close aborted topic failed", "topic_id", data.topicID, "error", err)
+			}
 		}
 		return
 	}
@@ -335,7 +368,9 @@ func (r *OperationRunner) submitOne(ctx context.Context, data *opExec, s opSubmi
 				v := tr.FinishedAt.UnixMilli()
 				fa = &v
 			}
-			_ = r.store.UpdateRunState(context.Background(), s.runID, string(tr.State), sa, fa)
+			if err := r.store.UpdateRunState(context.Background(), s.runID, string(tr.State), sa, fa); err != nil {
+				r.logger.Warn("update operation run state failed", "run_id", s.runID, "state", tr.State, "error", err)
+			}
 		}
 		finish()
 	})
@@ -344,6 +379,7 @@ func (r *OperationRunner) submitOne(ctx context.Context, data *opExec, s opSubmi
 		ServiceName:   s.serviceName,
 		ExtensionName: s.extName,
 		ActionID:      s.actionID,
+		Ctx:           ctx,
 		Context: TriggerContext{
 			EventType:            "on_demand",
 			TriggerSource:        "webui",
@@ -361,7 +397,9 @@ func (r *OperationRunner) submitOne(ctx context.Context, data *opExec, s opSubmi
 	if !accepted {
 		if r.store != nil {
 			now := time.Now().UnixMilli()
-			_ = r.store.UpdateRunState(context.Background(), s.runID, string(TaskFailed), nil, &now)
+			if err := r.store.UpdateRunState(context.Background(), s.runID, string(TaskFailed), nil, &now); err != nil {
+				r.logger.Warn("update rejected operation run state failed", "run_id", s.runID, "error", err)
+			}
 		}
 		// 用 finish()（sync.Once）而非直接 close：SubmitRun 拒绝路径若已同步
 		// 触发过终态回调（recordPlannedFailed 收口），close 会 double-close panic。

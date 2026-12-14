@@ -19,7 +19,7 @@ var (
 var validateCmd = &cobra.Command{
 	Use:   "validate [path]",
 	Short: "校验配置文件",
-	Long:  "校验 supd 配置文件的语法和语义正确性。不连接运行中的 supd 实例。",
+	Long:  "校验 supd 配置文件（含 config.yaml、服务、扩展及虚拟系统/MountSpec 隔离规则）的语法和语义正确性。不连接运行中的 supd 实例。",
 	Example: `  # 校验默认工作目录下的 config.yaml
   supd validate
 

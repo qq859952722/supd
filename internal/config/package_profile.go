@@ -42,6 +42,9 @@ func LoadPackageProfile(svcDir, name string) (*PackageConfig, error) {
 	if pc.Default == "" {
 		pc.Default = "include"
 	}
+	if err := validatePackage(pc); err != nil {
+		return nil, fmt.Errorf("validate package profile %s: %w", path, err)
+	}
 
 	return pc, nil
 }

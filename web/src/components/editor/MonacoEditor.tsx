@@ -148,16 +148,17 @@ export function MonacoEditor({
     }
   }, [language])
 
+  const onSaveRef = useRef(onSave)
+  onSaveRef.current = onSave
+
   const handleMount: OnMount = useCallback((editor, monaco) => {
     editorRef.current = editor
     monacoRef.current = monaco
     ensureYamlSetup(monaco)
 
-    // Ctrl+S / Cmd+S 保存
+    // Ctrl+S / Cmd+S 保存（E-04-001 修复：通过 ref 读取最新 onSave，避免切换标签后覆盖首标签文件）
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      if (onSave) {
-        onSave(editor.getValue())
-      }
+      onSaveRef.current?.(editor.getValue())
     })
 
     // E-04 修复：拦截 Ctrl+K — Monaco 默认会捕获该组合键（用于 chord 快捷键），

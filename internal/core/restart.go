@@ -48,7 +48,11 @@ func NewRestartEngine(policy RestartPolicy, backoffMs, maxBackoffMs, multiplier,
 // ShouldRestart 判断是否应该重启
 // REQ-F-008: on-failure触发条件：退出码非0，或被信号杀死（非SIGTERM/SIGINT的手动停止）
 func (e *RestartEngine) ShouldRestart(exitCode int, signaled bool, sig syscall.Signal) bool {
-	switch e.policy {
+	e.mu.Lock()
+	policy := e.policy
+	e.mu.Unlock()
+
+	switch policy {
 	case RestartAlways:
 		return true
 	case RestartOnFailure:

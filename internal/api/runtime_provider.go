@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/supdorg/supd/internal/config"
 	supderrors "github.com/supdorg/supd/internal/errors"
@@ -25,17 +26,36 @@ func syncDir(dir string) error {
 // --- RuntimeProvider 适配器 ---
 
 type ConfigRuntimeProvider struct {
+	mu      sync.RWMutex
 	Config  *config.Config
 	BaseDir string
+}
+
+// SetConfig 热重载后并发安全地更新 Config 引用。
+func (p *ConfigRuntimeProvider) SetConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	p.mu.Lock()
+	p.Config = cfg
+	p.mu.Unlock()
 }
 
 func (p *ConfigRuntimeProvider) ListRuntimes() []RuntimeInfo {
 	var extensionDirs []string
 	var configuredRuntimes map[string]string
-	if p.Config != nil {
-		extensionDirs = p.Config.ExtensionDirs
-		configuredRuntimes = p.Config.Runtimes
+	p.mu.RLock()
+	cfg := p.Config
+	if cfg != nil {
+		extensionDirs = append([]string(nil), cfg.ExtensionDirs...)
+		if cfg.Runtimes != nil {
+			configuredRuntimes = make(map[string]string, len(cfg.Runtimes))
+			for k, v := range cfg.Runtimes {
+				configuredRuntimes[k] = v
+			}
+		}
 	}
+	p.mu.RUnlock()
 	discovery := watch.NewDiscovery(p.BaseDir, "", extensionDirs...)
 	discResult := discovery.Scan()
 

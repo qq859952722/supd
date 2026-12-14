@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -12,6 +11,7 @@ import (
 // REQ-F-032: supd退出流程（6步：pre_shutdown→停止接受请求→反序停服务→等扩展任务→关HTTP→退出）
 // REQ-F-047: shutdown_grace_seconds控制关机流程上限，超时强杀
 type ShutdownCoordinator struct {
+	mu             sync.RWMutex
 	processManager *ProcessManager
 	depGraph       *DependencyGraph
 	stateMachines  map[string]*StateMachine // 服务名→状态机
@@ -84,6 +84,21 @@ func (sc *ShutdownCoordinator) SetWatcherStopper(stop func()) {
 
 func (sc *ShutdownCoordinator) SetLifecycleLockAcquirer(acquire func(string) func()) {
 	sc.acquireLifecycleLock = acquire
+}
+
+// UpdateServices 在运行期热重载或新增服务后同步更新依赖图、状态机与停止配置（R-01-001 修复）。
+func (sc *ShutdownCoordinator) UpdateServices(dg *DependencyGraph, sms map[string]*StateMachine, stopCfgs map[string]StopConfig) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if dg != nil {
+		sc.depGraph = dg
+	}
+	if sms != nil {
+		sc.stateMachines = sms
+	}
+	if stopCfgs != nil {
+		sc.stopConfigs = stopCfgs
+	}
 }
 
 // GracefulShutdown 执行优雅关机流程
@@ -188,17 +203,40 @@ func remainingTimeout(ctx context.Context, limit time.Duration) time.Duration {
 // 同层并行停止，同层全部停止后才停止下一层
 func (sc *ShutdownCoordinator) stopServicesInOrder(ctx context.Context) error {
 	// REQ-F-032: 按依赖反序层级停止
-	layers := sc.depGraph.ReverseLayers()
-	if len(layers) == 0 {
-		return nil
+	sc.mu.RLock()
+	dg := sc.depGraph
+	sc.mu.RUnlock()
+
+	var layers [][]string
+	if dg != nil {
+		layers = dg.ReverseLayers()
 	}
 
+	handled := make(map[string]struct{})
 	var firstErr error
 	for _, layer := range layers {
+		for _, name := range layer {
+			handled[name] = struct{}{}
+		}
 		if err := sc.stopServiceLayer(ctx, layer); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		// 即使某层出错也继续处理下一层
+	}
+
+	// R-01-001 兜底：检查 ProcessManager 中任何尚未被依赖图覆盖的运行中受管服务（如运行期刚创建启动的新服务）
+	if sc.processManager != nil {
+		var extra []string
+		for _, name := range sc.processManager.ListRunning() {
+			if _, ok := handled[name]; !ok {
+				extra = append(extra, name)
+			}
+		}
+		if len(extra) > 0 {
+			if err := sc.stopServiceLayer(ctx, extra); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
 	return firstErr
 }
@@ -208,6 +246,7 @@ func (sc *ShutdownCoordinator) stopServicesInOrder(ctx context.Context) error {
 // 同层并行停止的总时长 = max(各服务stop.timeout_seconds)
 func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []string) error {
 	// 过滤出需要停止的服务（正在运行中的）
+	sc.mu.RLock()
 	var runningServices []string
 	for _, name := range layer {
 		if sm, ok := sc.stateMachines[name]; ok {
@@ -216,10 +255,16 @@ func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []str
 			if state == StateUp || state == StateReady || state == StateStarting {
 				runningServices = append(runningServices, name)
 			}
+		} else if sc.processManager != nil {
+			// 兜底：无状态机条目但 ProcessManager 中仍有运行进程的受管服务
+			if _, exists := sc.processManager.Get(name); exists {
+				runningServices = append(runningServices, name)
+			}
 		}
 	}
 
 	if len(runningServices) == 0 {
+		sc.mu.RUnlock()
 		return nil
 	}
 
@@ -234,6 +279,7 @@ func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []str
 			maxTimeout = cfg.TimeoutSeconds
 		}
 	}
+	sc.mu.RUnlock()
 
 	// 创建层级超时context（如果父context的deadline更短则自动继承）
 	layerCtx, cancel := context.WithTimeout(ctx, time.Duration(maxTimeout)*time.Second)
@@ -278,40 +324,41 @@ func (sc *ShutdownCoordinator) stopSingleService(ctx context.Context, name strin
 	}
 	defer unlock()
 
-	sm, ok := sc.stateMachines[name]
-	if !ok {
-		return fmt.Errorf("shutdown: state machine not found for service %s", name)
-	}
+	sc.mu.RLock()
+	sm := sc.stateMachines[name]
+	cfg, hasCfg := sc.stopConfigs[name]
+	sc.mu.RUnlock()
 
-	// REQ-F-032: 状态变更为stopping
-	// A-07-001 修复：注释错误已修正 — 状态机允许 starting→stopping（规则4）
-	// 关机时 starting 状态服务也应走正常 stopping 流程
-	currentState := sm.Current()
-	switch currentState {
-	case StateUp, StateReady, StateStarting:
-		// 规则4: up/ready/starting → stopping，通过 EventStopRequested 触发
-		// A-07-001 修复：starting 状态使用 Transition 而非 ResetTo(StateDown) 绕过
-		if _, transitioned := sm.Transition(EventStopRequested); !transitioned {
-			slog.Warn("shutdown: failed to transition to stopping",
-				"service", name, "current_state", currentState)
+	if sm != nil {
+		// REQ-F-032: 状态变更为stopping
+		// A-07-001 修复：注释错误已修正 — 状态机允许 starting→stopping（规则4）
+		// 关机时 starting 状态服务也应走正常 stopping 流程
+		currentState := sm.Current()
+		switch currentState {
+		case StateUp, StateReady, StateStarting:
+			// 规则4: up/ready/starting → stopping，通过 EventStopRequested 触发
+			// A-07-001 修复：starting 状态使用 Transition 而非 ResetTo(StateDown) 绕过
+			if _, transitioned := sm.Transition(EventStopRequested); !transitioned {
+				slog.Warn("shutdown: failed to transition to stopping",
+					"service", name, "current_state", currentState)
+			}
+		default:
+			// pending/stopping/down/failed 等状态：跳过状态转移
 		}
-	default:
-		// pending/stopping/down/failed 等状态：跳过状态转移
 	}
 
 	// 获取进程
 	proc, ok := sc.processManager.Get(name)
 	if !ok {
 		// 进程不存在，可能已退出
-		if sm.Current() == StateStopping {
+		if sm != nil && sm.Current() == StateStopping {
 			sm.Transition(EventProcessExited)
 		}
 		return nil
 	}
 
 	// 获取停止配置
-	cfg, ok := sc.stopConfigs[name]
-	if !ok {
+	if !hasCfg {
 		cfg = DefaultStopConfig()
 	}
 
@@ -327,7 +374,7 @@ func (sc *ShutdownCoordinator) stopSingleService(ctx context.Context, name strin
 	sc.processManager.Unregister(name)
 
 	// REQ-F-032: 状态变更为down
-	if sm.Current() == StateStopping {
+	if sm != nil && sm.Current() == StateStopping {
 		sm.Transition(EventProcessExited)
 	}
 

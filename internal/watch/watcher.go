@@ -242,8 +242,8 @@ func (w *Watcher) handleNewDir(path string) {
 // 注意：此处不切换到 FallbackWatcher 模式（已监控的目录仍生效），仅发出警告
 func (w *Watcher) addWatch(path string) error {
 	if err := w.fswatcher.Add(path); err != nil {
-		// REQ-F-026: 添加监控失败不 panic，记录错误即可
-		fmt.Fprintf(os.Stderr, "REQ-F-026: add watch %s: %v\n", path, err)
+		// REQ-F-026: 添加监控失败不 panic，通过 slog 统一记录结构化日志（O-03-001 修复）
+		slog.Warn("add fsnotify watch failed", "path", path, "error", err)
 
 		// A-08-001: 连续失败计数 + 阈值检测
 		w.addFailMu.Lock()

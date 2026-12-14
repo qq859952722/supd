@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.yaml.in/yaml/v4"
@@ -71,6 +72,41 @@ type CoreVirtualSystemProvider struct {
 	BaseDir   string
 	Discovery *watch.DiscoveryResult
 	mu        sync.RWMutex
+
+	// G-06-001 修复：磁盘占用缓存（60s TTL），避免持 RLock 遍历 rootfs/
+	sizeMu    sync.Mutex
+	sizeCache map[string]cachedDirSize
+}
+
+type cachedDirSize struct {
+	bytes     int64
+	updatedAt time.Time
+}
+
+const dirSizeCacheTTL = 60 * time.Second
+
+func (p *CoreVirtualSystemProvider) getCachedDirSize(name, rootfsPath string) int64 {
+	p.sizeMu.Lock()
+	if entry, ok := p.sizeCache[name]; ok && time.Since(entry.updatedAt) < dirSizeCacheTTL {
+		p.sizeMu.Unlock()
+		return entry.bytes
+	}
+	p.sizeMu.Unlock()
+
+	sz := estimateDirSize(rootfsPath)
+	p.sizeMu.Lock()
+	if p.sizeCache == nil {
+		p.sizeCache = make(map[string]cachedDirSize)
+	}
+	p.sizeCache[name] = cachedDirSize{bytes: sz, updatedAt: time.Now()}
+	p.sizeMu.Unlock()
+	return sz
+}
+
+func (p *CoreVirtualSystemProvider) invalidateDirSize(name string) {
+	p.sizeMu.Lock()
+	delete(p.sizeCache, name)
+	p.sizeMu.Unlock()
 }
 
 // SetDiscovery 热重载后更新 Discovery 引用。
@@ -109,7 +145,7 @@ func (p *CoreVirtualSystemProvider) buildItem(se *watch.SystemEntry, boundServic
 		Env:                 map[string]string{},
 		Mounts:              []string{},
 		BoundServices:       boundServices,
-		DiskUsageBytes:      estimateDirSize(se.RootFSPath),
+		DiskUsageBytes:      p.getCachedDirSize(se.Name, se.RootFSPath),
 		ParseError:          se.ParseError,
 	}
 	if se.Config != nil {
@@ -128,37 +164,41 @@ func (p *CoreVirtualSystemProvider) buildItem(se *watch.SystemEntry, boundServic
 
 func (p *CoreVirtualSystemProvider) ListSystems() []VirtualSystemItem {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-
 	if p.Discovery == nil || len(p.Discovery.Systems) == 0 {
+		p.mu.RUnlock()
 		return []VirtualSystemItem{}
 	}
 	bound := p.boundServicesMapLocked()
 	names := make([]string, 0, len(p.Discovery.Systems))
-	for name := range p.Discovery.Systems {
+	entries := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems))
+	for name, se := range p.Discovery.Systems {
 		names = append(names, name)
+		entries[name] = se
 	}
-	sort.Strings(names)
+	p.mu.RUnlock()
 
+	sort.Strings(names)
 	items := make([]VirtualSystemItem, 0, len(names))
 	for _, name := range names {
-		items = append(items, p.buildItem(p.Discovery.Systems[name], bound[name]))
+		items = append(items, p.buildItem(entries[name], bound[name]))
 	}
 	return items
 }
 
 func (p *CoreVirtualSystemProvider) GetSystem(name string) (*VirtualSystemItem, error) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-
 	if p.Discovery == nil {
+		p.mu.RUnlock()
 		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
 	}
 	se, ok := p.Discovery.Systems[name]
 	if !ok {
+		p.mu.RUnlock()
 		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
 	}
 	bound := p.boundServicesMapLocked()
+	p.mu.RUnlock()
+
 	item := p.buildItem(se, bound[name])
 	return &item, nil
 }
@@ -286,6 +326,7 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 		p.Discovery.Systems = nextSystems
 	}
 	p.mu.Unlock()
+	p.invalidateDirSize(dstName)
 
 	item := p.buildItem(se, []string{})
 	return &item, nil
@@ -379,6 +420,7 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 		p.Discovery.Systems = nextSystems
 	}
 	p.mu.Unlock()
+	p.invalidateDirSize(name)
 
 	item := p.buildItem(se, []string{})
 	return &item, nil
@@ -417,6 +459,7 @@ func (p *CoreVirtualSystemProvider) DeleteSystem(name string, force bool) error 
 		p.Discovery.Systems = nextSystems
 	}
 	p.mu.Unlock()
+	p.invalidateDirSize(name)
 	return nil
 }
 
@@ -628,13 +671,20 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 			respondError(w, errors.ErrInvalidRequest, "missing file part in multipart upload")
 			return
 		}
-		f, ferr := os.Open(tmpPath)
-		if ferr != nil {
-			respondError(w, errors.ErrInternal, "open temp archive: "+ferr.Error())
-			return
+		// R-03-001 修复：直接复用已落盘的 tmpPath 导入，避免在 /tmp 二次拷贝整包
+		var item *VirtualSystemItem
+		var impErr error
+		if coreProv, ok := s.virtualSystemProvider.(*CoreVirtualSystemProvider); ok {
+			item, impErr = coreProv.importSystemFromArchiveFile(name, description, tmpPath)
+		} else {
+			f, ferr := os.Open(tmpPath)
+			if ferr != nil {
+				respondError(w, errors.ErrInternal, "open temp archive: "+ferr.Error())
+				return
+			}
+			defer f.Close()
+			item, impErr = s.virtualSystemProvider.ImportSystem(name, description, filename, f)
 		}
-		defer f.Close()
-		item, impErr := s.virtualSystemProvider.ImportSystem(name, description, filename, f)
 		if impErr != nil {
 			respondProviderError(w, impErr)
 			return
@@ -656,6 +706,8 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 		respondProviderError(w, err)
 		return
 	}
+	// D-07-001 修复：Raw body 上传成功后同样触发热重载
+	s.triggerReload()
 	respondJSON(w, http.StatusCreated, item)
 }
 

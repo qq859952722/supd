@@ -2,7 +2,7 @@
 // 单页滚动 + 左侧分段锚点导航（不用 tab），覆盖 config.yaml 全部字段
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPut, apiPost, apiDelete } from '@/lib/api-client'
+import { apiGet, apiPut, apiPost, apiDelete, apiUpload, apiFetchRaw } from '@/lib/api-client'
 import { toast } from '@/components/ui/Toast'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
@@ -142,8 +142,8 @@ export default function SettingsPage() {
     mutationFn: (settings: Partial<SettingsData>) => apiPut('/api/settings', settings, true),
     onSuccess: () => {
       // REQ-2.9.10: 某些字段改动需重启 supd，保存时提示
-      // F-06-001 修复：log_level/log_max_size_mb/log_max_files 在启动时应用，修改后需重启生效
-      const needsRestart = ['http_listen', 'auth_mode', 'local_networks', 'log_level', 'log_max_size_mb', 'log_max_files'].some(
+      // E-03-001 修复：auth_mode / local_networks 已由 DynamicAuthMiddleware 动态生效，无需重启 supd
+      const needsRestart = ['http_listen', 'log_level', 'log_max_size_mb', 'log_max_files'].some(
         (k) => JSON.stringify((formState as Record<string, unknown>)[k]) !== JSON.stringify((data as unknown as Record<string, unknown> | undefined)?.[k])
       )
       if (needsRestart) {
@@ -737,7 +737,8 @@ export default function SettingsPage() {
                 <button
                   onClick={async () => {
                     try {
-                      const resp = await fetch('/api/system/diagnostic')
+                      // F-01-004 修复：改用 apiFetchRaw 自动携带 Bearer Token
+                      const resp = await apiFetchRaw('/api/system/diagnostic')
                       if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
                       const data = await resp.json()
                       // 附加浏览器环境信息
@@ -812,16 +813,8 @@ function RuntimeSettings() {
   // E-09-003: 上传运行时二进制文件 — POST /api/runtimes/upload，raw body + name 查询参数
   const uploadRuntimeMutation = useMutation({
     mutationFn: async ({ alias, file }: { alias: string; file: File }) => {
-      // 使用 fetch 直接调用，因为后端接收 raw body（非 JSON/multipart）
-      const resp = await fetch(`/api/runtimes/upload?name=${encodeURIComponent(alias)}`, {
-        method: 'POST',
-        body: file,
-      })
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: '上传失败' }))
-        throw new Error(err.error || err.message || `HTTP ${resp.status}`)
-      }
-      return resp.json()
+      // F-01-004/E-02-003 修复：改用 apiUpload 自动携带 Bearer Token 与统一错误解析
+      return apiUpload(`/api/runtimes/upload?name=${encodeURIComponent(alias)}`, file, true)
     },
     onSuccess: () => {
       toast.success('运行时上传成功')
@@ -845,9 +838,12 @@ function RuntimeSettings() {
 
   const handleAdd = () => {
     if (!newAlias.trim() || !newPath.trim()) return
+    // F-06-001 修复：仅保留 source === 'config' 的条目，避免把 builtin/scan 污染写入 config.yaml
     const existing: Record<string, string> = {}
     for (const r of runtimes) {
-      existing[r.alias] = r.path
+      if (r.source === 'config') {
+        existing[r.alias] = r.path
+      }
     }
     existing[newAlias.trim()] = newPath.trim()
     saveRuntimesMutation.mutate(existing)
@@ -858,7 +854,7 @@ function RuntimeSettings() {
   const handleDelete = (alias: string) => {
     const updated: Record<string, string> = {}
     for (const r of runtimes) {
-      if (r.alias !== alias) {
+      if (r.source === 'config' && r.alias !== alias) {
         updated[r.alias] = r.path
       }
     }

@@ -5,8 +5,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useSearchParams } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost, apiDelete } from '@/lib/api-client'
-import { useAuthStore } from '@/stores/auth'
+import { apiGet, apiPost, apiDelete, apiUpload } from '@/lib/api-client'
 import { toast } from '@/components/ui/Toast'
 import { FileTree, type FileNode, type FileTreeActions } from '@/components/file/FileTree'
 import { EditorTabs } from '@/components/editor/EditorTabs'
@@ -145,29 +144,18 @@ export default function FilesPage() {
   })
 
   // 上传文件：multipart/form-data → POST /api/files/upload?path=目标目录
+  // E-02-001 修复：统一经 apiUpload 处理 Bearer Token、401 登出与中文错误码解析
   const uploadMutation = useMutation({
     mutationFn: async ({ file, targetDir }: { file: File; targetDir: string }) => {
       const formData = new FormData()
       formData.append('file', file)
-      const token = useAuthStore.getState().token
-      const headers: HeadersInit = {}
-      if (token) headers['Authorization'] = `Bearer ${token}`
-      const res = await fetch('/api/files/upload?path=' + encodeURIComponent(targetDir), {
-        method: 'POST',
-        headers,
-        body: formData,
-      })
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}))
-        throw new Error(body.message || `上传失败 (${res.status})`)
-      }
-      return res.json()
+      return apiUpload<unknown>('/api/files/upload?path=' + encodeURIComponent(targetDir), formData, true)
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['file-tree'] })
       toast.success('上传成功')
     },
-    onError: (err: Error) => toast.error(err.message || '上传失败'),
+    onError: (err: unknown) => toast.error(getErrorMessage(err, '上传失败')),
   })
 
   const handleUploadFileSelect = () => {

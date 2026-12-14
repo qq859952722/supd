@@ -310,7 +310,7 @@ stop:
   3. 跨虚拟系统文件权限统一优先使用数字 `uid`/`gid` 模式，不依赖各虚拟系统 `/etc/passwd` 用户名对齐。
   4. 服务私有扩展若需调用外层 `runtime: tjs`，必须在扩展 `meta.yaml` 显式设置 `inherit_service_env: false`。
 
-### 3.4 日志配置 (`logging`)
+### 3.5 日志配置 (`logging`)
 ```yaml
 logging:
   enabled: true            # 是否开启日志记录 (默认 true)

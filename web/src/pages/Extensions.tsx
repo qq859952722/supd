@@ -2,7 +2,7 @@
 // 全局扩展和服务扩展分开展示，支持多选触发条件创建
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost, apiPut, apiDelete } from '@/lib/api-client'
+import { apiGet, apiPost, apiPut, apiDelete, apiUpload } from '@/lib/api-client'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
@@ -39,7 +39,7 @@ export interface ExtensionInfo {
     service_lifecycle?: Array<{ event: string; action: string }>
     supd_lifecycle?: Array<{ event: string; action: string }>
   }
-  actions?: Array<{ id: string; label?: string; button_style?: string; args?: string[] }>
+  actions?: Array<{ id: string; label?: string; button_style?: string }>
   concurrency?: string
   runtime?: string
   entry?: string
@@ -77,7 +77,6 @@ interface ActionFormItem {
   id: string
   label: string
   button_style: 'primary' | 'default' | 'danger'
-  args: string
   operations: string[]
 }
 
@@ -261,20 +260,19 @@ export default function ExtensionsPage() {
         ui: { button_style: 'default', icon: createForm.icon },
         actions: createForm.actions.map((a) => ({
           id: a.id,
-          // F-01-003 修复：label 必填，直接发送值（后端校验非空）
+          // F-01-003 修复：label 必填，直接发送值（后端校验非空）；已移除废弃的 args 字段（E-03-001 / F-01-001）
           label: a.label,
           button_style: a.button_style,
-          args: a.args.trim() ? a.args.trim().split(/\s+/).filter(Boolean) : [],
           operations: a.operations,
         })),
         triggers,
       }
-      if (createForm.service) {
-        payload.service = createForm.service
-      }
-
+      // F-01-001 修复：服务级扩展必须发送到 /api/services/{service}/extensions，全局扩展发往 /api/extensions
+      const createUrl = createForm.service
+        ? `/api/services/${encodeURIComponent(createForm.service)}/extensions`
+        : '/api/extensions'
       // E-02 修复：silent=true 避免与 onError 重复 toast
-      await apiPost('/api/extensions', payload, true)
+      await apiPost(createUrl, payload, true)
 
       // 如果有 env 内容，保存环境变量
       if (createForm.env_text.trim()) {
@@ -290,7 +288,10 @@ export default function ExtensionsPage() {
           }
         }
         if (Object.keys(env).length > 0) {
-          await apiPut(`/api/extensions/${encodeURIComponent(createForm.name)}/env`, { env }, true)
+          const envUrl = createForm.service
+            ? `/api/services/${encodeURIComponent(createForm.service)}/extensions/${encodeURIComponent(createForm.name)}/env`
+            : `/api/extensions/${encodeURIComponent(createForm.name)}/env`
+          await apiPut(envUrl, { env }, true)
         }
       }
     },
@@ -308,16 +309,14 @@ export default function ExtensionsPage() {
     mutationFn: async (file: File) => {
       const formData = new FormData()
       formData.append('file', file)
-      // 使用 fetch 直接调用，因为 apiPost 只支持 JSON body
-      const resp = await fetch('/api/extensions/import', {
-        method: 'POST',
-        body: formData,
-      })
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: '导入预览失败' }))
-        throw new Error(err.error || err.message || `HTTP ${resp.status}`)
-      }
-      return resp.json()
+      // F-01-004/E-02-003 修复：改用 apiUpload 自动携带 Bearer Token 与统一错误解析
+      return apiUpload<{
+        name: string
+        archive_version: string
+        local_version?: string
+        exists_local: boolean
+        service?: string
+      }>('/api/extensions/import', formData, true)
     },
     onSuccess: (data) => {
       setImportPreview(data)
@@ -332,15 +331,7 @@ export default function ExtensionsPage() {
       formData.append('file', file)
       formData.append('name', name)
       if (service) formData.append('service', service)
-      const resp = await fetch('/api/extensions/import/confirm', {
-        method: 'POST',
-        body: formData,
-      })
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: '导入确认失败' }))
-        throw new Error(err.error || err.message || `HTTP ${resp.status}`)
-      }
-      return resp.json()
+      return apiUpload('/api/extensions/import/confirm', formData, true)
     },
     onSuccess: () => {
       toast.success('扩展导入成功，已触发热重载')
@@ -394,7 +385,7 @@ export default function ExtensionsPage() {
   const addAction = () => {
     setCreateForm((f) => ({
       ...f,
-      actions: [...f.actions, { id: '', label: '', button_style: 'default', args: '', operations: [] }],
+      actions: [...f.actions, { id: '', label: '', button_style: 'default', operations: [] }],
     }))
   }
   const removeAction = (idx: number) => {
@@ -1004,11 +995,6 @@ export default function ExtensionsPage() {
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     </div>
-                    <Input
-                      value={action.args}
-                      onChange={(e) => updateAction(idx, 'args', e.target.value)}
-                      placeholder="参数（空格分隔）"
-                    />
                     <div>
                       <label className="mb-1 block text-[10px] text-[var(--color-text-tertiary)]">{t.extension.operationsLabel}</label>
                       <OperationsTagInput

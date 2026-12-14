@@ -35,6 +35,19 @@ func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 
 	valid := true
 
+	// D-02-001 修复：优先通过 SettingsProvider 动态读取最新 auth_token，确保运行期修改/热重载 Token 后立即生效
+	if csp, ok := s.settingsProvider.(*ConfigSettingsProvider); ok {
+		if st := csp.GetSettings(); st != nil {
+			if st.AuthMode == "" || st.AuthMode == "none" {
+				valid = true
+			} else {
+				valid = subtle.ConstantTimeCompare([]byte(req.Token), []byte(st.AuthToken)) == 1
+			}
+			respondJSON(w, http.StatusOK, AuthVerifyResponse{Valid: valid})
+			return
+		}
+	}
+
 	// 如果有authProvider，使用它验证
 	if s.authProvider != nil {
 		valid = s.authProvider.VerifyToken(req.Token)

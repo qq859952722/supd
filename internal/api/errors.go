@@ -28,7 +28,9 @@ func respondProviderError(w http.ResponseWriter, err error) {
 		svcerr.WriteErrorResponse(w, se)
 		return
 	}
-	svcerr.WriteErrorResponse(w, svcerr.NewServiceError(svcerr.ErrInternal, err.Error()))
+	// C-02-001 / H-04-001 修复：记录内部错误到服务端日志，对外不暴露底层路径/错误细节
+	slog.Error("provider internal error", "error", err)
+	svcerr.WriteErrorResponse(w, svcerr.NewServiceError(svcerr.ErrInternal, "internal server error"))
 }
 
 // respondFieldErrors 写入字段校验错误响应。

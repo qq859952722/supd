@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"syscall"
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/nsenter"
@@ -66,6 +67,14 @@ func (s *scriptChecker) Check(ctx context.Context) error {
 		return cmd.Run()
 	}
 	cmd := exec.CommandContext(ctx, s.check[0], s.check[1:]...)
+	// A-11-002 修复：设置独立进程组，超时取消时清理整个子进程组防止孙进程泄漏
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
 	// 与主服务命令一致，在服务目录下执行 check 脚本，使相对路径（如 check_ready.sh）可解析
 	if s.dir != "" {
 		cmd.Dir = s.dir

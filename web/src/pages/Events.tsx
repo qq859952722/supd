@@ -1,7 +1,7 @@
 // REQ-U-008: 事件流页面
 // 实时事件流（长轮询）+ 14种事件类型分类筛选
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { apiLongPoll, ApiException } from '@/lib/api-client'
 import { EventCard, type EventItem } from '@/components/event/EventCard'
 import { EventTypeFilter } from '@/components/event/EventTypeFilter'
@@ -42,80 +42,72 @@ export default function EventsPage() {
   const [serviceBusy, setServiceBusy] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
 
-  const fetchEvents = useCallback(async () => {
+  const sinceRef = useRef<string | undefined>(since)
+  sinceRef.current = since
+
+  // E-EXP-002 / G-03-002 修复：持续长轮询循环，30s 超时无事件后自动续连；
+  // 切换筛选条件或卸载时立即 abort 旧连接，标签页隐藏时暂停长轮询。
+  useEffect(() => {
     if (!isStreaming) return
+    let cancelled = false
 
-    const controller = new AbortController()
-    abortRef.current = controller
+    const loop = async () => {
+      while (!cancelled) {
+        if (document.visibilityState === 'hidden') {
+          await new Promise((resolve) => setTimeout(resolve, 1_000))
+          continue
+        }
+        const controller = new AbortController()
+        abortRef.current = controller
+        try {
+          const params: Record<string, string | number | boolean | undefined> = {
+            wait: 30,
+            limit: 50,
+          }
+          if (sinceRef.current) {
+            params.since = sinceRef.current
+          }
+          if (selectedTypes.size > 0 && selectedTypes.size < 14) {
+            params.types = Array.from(selectedTypes).join(',')
+          }
 
-    try {
-      const params: Record<string, string | number | boolean | undefined> = {
-        wait: 30,
-        limit: 50,
-      }
-      if (since) {
-        params.since = since
-      }
-      if (selectedTypes.size > 0 && selectedTypes.size < 14) {
-        params.types = Array.from(selectedTypes).join(',')
-      }
+          const resp = await apiLongPoll<ApiEventsResponse>(
+            '/api/events',
+            params,
+            controller.signal,
+          )
+          if (cancelled) break
 
-      const resp = await apiLongPoll<ApiEventsResponse>(
-        '/api/events',
-        params,
-        controller.signal,
-      )
-
-      setConnectionError(false)
-      if (resp.data && resp.data.length > 0) {
-        const items = resp.data.map(apiEventToEventItem)
-        setEvents((prev) => [...items, ...prev].slice(0, 200))
-      }
-      if (resp.next_since) {
-        setSince(resp.next_since)
-      }
-    } catch (err) {
-      // E-02-003 修复：区分用户主动 abort 和网络错误
-      if (controller.signal.aborted) return
-      // F-02-001: 识别 503 SERVICE_BUSY，显示友好提示而非"连接中断"
-      const isServiceBusy = err instanceof ApiException && (err.code === 'SERVICE_BUSY' || err.status === 503)
-      if (isServiceBusy) {
-        setServiceBusy(true)
-      } else {
-        setConnectionError(true)
+          setConnectionError(false)
+          setServiceBusy(false)
+          if (resp.data && resp.data.length > 0) {
+            const items = resp.data.map(apiEventToEventItem)
+            setEvents((prev) => [...items, ...prev].slice(0, 200))
+          }
+          if (resp.next_since) {
+            sinceRef.current = resp.next_since
+            setSince(resp.next_since)
+          }
+        } catch (err) {
+          if (cancelled || controller.signal.aborted) break
+          const isServiceBusy = err instanceof ApiException && (err.code === 'SERVICE_BUSY' || err.status === 503)
+          if (isServiceBusy) {
+            setServiceBusy(true)
+          } else {
+            setConnectionError(true)
+          }
+          await new Promise((resolve) => setTimeout(resolve, 5_000))
+        }
       }
     }
-  }, [isStreaming, since, selectedTypes])
 
-  useEffect(() => {
-    fetchEvents()
-  }, [fetchEvents])
+    loop()
 
-  // E-02-003 修复：连接出错时 5 秒后自动重试
-  useEffect(() => {
-    if (!connectionError || !isStreaming) return
-    const timer = setTimeout(() => {
-      setConnectionError(false)
-      fetchEvents()
-    }, 5000)
-    return () => clearTimeout(timer)
-  }, [connectionError, isStreaming, fetchEvents])
-
-  // F-02-001: SERVICE_BUSY 时 5 秒后自动重试
-  useEffect(() => {
-    if (!serviceBusy || !isStreaming) return
-    const timer = setTimeout(() => {
-      setServiceBusy(false)
-      fetchEvents()
-    }, 5000)
-    return () => clearTimeout(timer)
-  }, [serviceBusy, isStreaming, fetchEvents])
-
-  useEffect(() => {
     return () => {
+      cancelled = true
       abortRef.current?.abort()
     }
-  }, [])
+  }, [isStreaming, selectedTypes])
 
   function toggleStreaming() {
     if (isStreaming) {
@@ -139,7 +131,7 @@ export default function EventsPage() {
             {isStreaming ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
             {isStreaming ? t.events.pause : t.events.resume}
           </Button>
-          <Button variant="default" size="sm" onClick={() => { setEvents([]); setSince('') }}>
+          <Button variant="default" size="sm" onClick={() => { setEvents([]); sinceRef.current = ''; setSince('') }}>
             <RefreshCw className="h-4 w-4" />
             {t.events.clear}
           </Button>
@@ -150,7 +142,7 @@ export default function EventsPage() {
       <EventTypeFilter selected={selectedTypes} onChange={setSelectedTypes} />
 
       {/* 实时状态指示 */}
-      {isStreaming && !connectionError && (
+      {isStreaming && !connectionError && !serviceBusy && (
         <div className="flex items-center gap-1.5 text-xs text-[var(--color-text-tertiary)]">
           <span className="relative flex h-2 w-2">
             <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--color-brand-primary)] opacity-75" />

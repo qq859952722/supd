@@ -53,20 +53,23 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 | `description` | string | `""` | 扩展功能描述 |
 | `enabled` | bool | `true` | 是否启用该扩展 |
 | `runtime` | string | `""` | 可选运行时别名（内置仅 `bash`, `sh`；`python3`、`node` 需在运行时配置中提供，其余自定义别名同理）；非空时由解释器执行 entry |
-
-> **启动期运行时保障（自 v0.1.2）**：系统在服务与扩展启动前已完成 `config.yaml` 声明运行时及扫描运行时的预加载，因此在 `pre_start` 阶段（`supd_lifecycle` 与 `service_lifecycle`）即可直接使用 `runtime: tjs` 等配置运行时。
 | `entry` | string | 必填 | 入口文件相对扩展自身目录（`meta.yaml` 所在目录）的路径（如 `run.sh` / `run.js`）；也支持绝对路径；`runtime` 为空时须具备执行权限，非空时只要求文件可读 |
 | `timeout_seconds` | int | `600` | 单次运行超时时限；省略/`0` 时加载器填充 600，生效值须 > 0 且不超过 `settings.extension_hard_limit_seconds`（默认 1800） |
 | `run_as` | string | `""` | 运行身份（User 模式）：`root` / `<用户名>` / 空（服务级扩展继承服务身份，全局扩展继承 supd 用户）。与 `run_as_uid` 互斥 |
 | `run_as_uid` | int | `0` | 直接指定 uid（UID 模式，与 `run_as` 互斥，不查 /etc/passwd，适用于 NAS 固定 uid 服务）；`0`=未设置 |
 | `run_as_gid` | int | `0` | 直接指定 gid（UID 模式下可选，`0`=等于 `run_as_uid`） |
 | `run_as_groups` | list[int] | `[]` | 补充组 gid 列表（UID 模式下可选） |
+| `inherit_service_env` | bool | `true` | 服务级扩展默认继承所属服务的虚拟系统与挂载视图（并重写 `SUPD_SERVICE_DIR` 为 `/opt/<svc>`）；如需调用外层 `runtime` 请显式设为 `false` |
+| `system` | string | `""` | 显式绑定虚拟系统名（覆盖继承设置，与外层 `runtime` 互斥） |
+| `mounts` | list[string] | `[]` | 额外虚拟路径映射（短语法 `src:dst[:ro|rw]`） |
 | `concurrency` | string | `"replace"` | 并发控制策略：`replace` / `serialize` / `parallel` / `debounce:Ns`（N 为 1-3600 的整数秒） |
 | `ui.show_logs` | bool | `true` | 前端 UI 是否实时展示日志 |
 | `ui.button_style` | string | `"default"` | 前端按钮样式：`primary` / `default` / `danger` |
 | `ui.icon` | string | `""` | 前端图标名称 |
 | `actions` | list[struct] | `[]` | 扩展导出的 Action 动作列表，含 `id`（必填、唯一）、`label`（必填）、`button_style`（可选，默认继承 `ui.button_style`）。**有 actions 时 `triggers.on_demand` 默认 true** |
 | `triggers` | struct | nil | 触发器配置 |
+
+> **启动期运行时保障（自 v0.1.2）**：系统在服务与扩展启动前已完成 `config.yaml` 声明运行时及扫描运行时的预加载，因此在 `pre_start` 阶段（`supd_lifecycle` 与 `service_lifecycle`）即可直接使用 `runtime: tjs` 等配置运行时。
 
 > **actions 字段约束**：
 > - `actions[].id` 必填，且在整个 actions 列表中唯一（重复 id 校验报错）。
