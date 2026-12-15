@@ -126,12 +126,12 @@ func TestRunGateway_TerminalPaths(t *testing.T) {
 		{
 			// 04-3(1)：serialize 队列满被拒 → 产生 failed 终态记录。
 			name: "serialize_queue_full_to_failed",
-			run: func(t *testing.T, gw RunGateway, taskMgr *TaskManager, workDir string) (bool, error) {
+			run: func(t *testing.T, _ RunGateway, _ *TaskManager, _ string) (bool, error) {
 				meta := makeMeta(t, func(m *config.ExtensionMeta) {
 					m.Concurrency = "serialize"
 					m.Entry = createTestScript(t, t.TempDir(), "slow.sh", "sleep 3") // 占住运行槽
 				})
-				gw, taskMgr, workDir = newGatewaySetup(t, "gw-ext", meta)
+				gw, taskMgr, workDir := newGatewaySetup(t, "gw-ext", meta)
 
 				// 第 1 个运行中的任务占住 runningRuns。
 				go func() { gw.SubmitRun(testSubmit("gw-ext", "run", workDir), "hold-000") }()
@@ -162,12 +162,12 @@ func TestRunGateway_TerminalPaths(t *testing.T) {
 		{
 			// 04-3(2)：debounce 被新触发替换的旧 pending → 终态 canceled。
 			name: "debounce_replaced_to_canceled",
-			run: func(t *testing.T, gw RunGateway, taskMgr *TaskManager, workDir string) (bool, error) {
+			run: func(t *testing.T, _ RunGateway, _ *TaskManager, _ string) (bool, error) {
 				meta := makeMeta(t, func(m *config.ExtensionMeta) {
 					m.Concurrency = "debounce:2s"
 					m.Entry = createTestScript(t, t.TempDir(), "slow.sh", "sleep 3")
 				})
-				gw, taskMgr, workDir = newGatewaySetup(t, "gw-ext", meta)
+				gw, taskMgr, workDir := newGatewaySetup(t, "gw-ext", meta)
 
 				oldID := "debounce-old"
 				ch := newTerminalRecv(gw, oldID)
@@ -186,12 +186,12 @@ func TestRunGateway_TerminalPaths(t *testing.T) {
 		{
 			// 04-3(3)：replace 被 kill 的旧 Run → 终态 canceled（SIGTERM 及时退出）。
 			name: "replace_killed_old_run",
-			run: func(t *testing.T, gw RunGateway, taskMgr *TaskManager, workDir string) (bool, error) {
+			run: func(t *testing.T, _ RunGateway, _ *TaskManager, _ string) (bool, error) {
 				meta := makeMeta(t, func(m *config.ExtensionMeta) {
 					m.Concurrency = "replace"
 					m.Entry = createTestScript(t, t.TempDir(), "slow.sh", "sleep 3") // 占住运行槽
 				})
-				gw, taskMgr, workDir = newGatewaySetup(t, "gw-ext", meta)
+				gw, taskMgr, workDir := newGatewaySetup(t, "gw-ext", meta)
 
 				oldID := "replace-old"
 				ch := newTerminalRecv(gw, oldID)
@@ -235,12 +235,12 @@ func TestRunGateway_TerminalPaths(t *testing.T) {
 		{
 			// 04-3(5)：超时 → timeout。
 			name: "timeout_to_timeout",
-			run: func(t *testing.T, gw RunGateway, taskMgr *TaskManager, workDir string) (bool, error) {
+			run: func(t *testing.T, _ RunGateway, _ *TaskManager, _ string) (bool, error) {
 				meta := makeMeta(t, func(m *config.ExtensionMeta) {
 					m.TimeoutSeconds = 1
 					m.Entry = createTestScript(t, t.TempDir(), "slow.sh", "sleep 5")
 				})
-				gw, taskMgr, workDir = newGatewaySetup(t, "gw-ext", meta)
+				gw, _, workDir := newGatewaySetup(t, "gw-ext", meta)
 
 				runID := "timeout-001"
 				ch := newTerminalRecv(gw, runID)
@@ -263,10 +263,10 @@ func TestRunGateway_TerminalPaths(t *testing.T) {
 		{
 			// 04-3(5)：正常退出 → failed。
 			name: "normal_exit_failed",
-			run: func(t *testing.T, gw RunGateway, taskMgr *TaskManager, workDir string) (bool, error) {
+			run: func(t *testing.T, _ RunGateway, _ *TaskManager, _ string) (bool, error) {
 				meta := makeMeta(t, nil)
 				meta.Entry = createTestScript(t, t.TempDir(), "fail.sh", "exit 3")
-				gw, taskMgr, workDir = newGatewaySetup(t, "gw-ext", meta)
+				gw, _, workDir := newGatewaySetup(t, "gw-ext", meta)
 
 				runID := "fail-001"
 				ch := newTerminalRecv(gw, runID)

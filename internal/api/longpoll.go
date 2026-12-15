@@ -347,6 +347,9 @@ func HandleLongPoll(
 		nextSince = time.Since(refWall).Nanoseconds()
 	}
 
+	if data == nil {
+		data = []any{}
+	}
 	respondJSON(w, http.StatusOK, LongPollResponse{
 		Data:      data,
 		NextSince: formatSince(nextSince, refWall),

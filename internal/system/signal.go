@@ -82,6 +82,7 @@ type ZombieReaper struct {
 	stopCh    chan struct{}
 	stopped   chan struct{}
 	mu        sync.RWMutex
+	started   bool
 	isManaged func(pid int) bool
 }
 
@@ -105,6 +106,13 @@ func (r *ZombieReaper) SetManagedPIDCheck(fn func(pid int) bool) {
 // Start 启动僵尸进程回收 goroutine
 // REQ-F-012: PID1 模式下监听 SIGCHLD，并增加 10s 周期 poll 兜底
 func (r *ZombieReaper) Start() {
+	r.mu.Lock()
+	if r.started {
+		r.mu.Unlock()
+		return
+	}
+	r.started = true
+	r.mu.Unlock()
 	signal.Notify(r.sigChld, syscall.SIGCHLD)
 
 	go func() {
@@ -132,6 +140,12 @@ func (r *ZombieReaper) Start() {
 // Stop 停止僵尸进程回收 goroutine，释放信号注册
 // 幂等：多次调用安全
 func (r *ZombieReaper) Stop() {
+	r.mu.RLock()
+	started := r.started
+	r.mu.RUnlock()
+	if !started {
+		return
+	}
 	select {
 	case <-r.stopCh:
 		// 已停止

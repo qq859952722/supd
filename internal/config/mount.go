@@ -115,6 +115,10 @@ func ResolveMountSpecs(ownerDir string, rawMounts []string) ([]MountSpec, error)
 		return nil, fmt.Errorf("resolve owner dir %q: %w", ownerDir, err)
 	}
 	absOwner = filepath.Clean(absOwner)
+	evalOwner := absOwner
+	if resolved, err := filepath.EvalSymlinks(absOwner); err == nil {
+		evalOwner = resolved
+	}
 
 	for i := range specs {
 		src := specs[i].Source
@@ -126,6 +130,14 @@ func ResolveMountSpecs(ownerDir string, rawMounts []string) ([]MountSpec, error)
 		rel, err := filepath.Rel(absOwner, joined)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("mounts[%d]: relative source %q escapes %q", i, src, absOwner)
+		}
+		// H-06-01 修复：解析符号链接防止相对路径通过 symlink 逃逸 ownerDir
+		if resolved, err := filepath.EvalSymlinks(joined); err == nil {
+			evalRel, rerr := filepath.Rel(evalOwner, resolved)
+			if rerr != nil || evalRel == ".." || strings.HasPrefix(evalRel, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("mounts[%d]: relative source %q resolves via symlink outside %q", i, src, absOwner)
+			}
+			joined = resolved
 		}
 		specs[i].Source = joined
 	}

@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/identity"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -58,9 +60,9 @@ func (ct *CronTrigger) HandleResult(ctx context.Context, result *RunResult, retr
 	}
 
 	// 只处理失败的情况
+	key := cronJobKey(result.ServiceName, result.ExtensionName, result.ActionID)
 	if result.IsSuccess() {
 		// 成功则重置重试计数
-		key := result.ExtensionName + ":" + result.ActionID
 		ct.mu.Lock()
 		delete(ct.retryAttempts, key)
 		ct.mu.Unlock()
@@ -68,7 +70,6 @@ func (ct *CronTrigger) HandleResult(ctx context.Context, result *RunResult, retr
 	}
 
 	// C-05-003 修复：使用 ShouldRetry 判断是否应重试
-	key := result.ExtensionName + ":" + result.ActionID
 	ct.mu.Lock()
 	attempts := ct.retryAttempts[key]
 
@@ -109,11 +110,13 @@ func (ct *CronTrigger) HandleResult(ctx context.Context, result *RunResult, retr
 
 	// 使用 retryCtx 调度重试（热重载时 ClearRetryState 可取消待执行的重试）
 	go func() {
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
 		select {
 		case <-retryCtx.Done():
 			return
-		case <-time.After(interval):
-			ct.executeRetry(retryCtx, result.ExtensionName, result.ActionID, retryConfig, discovery, attempts+1)
+		case <-timer.C:
+			ct.executeRetry(retryCtx, result.ServiceName, result.ExtensionName, result.ActionID, retryConfig, discovery, attempts+1)
 		}
 	}()
 }
@@ -123,25 +126,45 @@ func (ct *CronTrigger) HandleResult(ctx context.Context, result *RunResult, retr
 // A-04-001 修复：cron retry 走 Dispatcher 路径，应用并发策略和 env 合并
 // A-04-003 修复：TriggerSource 使用规格枚举值 "schedule"（非 "schedule_retry"）
 // retryConfig 传入以在重试失败后继续调度下一轮重试，形成 max_retries 次重试链
-func (ct *CronTrigger) executeRetry(ctx context.Context, extName, actionID string, retryConfig *RetryConfig, discovery *watch.DiscoveryResult, attempt int) {
-	extEntry, svcName, err := findExtensionByName(discovery, extName)
+func (ct *CronTrigger) executeRetry(ctx context.Context, serviceName, extName, actionID string, retryConfig *RetryConfig, discovery *watch.DiscoveryResult, attempt int) {
+	extEntry, svcName, err := findExtensionByScope(discovery, serviceName, extName)
 	if err != nil {
-		slog.Error("cron retry: extension not found", "extension", extName, "error", err)
+		slog.Error("cron retry: extension not found", "service", serviceName, "extension", extName, "error", err)
 		return
 	}
 
 	resolvedActionID := FindActionByID(extEntry.Meta, actionID)
 	workDir := buildWorkDir(ct.scheduler.dispatcher.baseDir, extEntry)
 
+	var serviceDir string
+	var serviceSystem string
+	var serviceMounts []string
+	var serviceROHost bool
+	var serviceSpec identity.CredentialSpec
+	if svcName != "" {
+		serviceDir = filepath.Join(ct.scheduler.dispatcher.baseDir, "services", svcName)
+		if svcEntry, ok := discovery.Services[svcName]; ok && svcEntry.Config != nil {
+			serviceSpec = svcEntry.Config.ToCredentialSpec()
+			serviceSystem = svcEntry.Config.System
+			serviceMounts = svcEntry.Config.Mounts
+			serviceROHost = svcEntry.Config.ReadOnlyHostSystem
+		}
+	}
+
 	// REQ-D-004: 每次重试生成新的 run_id（由 Executor.Execute 内部 uuid.New() 生成）
 	tc := TriggerContext{
-		EventType:        "on_schedule",
-		TriggerSource:    "schedule", // A-04-003 修复：使用规格枚举值，不使用 "schedule_retry"
-		ActionID:         resolvedActionID,
-		ServiceName:      svcName,
-		WorkDir:          workDir,
-		ExtensionEnvPath: extEntry.EnvPath,
-		ServiceLevel:     extEntry.ServiceName != "",
+		EventType:                 "on_schedule",
+		TriggerSource:             "schedule", // A-04-003 修复：使用规格枚举值，不使用 "schedule_retry"
+		ActionID:                  resolvedActionID,
+		ServiceName:               svcName,
+		ServiceDir:                serviceDir,
+		ServiceSystem:             serviceSystem,
+		ServiceMounts:             serviceMounts,
+		ServiceReadOnlyHostSystem: serviceROHost,
+		ServiceSpec:               serviceSpec,
+		WorkDir:                   workDir,
+		ExtensionEnvPath:          extEntry.EnvPath,
+		ServiceLevel:              extEntry.ServiceName != "",
 	}
 
 	slog.Info("cron retry: executing",
@@ -217,7 +240,7 @@ func (ct *CronTrigger) RegisterSchedule(extEntry *watch.ExtensionEntry, discover
 			return fmt.Errorf("extension %s: cron action %s not found in actions", extEntry.Name, actionID)
 		}
 
-		err := ct.scheduler.AddJob(extEntry.Name, actionID, schedule.Cron, ToRetryConfig(schedule.RetryOnFailure), discovery)
+		err := ct.scheduler.AddJobForService(extEntry.ServiceName, extEntry.Name, actionID, schedule.Cron, ToRetryConfig(schedule.RetryOnFailure), discovery)
 		if err != nil {
 			return fmt.Errorf("extension %s: register cron job failed: %w", extEntry.Name, err)
 		}
@@ -235,7 +258,7 @@ func (ct *CronTrigger) UnregisterSchedule(extEntry *watch.ExtensionEntry) {
 	}
 	for _, schedule := range extEntry.Meta.Triggers.OnSchedule {
 		actionID := resolveScheduleActionID(extEntry.Meta, schedule.Action)
-		ct.scheduler.RemoveJob(extEntry.Name, actionID)
+		ct.scheduler.RemoveJobForService(extEntry.ServiceName, extEntry.Name, actionID)
 	}
 
 	// 清理重试计数（B-05-001 修复：加锁保护）
@@ -243,7 +266,7 @@ func (ct *CronTrigger) UnregisterSchedule(extEntry *watch.ExtensionEntry) {
 	defer ct.mu.Unlock()
 	for _, schedule := range extEntry.Meta.Triggers.OnSchedule {
 		actionID := resolveScheduleActionID(extEntry.Meta, schedule.Action)
-		delete(ct.retryAttempts, extEntry.Name+":"+actionID)
+		delete(ct.retryAttempts, cronJobKey(extEntry.ServiceName, extEntry.Name, actionID))
 	}
 }
 

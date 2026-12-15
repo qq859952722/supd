@@ -35,10 +35,10 @@ func (p *CoreCronProvider) ListCronEntries() []CronEntryInfo {
 	defer p.mu.RUnlock()
 
 	if p.CronScheduler == nil || p.Discovery == nil {
-		return nil
+		return []CronEntryInfo{}
 	}
 
-	var entries []CronEntryInfo
+	entries := make([]CronEntryInfo, 0)
 
 	// 遍历全局扩展的 on_schedule 触发器
 	for name, extEntry := range p.Discovery.GlobalExts {
@@ -72,8 +72,8 @@ func (p *CoreCronProvider) ListCronEntries() []CronEntryInfo {
 					Schedule:      schedule.Cron,
 					Service:       svcEntry.Name,
 				}
-				// D-05-002 修复：从 CronScheduler 获取下次执行时间
-				if next, ok := p.CronScheduler.GetNextRun(extName, schedule.Action); ok && !next.IsZero() {
+				// D-05-002 修复：从 CronScheduler 获取下次执行时间（按服务作用域区分）
+				if next, ok := p.CronScheduler.GetNextRunForService(svcEntry.Name, extName, schedule.Action); ok && !next.IsZero() {
 					entry.NextRun = next.Format(time.RFC3339)
 				}
 				entries = append(entries, entry)

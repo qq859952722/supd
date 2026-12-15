@@ -19,9 +19,13 @@ type CoreTaskProvider struct {
 
 func (p *CoreTaskProvider) ListRuns(filter extension.RunFilter) []*extension.RunResult {
 	if p.TaskMgr == nil {
-		return nil
+		return []*extension.RunResult{}
 	}
-	return p.TaskMgr.ListRuns(filter)
+	runs := p.TaskMgr.ListRuns(filter)
+	if runs == nil {
+		return []*extension.RunResult{}
+	}
+	return runs
 }
 
 func (p *CoreTaskProvider) GetRun(runID string) *extension.RunResult {

@@ -323,6 +323,10 @@ export function Services() {
         <SkeletonTable />
       ) : viewMode === 'table' ? (
         <ServiceTable services={filteredServices} />
+      ) : filteredServices.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-primary)] py-12 text-sm text-[var(--color-text-tertiary)]">
+          暂无匹配的服务
+        </div>
       ) : (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-4">
           {filteredServices.map((svc) => (

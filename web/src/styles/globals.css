@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 /* REQ-U-003: 设计系统 - 深色科技风色彩方案 */
 /* 主色调: 青蓝色(cyan/teal), 强调色: 琥珀色(amber) */
@@ -110,7 +111,7 @@
 
   --color-text-primary: #0f172a;
   --color-text-secondary: #475569;
-  --color-text-tertiary: #94a3b8;
+  --color-text-tertiary: #64748b; /* E-06-01 修复：提升浅色模式对比度至 WCAG AA (>= 4.5:1) */
   --color-text-inverse: #f8fafc;
   --color-text-error: #dc2626;
   --color-text-success: #16a34a;

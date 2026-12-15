@@ -235,7 +235,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 		ServiceEntry:    svcEntry,
 		EnvFiles:        cfgEnvFiles,
 		RuntimeRegistry: registry,
-		Systems:         disc.Systems,
+		Systems:         disc.SystemsSnapshot(),
 		ExtraFiles:      extraFiles,
 	})
 	if err != nil {
@@ -389,6 +389,9 @@ func (o *CoreServiceOperator) runReadinessCheck(ctx context.Context, name string
 			slog.Warn("process exited during readiness check", "service", name)
 			return
 		case <-checkCtx.Done():
+			if ctx.Err() != nil {
+				return
+			}
 			// REQ-F-004: up→failed，readiness 检查超时
 			slog.Error("readiness check timeout", "service", name)
 			sm.Transition(core.EventReadinessTimeout)
@@ -429,7 +432,7 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 	var discSystems map[string]*watch.SystemEntry
 	if discSnap != nil {
 		discRuntimes = discSnap.Runtimes
-		discSystems = discSnap.Systems
+		discSystems = discSnap.SystemsSnapshot()
 	}
 	registry := config.BuildRegistryAt(o.BaseDir, cfgRuntimes, discRuntimes)
 
@@ -497,7 +500,7 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 				var curSystems map[string]*watch.SystemEntry
 				if curDisc != nil {
 					curDiscRuntimes = curDisc.Runtimes
-					curSystems = curDisc.Systems
+					curSystems = curDisc.SystemsSnapshot()
 				}
 				workdir := core.ResolveWorkdir(entry.Config, entry)
 				var env []string

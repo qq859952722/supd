@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
 // readAll / contains 是测试内便捷封装，避免重复 import 样板
@@ -471,12 +473,13 @@ func TestRunRuntimesList_Empty(t *testing.T) {
 func TestRunRuntimesInstall_Success(t *testing.T) {
 	resetCommandGlobals(t)
 	_, mux := newCLITestServer(t)
-	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"runtimes":{"node":"/usr/bin/node"}}`))
-	})
 	var gotRuntimes map[string]string
 	mux.HandleFunc("/api/settings/runtimes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"node":"/usr/bin/node"}`))
+			return
+		}
 		if err := json.NewDecoder(r.Body).Decode(&gotRuntimes); err != nil {
 			t.Errorf("解析 runtimes 请求失败: %v", err)
 		}
@@ -495,12 +498,13 @@ func TestRunRuntimesInstall_Success(t *testing.T) {
 func TestRunRuntimesRemove_Success(t *testing.T) {
 	resetCommandGlobals(t)
 	_, mux := newCLITestServer(t)
-	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"runtimes":{"node":"/usr/bin/node","bun":"/usr/local/bin/bun"}}`))
-	})
 	var gotRuntimes map[string]string
 	mux.HandleFunc("/api/settings/runtimes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"node":"/usr/bin/node","bun":"/usr/local/bin/bun"}`))
+			return
+		}
 		if err := json.NewDecoder(r.Body).Decode(&gotRuntimes); err != nil {
 			t.Errorf("解析 runtimes 请求失败: %v", err)
 		}
@@ -576,16 +580,27 @@ func TestRunImport_Success(t *testing.T) {
 	}
 	_, mux := newCLITestServer(t)
 	mux.HandleFunc("/api/services/import", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(10 << 20); err != nil {
+			t.Errorf("import 应使用 multipart/form-data: %v", err)
+		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		_, _ = w.Write([]byte(`{"service_name":"svc1"}`))
 	})
 	mux.HandleFunc("/api/services/import/confirm", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(10 << 20); err != nil {
+			t.Errorf("import/confirm 应使用 multipart/form-data: %v", err)
+		}
+		if got := r.FormValue("name"); got != "svc1" {
+			t.Errorf("import/confirm name = %q, want svc1", got)
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
-	// 不带 --yes：仍应继续到 confirm
-	if err := runImport(nil, []string{src}); err != nil {
+	// 不带 --yes 时交互确认输入 y
+	cmd := &cobra.Command{}
+	cmd.SetIn(strings.NewReader("y\n"))
+	if err := runImport(cmd, []string{src}); err != nil {
 		t.Errorf("runImport 成功路径失败: %v", err)
 	}
 }
@@ -609,7 +624,7 @@ func TestRunImport_WithYes(t *testing.T) {
 	_, mux := newCLITestServer(t)
 	mux.HandleFunc("/api/services/import", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		_, _ = w.Write([]byte(`{"service_name":"svc1"}`))
 	})
 	mux.HandleFunc("/api/services/import/confirm", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

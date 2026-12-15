@@ -84,8 +84,8 @@ func showServiceStatusWithFormat(client *APIClient, name string, format OutputFo
 		return writeJSON(outputWriter(cmd), result)
 	}
 
-	// 表格输出
-	printServiceStatus(result)
+	// 表格输出（单服务展示详情：名称/状态/PID/运行时长/重启次数）
+	printServiceStatusDetail(result)
 	return nil
 }
 
@@ -123,6 +123,30 @@ func showAllServicesStatusWithFormat(client *APIClient, format OutputFormat, cmd
 
 func printServiceStatus(svc map[string]any) {
 	name, _ := svc["name"].(string)
-	state, _ := svc["state"].(string)
-	fmt.Printf("%-30s %s\n", name, state)
+	status, _ := svc["status"].(string)
+	if status == "" {
+		status, _ = svc["state"].(string)
+	}
+	fmt.Printf("%-30s %s\n", name, status)
+}
+
+func printServiceStatusDetail(svc map[string]any) {
+	name, _ := svc["name"].(string)
+	status, _ := svc["status"].(string)
+	if status == "" {
+		status, _ = svc["state"].(string)
+	}
+	fmt.Printf("%-30s %s", name, status)
+	if pid, ok := svc["pid"].(float64); ok && pid > 0 {
+		fmt.Printf("  pid=%d", int(pid))
+	}
+	if uptime, ok := svc["uptime"].(string); ok && uptime != "" {
+		fmt.Printf("  uptime=%s", uptime)
+	} else if uptimeSec, ok := svc["uptime_seconds"].(float64); ok && uptimeSec > 0 {
+		fmt.Printf("  uptime=%.0fs", uptimeSec)
+	}
+	if restarts, ok := svc["restart_count"].(float64); ok {
+		fmt.Printf("  restarts=%d", int(restarts))
+	}
+	fmt.Println()
 }

@@ -937,11 +937,11 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
               placeholder="留空=服务根目录；或绝对路径 /var/lib/app；或相对路径 config"
             />
           </Field>
-          <Field label="运行时" hint="bash / sh / python3 / node 或可执行文件绝对路径">
+          <Field label="运行时" hint="bash / sh、已注册运行时别名或可执行文件绝对路径">
             <Input
               value={form.runtime}
               onChange={(e) => set('runtime', e.target.value)}
-              placeholder="bash / sh / python3 / node 或绝对路径"
+              placeholder="bash / sh 或已注册运行时别名/绝对路径"
               list="service-form-runtime-options"
             />
             <datalist id="service-form-runtime-options">

@@ -137,6 +137,11 @@ func ValidateExtension(meta *ExtensionMeta) error {
 		if a.ID == "" {
 			return fmt.Errorf("actions[%d].id: required", i)
 		}
+		for _, r := range a.ID {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+				return fmt.Errorf("actions[%d].id: invalid value %q, must match ^[a-zA-Z0-9_-]+$", i, a.ID)
+			}
+		}
 		if a.Label == "" {
 			return fmt.Errorf("actions[%d].label: required", i)
 		}
@@ -281,6 +286,14 @@ func validateTriggers(triggers *Triggers, actionIDs map[string]bool) error {
 		}
 		if err := validateActionRef(fmt.Sprintf("triggers.on_schedule[%d].action", i), s.Action, actionIDs); err != nil {
 			return err
+		}
+		if s.RetryOnFailure != nil {
+			if s.RetryOnFailure.MaxRetries < 0 {
+				return fmt.Errorf("triggers.on_schedule[%d].retry_on_failure.max_retries: must be non-negative, got %d", i, s.RetryOnFailure.MaxRetries)
+			}
+			if s.RetryOnFailure.IntervalMinutes < 0 {
+				return fmt.Errorf("triggers.on_schedule[%d].retry_on_failure.interval_minutes: must be non-negative, got %d", i, s.RetryOnFailure.IntervalMinutes)
+			}
 		}
 	}
 

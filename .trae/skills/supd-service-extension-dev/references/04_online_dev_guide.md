@@ -23,7 +23,7 @@
 
 | 命令 | 说明 |
 |---|---|
-| `supd init` | 初始化 `<baseDir>`，生成默认配置与示例服务（含 `dropbear-ssh`），可用 `--dry-run` 预览、`--force` 覆盖 |
+| `supd init` | 初始化 `<baseDir>`，生成默认 `config.yaml` 与 `env/00-base.yaml`（`services/` 与 `extensions/` 保持为空），可用 `--dry-run` 预览、`--force` 覆盖 |
 | `supd run` | 启动 supd 主进程（默认行为；不带子命令时等同 `supd run`） |
 | `supd run --log-level debug` | 以 debug 日志级别启动 |
 | `supd run --no-pid1` | 禁用 PID 1 子进程回收（**Docker 容器内禁用**，仅用于调试） |
@@ -40,7 +40,7 @@
 
 ## 3. Dropbear SSH 服务配置
 
-容器内置 Dropbear SSH 服务器，端口 2222。Dropbear 作为 supd 管理的**普通服务**运行（`services/dropbear-ssh/`），由 `supd init` 自动生成。
+容器内置 Dropbear SSH 服务器，端口 2222。Dropbear 可作为 supd 管理的**普通服务**按需配置部署（`services/dropbear-ssh/`）。
 
 - **默认设置**：`autostart: false`（默认关闭，通过 Web UI 或 API 显式启动）。
 - **运行身份**：`user: root`（需 root 权限处理 host key 生成与用户登录切换；非 root 时 dropbear 启动失败）。

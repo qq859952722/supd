@@ -319,8 +319,7 @@ export default function SettingsPage() {
                   value={formState.auth_mode ?? 'local_skip'}
                   onChange={(e) => setFormState({ ...formState, auth_mode: e.target.value })}
                 />
-                <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">none=不认证，local_skip=本地网络跳过认证，always_token=始终需要 Token</p>
-                <p className="mt-0.5 text-xs text-[var(--color-text-warning)]">⚠ 修改后需重启 supd 生效</p>
+                <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">none=不认证，local_skip=本地网络跳过认证，always_token=始终需要 Token（保存后动态生效）</p>
               </div>
               <div>
                 <label className="text-sm font-medium text-[var(--color-text-primary)]">本地网络白名单</label>
@@ -329,8 +328,7 @@ export default function SettingsPage() {
                   onChange={(e) => setFormState({ ...formState, local_networks: e.target.value.split(',').map(s => s.trim()).filter(Boolean) })}
                   placeholder="默认: 192.168.0.0/16, 10.0.0.0/8"
                 />
-                <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">local_skip 模式下跳过认证的 CIDR 列表，多个用逗号分隔</p>
-                <p className="mt-0.5 text-xs text-[var(--color-text-warning)]">⚠ 修改后需重启 supd 生效</p>
+                <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">local_skip 模式下跳过认证的 CIDR 列表，多个用逗号分隔（保存后动态生效）</p>
               </div>
               <Button variant="primary" size="sm" onClick={handleSave} disabled={isSaving}>
                 {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
@@ -739,7 +737,10 @@ export default function SettingsPage() {
                     try {
                       // F-01-004 修复：改用 apiFetchRaw 自动携带 Bearer Token
                       const resp = await apiFetchRaw('/api/system/diagnostic')
-                      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+                      if (!resp.ok) {
+                        const errBody = await resp.json().catch(() => null)
+                        throw new Error(errBody?.error?.message || `HTTP ${resp.status}`)
+                      }
                       const data = await resp.json()
                       // 附加浏览器环境信息
                       data.browser = {

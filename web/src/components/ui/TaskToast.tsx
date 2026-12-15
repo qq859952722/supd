@@ -233,6 +233,7 @@ function TaskToastCard({
   const isRunning = status === 'pending' || status === 'running'
   const isDone = status === 'done'
   const isSuccess = resultState === 'success'
+  const isCanceled = resultState === 'canceled'
   const isFailed = resultState === 'failed' || resultState === 'error' || resultState === 'killed' || resultState === 'timeout'
   const isWarning = resultLevel === 'warning' || resultState === 'warning'
 
@@ -296,10 +297,12 @@ function TaskToastCard({
                 ? 'text-[var(--color-text-success)]'
                 : isFailed
                   ? 'text-[var(--color-text-error)]'
-                  : 'text-[var(--color-text-warning)]'
+                  : isCanceled
+                    ? 'text-[var(--color-text-tertiary)]'
+                    : 'text-[var(--color-text-warning)]'
             }`}
           >
-            {isSuccess && !isWarning ? '✓ 成功' : isFailed ? '✗ 失败' : '⚠ 告警'}
+            {isSuccess && !isWarning ? '✓ 成功' : isFailed ? '✗ 失败' : isCanceled ? '⊘ 已取消' : '⚠ 告警'}
           </span>
           <span className="text-[10px] text-[var(--color-text-tertiary)]">
             {resultState}

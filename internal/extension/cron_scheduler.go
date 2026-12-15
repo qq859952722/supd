@@ -55,15 +55,25 @@ func (s *CronScheduler) SetTaskManager(tm *TaskManager) {
 	s.taskMgr = tm
 }
 
-// AddJob 添加 cron 定时任务
-// REQ-D-004: on_schedule 的 schedule 字段为标准 cron 表达式
-// extName 和 actionID 用于标识和回调
-// retryCfg 为可选的失败重试配置（nil 表示不重试）
+func cronJobKey(serviceName, extName, actionID string) string {
+	if serviceName != "" {
+		return serviceName + "/" + extName + ":" + actionID
+	}
+	return extName + ":" + actionID
+}
+
+// AddJob 添加全局（或无服务名）cron 定时任务
 func (s *CronScheduler) AddJob(extName, actionID, schedule string, retryCfg *RetryConfig, discovery *watch.DiscoveryResult) error {
+	return s.AddJobForService("", extName, actionID, schedule, retryCfg, discovery)
+}
+
+// AddJobForService 添加支持服务作用域隔离的 cron 定时任务
+// REQ-D-004: on_schedule 的 schedule 字段为标准 cron 表达式
+func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedule string, retryCfg *RetryConfig, discovery *watch.DiscoveryResult) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := extName + ":" + actionID
+	key := cronJobKey(serviceName, extName, actionID)
 
 	// 如果已有同 key 的任务，先移除
 	if entryID, ok := s.entries[key]; ok {
@@ -77,11 +87,12 @@ func (s *CronScheduler) AddJob(extName, actionID, schedule string, retryCfg *Ret
 
 	// REQ-D-004: 创建 cron job，到期时触发扩展执行
 	jobFunc := func() {
-		slog.Info("cron trigger fired", "extension", extName, "action", actionID)
+		slog.Info("cron trigger fired", "service", serviceName, "extension", extName, "action", actionID)
 
-		// P-03-001 修复：发布 cron_triggered 事件
-		if s.dispatcher.eventPublisher != nil {
-			s.dispatcher.eventPublisher.Publish("cron_triggered", map[string]any{
+		// P-03-001 + B-04-001 修复：通过持锁 getter 读取 eventPublisher
+		if pub := s.dispatcher.getEventPublisher(); pub != nil {
+			pub.Publish("cron_triggered", map[string]any{
+				"service":   serviceName,
 				"extension": extName,
 				"action":    actionID,
 				"schedule":  schedule,
@@ -89,9 +100,9 @@ func (s *CronScheduler) AddJob(extName, actionID, schedule string, retryCfg *Ret
 		}
 
 		ctx := context.Background()
-		extEntry, svcName, err := findExtensionByName(discovery, extName)
+		extEntry, svcName, err := findExtensionByScope(discovery, serviceName, extName)
 		if err != nil {
-			slog.Error("cron trigger: extension not found", "extension", extName, "error", err)
+			slog.Error("cron trigger: extension not found", "service", serviceName, "extension", extName, "error", err)
 			return
 		}
 
@@ -170,18 +181,22 @@ func (s *CronScheduler) AddJob(extName, actionID, schedule string, retryCfg *Ret
 	return nil
 }
 
-// RemoveJob 移除 cron 定时任务
-// REQ-D-004: 移除指定扩展 action 的 cron 任务
+// RemoveJob 移除全局 cron 定时任务
 func (s *CronScheduler) RemoveJob(extName, actionID string) {
+	s.RemoveJobForService("", extName, actionID)
+}
+
+// RemoveJobForService 移除指定作用域扩展 action 的 cron 任务
+func (s *CronScheduler) RemoveJobForService(serviceName, extName, actionID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := extName + ":" + actionID
+	key := cronJobKey(serviceName, extName, actionID)
 	if entryID, ok := s.entries[key]; ok {
 		s.cron.Remove(entryID)
 		delete(s.entries, key)
 		delete(s.retryConfigs, key)
-		slog.Info("cron job removed", "extension", extName, "action", actionID)
+		slog.Info("cron job removed", "service", serviceName, "extension", extName, "action", actionID)
 	}
 }
 
@@ -227,10 +242,15 @@ func (s *CronScheduler) Stop(ctx context.Context) {
 
 // HasJob 检查指定扩展 action 是否有 cron 任务
 func (s *CronScheduler) HasJob(extName, actionID string) bool {
+	return s.HasJobForService("", extName, actionID)
+}
+
+// HasJobForService 检查指定作用域扩展 action 是否有 cron 任务
+func (s *CronScheduler) HasJobForService(serviceName, extName, actionID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := extName + ":" + actionID
+	key := cronJobKey(serviceName, extName, actionID)
 	_, ok := s.entries[key]
 	return ok
 }
@@ -242,13 +262,18 @@ func (s *CronScheduler) JobCount() int {
 	return len(s.entries)
 }
 
-// GetNextRun 返回指定扩展 action 的下次执行时间
-// D-05-002 修复：CronEntryInfo.NextRun 需要从 CronScheduler 获取下次执行时间
+// GetNextRun 返回指定全局扩展 action 的下次执行时间
 func (s *CronScheduler) GetNextRun(extName, actionID string) (time.Time, bool) {
+	return s.GetNextRunForService("", extName, actionID)
+}
+
+// GetNextRunForService 返回指定作用域扩展 action 的下次执行时间
+// D-05-002 修复：CronEntryInfo.NextRun 需要从 CronScheduler 获取下次执行时间
+func (s *CronScheduler) GetNextRunForService(serviceName, extName, actionID string) (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := extName + ":" + actionID
+	key := cronJobKey(serviceName, extName, actionID)
 	entryID, ok := s.entries[key]
 	if !ok {
 		return time.Time{}, false

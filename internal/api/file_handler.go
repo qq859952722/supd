@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -506,7 +507,12 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	// 解析 multipart
 	// MaxBytesReader 限制了整体请求体大小，32MB 内存阈值即可
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		respondError(w, errors.ErrFileTooLarge, "upload too large or invalid: "+err.Error())
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum allowed size")
+			return
+		}
+		respondError(w, errors.ErrInvalidRequest, "invalid multipart upload request")
 		return
 	}
 

@@ -2,7 +2,6 @@ package logging
 
 import (
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,7 +24,9 @@ type RotatingLogWriter struct {
 	currentSize int64
 	// G-01-001: 磁盘满降级内存缓冲（REQ-E-008: 磁盘满→内存缓冲1000行）
 	// 写入失败时降级到内存缓冲，写入成功后尝试 flush 缓冲内容
-	diskBuffer *DiskFullBuffer
+	diskBuffer    *DiskFullBuffer
+	lastWarnTime  time.Time
+	currentPath   string
 }
 
 // NewRotatingLogWriter 创建带轮转功能的日志写入器
@@ -59,6 +60,7 @@ func NewRotatingLogWriter(path string, maxSizeMB, maxFiles int) (*RotatingLogWri
 		dirPath:     dirPath,
 		currentSize: initialSize,
 		diskBuffer:  NewDiskFullBuffer(), // G-01-001: 初始化磁盘满降级缓冲
+		currentPath: path,
 	}, nil
 }
 
@@ -70,13 +72,29 @@ func (r *RotatingLogWriter) Write(line []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.writer == nil {
+		// G-EX-01 修复：轮转重开失败后尝试恢复打开，避免保留已关闭 writer 静默吞数据
+		if w, err := NewLogWriter(r.currentPath); err == nil {
+			r.writer = w
+		} else {
+			r.diskBuffer.Add(string(line))
+			if time.Since(r.lastWarnTime) >= 30*time.Second {
+				r.lastWarnTime = time.Now()
+				stderrWarn("log writer unavailable after rotate, buffered to memory", err)
+			}
+			return 0, nil
+		}
+	}
+
 	n, err := r.writer.Write(line)
 	if err != nil {
 		// G-01-001: 写入失败（可能磁盘满），降级到内存缓冲
-		// REQ-E-008: 磁盘满→内存缓冲1000行，缓冲满时丢弃最旧
+		// G-01-01 修复：限频告警并输出到 stderr，避免写同盘 supd.log 加剧磁盘满
 		r.diskBuffer.Add(string(line))
-		slog.Warn("log write failed, buffered to memory",
-			"path", r.writer.Path(), "error", err, "buffered", r.diskBuffer.Len())
+		if time.Since(r.lastWarnTime) >= 30*time.Second {
+			r.lastWarnTime = time.Now()
+			stderrWarn(fmt.Sprintf("log write failed (%s), buffered=%d", r.currentPath, r.diskBuffer.Len()), err)
+		}
 		return 0, nil
 	}
 
@@ -108,7 +126,12 @@ func (r *RotatingLogWriter) Close() error {
 
 // Path 返回当前日志文件路径
 func (r *RotatingLogWriter) Path() string {
-	return r.writer.Path()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.writer != nil {
+		return r.writer.Path()
+	}
+	return r.currentPath
 }
 
 // rotateIfNeeded 检查文件大小，超过 maxSizeMB 触发轮转
@@ -181,6 +204,8 @@ func (r *RotatingLogWriter) rotate() {
 		writer, err2 := NewLogWriter(currentPath)
 		if err2 == nil {
 			r.writer = writer
+		} else {
+			r.writer = nil
 		}
 		return
 	}
@@ -188,6 +213,7 @@ func (r *RotatingLogWriter) rotate() {
 	// 创建新的 current 文件
 	writer, err := NewLogWriter(currentPath)
 	if err != nil {
+		r.writer = nil
 		return
 	}
 	r.writer = writer

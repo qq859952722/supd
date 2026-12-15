@@ -148,7 +148,16 @@ func (s *Server) handleGetExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
-	ext, ok := s.extProvider.GetExtension(name)
+	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
+	var (
+		ext *ExtensionInfo
+		ok  bool
+	)
+	if serviceQuery != "" {
+		ext, ok = s.extProvider.GetExtensionForService(serviceQuery, name)
+	} else {
+		ext, ok = s.extProvider.GetExtension(name)
+	}
 	if !ok {
 		respondError(w, errors.ErrExtensionNotFound, "extension not found")
 		return
@@ -358,7 +367,12 @@ func (s *Server) handleRunExtension(w http.ResponseWriter, r *http.Request) {
 	// N-03-002 修复：原 FindActionByID 在 actionID 不存在时静默回退到第一个 action，
 	// 用户传入错误的 actionID 也会执行默认 action，违反"明确错误"原则。
 	// 修复：若用户显式提供 actionID 且扩展中不存在该 action，返回 400 INVALID_REQUEST。
-	if req.Action != "" && info != nil && info.Meta != nil {
+	// N-03-01 修复：meta.yaml 缺失或校验失败时明确返回 400，避免以 HTTP 200 返回 EXTENSION_FAILED
+	if info == nil || info.Meta == nil {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension %s has invalid or missing meta.yaml", name))
+		return
+	}
+	if req.Action != "" {
 		found := false
 		for _, a := range info.Meta.Actions {
 			if a.ID == req.Action {

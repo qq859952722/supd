@@ -476,7 +476,8 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 	// 显式检查 Close 错误（不再走 defer tmpFile.Close()，因为我们要在错误时返回）
 	// defer tmpFile.Close() 仍会执行，但 Close 错误已被本次调用消费（二次 Close 返回 nil 或 EBADF）
 	if err := tmpFile.Close(); err != nil {
-		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to flush uploaded file: %v", err))
+		slog.Error("failed to flush uploaded import archive", "error", err)
+		respondError(w, errors.ErrInternal, "failed to flush uploaded file")
 		return
 	}
 
@@ -638,7 +639,9 @@ func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
 		code := importErrorCode(err)
 		message := fmt.Sprintf("import failed: %v", err)
 		if code == errors.ErrFileAccessDenied {
-			message = fmt.Sprintf("archive contains path traversal: %v", err)
+			message = "archive contains disallowed path traversal"
+		} else if code == errors.ErrInternal {
+			message = "import failed due to internal server error"
 		}
 		respondError(w, code, message)
 		return
@@ -650,7 +653,7 @@ func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"name":       name,
 		"message":    "service imported, hot-reload triggered",
-		"backup_dir": backupDir,
+		"backup_dir": s.stripWorkdirPrefix(backupDir),
 	}
 	newDiscovery, errCount, errDetails := s.triggerReload()
 	if newDiscovery != nil {

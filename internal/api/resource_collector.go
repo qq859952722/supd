@@ -112,18 +112,14 @@ func collectProcessResources(pid int) (*ResourceResponse, error) {
 	// G-06-001: 清理已失效的进程缓存，防止 PID 复用导致数据混淆
 	cleanupProcCache()
 
-	p, baselineTime, err := getProcessWithBaseline(int32(pid))
+	p, _, err := getProcessWithBaseline(int32(pid))
 	if err != nil {
 		return nil, fmt.Errorf("process %d not found: %w", pid, err)
 	}
 
+	// G-06-01 修复：移除 HTTP handler 内的同步 time.Sleep(200ms)，避免冷采样阻塞请求线程；
+	// 首次请求建立基线（返回当前值），后续轮询即返回真实 CPU 差值。
 	cpuPercent, _ := p.CPUPercent()
-	// CPU 首次采样补偿：基线刚建立 (<1s) 时首次 CPUPercent 返回接近 0
-	// 等待 200ms 后重新采样，使首次 API 请求也能返回真实 CPU 值
-	if time.Since(baselineTime) < 1*time.Second {
-		time.Sleep(200 * time.Millisecond)
-		cpuPercent, _ = p.CPUPercent()
-	}
 
 	memInfo, _ := p.MemoryInfo()
 	memPercent, _ := p.MemoryPercent()
@@ -196,7 +192,8 @@ func buildPPIDMap() map[int][]int {
 		}
 
 		statPath := filepath.Join("/proc", entry.Name(), "stat")
-		data, err := readFileWithTimeout(statPath)
+		// G-06-02 修复：/proc/<pid>/stat 为内核内存虚拟文件，直接同步读取避免每进程起 goroutine + time.After(2s)
+		data, err := os.ReadFile(statPath)
 		if err != nil {
 			continue
 		}
@@ -581,7 +578,7 @@ func collectProcessTreeByCommand(namespacePID int, cmdPattern string) []ProcessI
 		if err != nil {
 			continue
 		}
-		cmdData, err := readFileWithTimeout(filepath.Join("/proc", entry.Name(), "cmdline"))
+		cmdData, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
 		if err != nil {
 			continue
 		}
@@ -591,7 +588,7 @@ func collectProcessTreeByCommand(namespacePID int, cmdPattern string) []ProcessI
 		}
 
 		candidate := commandProcessCandidate{hostPID: hostPID, cmdline: cmdline}
-		if status, err := readFileWithTimeout(filepath.Join("/proc", entry.Name(), "status")); err == nil {
+		if status, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "status")); err == nil {
 			candidate.namespacePID, _ = parseNSpid(status)
 		}
 		candidates = append(candidates, candidate)
@@ -609,9 +606,6 @@ func collectProcessTreeByCommand(namespacePID int, cmdPattern string) []ProcessI
 		if p, err := getProcess(int32(hostPID)); err == nil {
 			gopsutilProcesses[hostPID] = p
 		}
-	}
-	if len(gopsutilProcesses) > 0 {
-		time.Sleep(200 * time.Millisecond)
 	}
 
 	processes := make([]ProcessInfo, 0, len(hostPIDs))

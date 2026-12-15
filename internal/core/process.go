@@ -100,33 +100,43 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 	}
 	cmd.SysProcAttr = sysProcAttr
 
-	// 在 Start 之前创建 stdout/stderr pipe
-	// 子进程退出后，pipe 写端关闭，logger goroutine 收 EOF 退出
-	stdoutPipe, err := cmd.StdoutPipe()
+	// 使用 os.Pipe() 替代 cmd.StdoutPipe()/StderrPipe()：
+	// exec.Cmd.Wait() 会自动关闭 StdoutPipe/StderrPipe 读端，与并发读取 goroutine 竞争导致短生命周期进程输出丢失。
+	// 使用显式 os.Pipe() 后，父进程在 cmd.Start() 后立即关闭写端，读端完全由调用方/reader 排空至 EOF 后关闭，消除竞态。
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("process %s: stdout pipe: %w", name, err)
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		_ = stdoutPipe.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, fmt.Errorf("process %s: stderr pipe: %w", name, err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	// 启动进程
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return nil, fmt.Errorf("process %s: start failed: %w", name, err)
 	}
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 	RegisterManagedPID(cmd.Process.Pid)
 
 	p := &Process{
-		name:   name,
-		cmd:    cmd,
+		name:      name,
+		cmd:       cmd,
 		pid:       cmd.Process.Pid,
 		pgid:      cmd.Process.Pid, // Setpgid=true 时 PGID == PID
 		startTime: time.Now(),
 		done:      make(chan struct{}),
-		stdout:    stdoutPipe,
-		stderr:    stderrPipe,
+		stdout:    stdoutR,
+		stderr:    stderrR,
 	}
 
 	return p, nil

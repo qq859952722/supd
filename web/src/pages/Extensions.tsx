@@ -488,7 +488,7 @@ export default function ExtensionsPage() {
               <TableRow
                 key={`${ext.service || 'global'}-${ext.name}`}
                 className="cursor-pointer"
-                onClick={() => navigate(`/extensions/${ext.name}`)}
+                onClick={() => navigate(ext.service ? `/extensions/${ext.name}?service=${encodeURIComponent(ext.service)}` : `/extensions/${ext.name}`)}
               >
                 <TableCell>
                   <div className="flex items-center gap-2">
@@ -614,7 +614,7 @@ export default function ExtensionsPage() {
                     <Button
                       variant="default"
                       size="sm"
-                      onClick={() => navigate(`/extensions/${ext.name}`)}
+                      onClick={() => navigate(ext.service ? `/extensions/${ext.name}?service=${encodeURIComponent(ext.service)}` : `/extensions/${ext.name}`)}
                     >
                       <Puzzle className="h-3.5 w-3.5" />
                       详情
@@ -1024,10 +1024,10 @@ export default function ExtensionsPage() {
             <DialogFooter>
               <Button
                 variant="primary"
-                disabled={!createForm.name || !createForm.entry || versionError !== ''}
+                disabled={createMutation.isPending || !createForm.name || !/^[a-z][a-z0-9-]*$/.test(createForm.name) || !createForm.entry || versionError !== ''}
                 onClick={() => createMutation.mutate()}
               >
-                创建
+                {createMutation.isPending ? '创建中...' : '创建'}
               </Button>
             </DialogFooter>
           </DialogContent>

@@ -845,8 +845,8 @@ func registerCronJobs(cronScheduler *extension.CronScheduler, discovery *watch.D
 					continue
 				}
 				retryCfg := extension.ToRetryConfig(schedule.RetryOnFailure)
-				if err := cronScheduler.AddJob(extName, schedule.Action, schedule.Cron, retryCfg, discovery); err != nil {
-					slog.Error("注册 cron 任务失败", "extension", extName, "schedule", schedule.Cron, "error", err)
+				if err := cronScheduler.AddJobForService(svcEntry.Name, extName, schedule.Action, schedule.Cron, retryCfg, discovery); err != nil {
+					slog.Error("注册 cron 任务失败", "service", svcEntry.Name, "extension", extName, "schedule", schedule.Cron, "error", err)
 				}
 			}
 		}

@@ -210,7 +210,7 @@ export default function OperationsPage() {
       setSelectedId(urlExecution)
     }
   }, [urlExecution])
-  const { data: execDetail } = useQuery({
+  const { data: execDetail, isError: execDetailError } = useQuery({
     queryKey: ['operation-execution', selectedId],
     queryFn: () => getOperationExecution(selectedId!),
     enabled: !!selectedId,
@@ -649,7 +649,12 @@ export default function OperationsPage() {
         title={t.operations.drawerTitle}
         description={execDetail ? `#${execDetail.id.slice(0, 8)} · ${execDetail.operation_label}` : undefined}
       >
-        {execDetail ? <ExecutionDetailBody exec={execDetail} onOpenTopic={() => navigate(`/notifications?topic=${encodeURIComponent(execDetail.topic_id)}`)} /> : (
+        {execDetail ? <ExecutionDetailBody exec={execDetail} onOpenTopic={() => navigate(`/notifications?topic=${encodeURIComponent(execDetail.topic_id)}`)} /> : execDetailError ? (
+          <div className="flex items-center gap-2 py-6 text-sm text-[var(--color-text-error)]">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            加载执行详情失败，请关闭后重试
+          </div>
+        ) : (
           <div className="flex items-center gap-2 py-6 text-sm text-[var(--color-text-tertiary)]">
             <Loader2 className="h-4 w-4 animate-spin" />
             {t.common.loading}

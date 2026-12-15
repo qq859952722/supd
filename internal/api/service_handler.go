@@ -97,6 +97,9 @@ type ServiceConfigDetail struct {
 	Mounts             []string `json:"mounts,omitempty"`
 	User               string   `json:"user"`
 	Group              string   `json:"group"`
+	UID                int      `json:"uid,omitempty"`
+	GID                int      `json:"gid,omitempty"`
+	Groups             []int    `json:"groups,omitempty"`
 	Workdir            string   `json:"workdir"`
 	DependsOn          []string `json:"depends_on"`
 	Tags               []string `json:"tags"`
@@ -257,22 +260,37 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if info.Config != nil {
+		cmd := info.Config.Command
+		if cmd == nil {
+			cmd = []string{}
+		}
+		deps := info.Config.DependsOn
+		if deps == nil {
+			deps = []string{}
+		}
+		tags := info.Config.Tags
+		if tags == nil {
+			tags = []string{}
+		}
 		detail.Config = &ServiceConfigDetail{
 			Name:               info.Config.Name,
 			Version:            info.Config.Version,
 			Description:        info.Config.Description,
 			Icon:               info.Config.Icon,
 			Autostart:          info.Config.Autostart,
-			Command:            info.Config.Command,
+			Command:            cmd,
 			Runtime:            info.Config.Runtime,
 			System:             info.Config.System,
 			ReadOnlyHostSystem: info.Config.ReadOnlyHostSystem,
 			Mounts:             info.Config.Mounts,
 			User:               info.Config.User,
-			Group:       info.Config.Group,
-			Workdir:     info.Config.Workdir,
-			DependsOn:   info.Config.DependsOn,
-			Tags:        info.Config.Tags,
+			Group:              info.Config.Group,
+			UID:                info.Config.UID,
+			GID:                info.Config.GID,
+			Groups:             info.Config.Groups,
+			Workdir:            info.Config.Workdir,
+			DependsOn:          deps,
+			Tags:               tags,
 		}
 	}
 
@@ -294,6 +312,8 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 // handleCreateService POST /api/services
 // REQ-I-006: 创建服务，body为JSON等价格式，后端生成service.yaml文件
 func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
+	// D-EX-01 修复：限制创建服务请求体大小，与 handleUpdateService 对齐
+	r.Body = http.MaxBytesReader(w, r.Body, MaxConfigSize)
 	var req CreateServiceRequest
 	// N-01-001 修复：空 body 时返回友好错误消息（避免向用户暴露 "EOF"）
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -468,6 +488,16 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	data, err := yaml.Marshal(svcConfig)
 	if err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to marshal service config: %v", err))
+		return
+	}
+	// D-07-01 修复：PUT 更新服务同样执行完整 config.ValidateService 校验
+	var parsedSvc config.ServiceConfig
+	if err := config.SafeUnmarshal(data, &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid service config: %v", err))
+		return
+	}
+	if err := config.ValidateService(&parsedSvc); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
 

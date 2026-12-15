@@ -34,7 +34,7 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("解压 %s 需要系统 xz 工具: %w", archivePath, err)
 		}
-		c := exec.Command(bin, "-dc", archivePath)
+		c := exec.Command(bin, "-dc", "--", archivePath)
 		stdout, err := c.StdoutPipe()
 		if err != nil {
 			return fmt.Errorf("创建 xz 输出管道失败: %w", err)
@@ -50,7 +50,7 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("解压 %s 需要系统 zstd 工具: %w", archivePath, err)
 		}
-		c := exec.Command(bin, "-dc", archivePath)
+		c := exec.Command(bin, "-dc", "--", archivePath)
 		stdout, err := c.StdoutPipe()
 		if err != nil {
 			return fmt.Errorf("创建 zstd 输出管道失败: %w", err)
@@ -169,7 +169,9 @@ func extractRootFSTarStream(reader io.Reader, destDir string) error {
 			if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("拒绝覆盖符号链接为目录: %s", hdr.Name)
 			}
-			if err := os.MkdirAll(target, hdr.FileInfo().Mode().Perm()); err != nil {
+			// R-02-2 修复：确保解压期目录对当前用户可写（至少 0700），避免非 root 解压 0555 目录后子文件写入失败
+			dirPerm := hdr.FileInfo().Mode().Perm() | 0700
+			if err := os.MkdirAll(target, dirPerm); err != nil {
 				return err
 			}
 		case tar.TypeReg:
@@ -230,15 +232,24 @@ func extractRootFSTarStream(reader io.Reader, destDir string) error {
 }
 
 // DetectRootFSOS 从 rootfs/etc/os-release（或 usr/lib/os-release）解析发行版 ID 与 PRETTY_NAME。
+// R-02-1 修复：在 rootfs 内安全解析相对/绝对符号链接，避免绝对 symlink 指向宿主机 /usr/lib/os-release。
 func DetectRootFSOS(rootfsDir string) (osID, osPrettyName string) {
-	candidates := []string{
-		filepath.Join(rootfsDir, "etc", "os-release"),
-		filepath.Join(rootfsDir, "usr", "lib", "os-release"),
+	absRoot, err := filepath.Abs(rootfsDir)
+	if err != nil {
+		return "", ""
+	}
+	absRoot = filepath.Clean(absRoot)
+	relCandidates := []string{
+		filepath.Join("etc", "os-release"),
+		filepath.Join("usr", "lib", "os-release"),
 	}
 	var f *os.File
-	var err error
-	for _, p := range candidates {
-		f, err = os.Open(p)
+	for _, rel := range relCandidates {
+		resolved, ok := resolvePathInRootFS(absRoot, rel, 8)
+		if !ok {
+			continue
+		}
+		f, err = os.Open(resolved)
 		if err == nil {
 			break
 		}
@@ -267,4 +278,33 @@ func DetectRootFSOS(rootfsDir string) (osID, osPrettyName string) {
 		}
 	}
 	return osID, osPrettyName
+}
+
+// resolvePathInRootFS 在指定 rootfs 目录内安全解析符号链接，防止跳出 rootfs 访问宿主机文件。
+func resolvePathInRootFS(absRoot, relPath string, maxDepth int) (string, bool) {
+	curRel := strings.TrimPrefix(filepath.Clean(relPath), string(filepath.Separator))
+	for depth := 0; depth <= maxDepth; depth++ {
+		full := filepath.Join(absRoot, curRel)
+		r, err := filepath.Rel(absRoot, full)
+		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+			return "", false
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			return "", false
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return full, true
+		}
+		linkTarget, err := os.Readlink(full)
+		if err != nil {
+			return "", false
+		}
+		if filepath.IsAbs(linkTarget) {
+			curRel = strings.TrimPrefix(filepath.Clean(linkTarget), string(filepath.Separator))
+		} else {
+			curRel = filepath.Clean(filepath.Join(filepath.Dir(curRel), linkTarget))
+		}
+	}
+	return "", false
 }

@@ -53,6 +53,9 @@ func ValidateConfig(cfg *Config) error {
 	if s.ExtensionHardLimitSeconds <= s.ExtensionDefaultTimeoutSeconds {
 		return fmt.Errorf("settings.extension_hard_limit_seconds (%d) must be greater than extension_default_timeout_seconds (%d)", s.ExtensionHardLimitSeconds, s.ExtensionDefaultTimeoutSeconds)
 	}
+	if s.ExtensionHardLimitSeconds > 1800 {
+		return fmt.Errorf("settings.extension_hard_limit_seconds (%d) must not exceed spec hard limit 1800", s.ExtensionHardLimitSeconds)
+	}
 	if s.RunHistoryRetentionSeconds <= 0 {
 		return fmt.Errorf("settings.run_history_retention_seconds: must be positive, got %d", s.RunHistoryRetentionSeconds)
 	}

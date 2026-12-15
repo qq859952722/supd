@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -103,24 +104,26 @@ func collectSocketInodes(pid int) map[uint64]bool {
 	return inodes
 }
 
-// getProcessChildren 获取进程的所有子进程 PID
+// getProcessChildren 获取进程的所有子进程 PID（复用一次 /proc 扫描 + 深度/环路保护，避免递归 gopsutil 全量扫描）
 func getProcessChildren(pid int) ([]int, error) {
-	p, err := getProcess(int32(pid))
-	if err != nil {
-		return nil, err
-	}
-	children, err := p.Children()
-	if err != nil {
-		return nil, err
-	}
-	result := make([]int, 0, len(children))
-	for _, c := range children {
-		result = append(result, int(c.Pid))
-		// 递归获取孙子进程
-		if grand, err := getProcessChildren(int(c.Pid)); err == nil {
-			result = append(result, grand...)
+	ppidMap := buildPPIDMap()
+	visited := map[int]bool{pid: true}
+	var result []int
+	var walk func(cur, depth int)
+	walk = func(cur, depth int) {
+		if depth >= 32 {
+			return
+		}
+		for _, child := range ppidMap[cur] {
+			if visited[child] {
+				continue
+			}
+			visited[child] = true
+			result = append(result, child)
+			walk(child, depth+1)
 		}
 	}
+	walk(pid, 0)
 	return result, nil
 }
 
@@ -139,20 +142,20 @@ func matchNetSockets(proto string, inodes map[uint64]bool) []PortInfo {
 // 若匹配则解析为 PortInfo 返回
 func readNetSockets(proto string, matchFn func(fields []string) bool) []PortInfo {
 	path := "/proc/net/" + proto
-	data, err := readFileWithTimeout(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
+	defer func() { _ = f.Close() }()
 
 	var ports []PortInfo
-	lines := strings.Split(string(data), "\n")
-	if len(lines) <= 1 {
+	scanner := bufio.NewScanner(f)
+	// 跳过第一行（表头）
+	if !scanner.Scan() {
 		return nil
 	}
-
-	// 跳过第一行（表头）
-	for _, line := range lines[1:] {
-		fields := strings.Fields(line)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
 		if !matchFn(fields) {
 			continue
 		}

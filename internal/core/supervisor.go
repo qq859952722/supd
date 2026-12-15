@@ -294,8 +294,10 @@ func handleProcessExit(ctx context.Context, name string, exitCode int, signaled 
 
 // doBackoff 退避等待（可被 ctx 中断），返回 true 表示等待结束可继续重启
 func doBackoff(ctx context.Context, sm *StateMachine, name string, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	select {
-	case <-time.After(delay):
+	case <-timer.C:
 		return true
 	case <-ctx.Done():
 		slog.Info("restart backoff aborted by stop request", "service", name)

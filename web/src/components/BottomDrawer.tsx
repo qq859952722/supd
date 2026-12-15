@@ -19,6 +19,8 @@ interface RunningTask {
   // E-08-001/F-04-001 修复：保留全部7种任务状态语义，不再坍缩为 failed
   status: 'running' | 'pending' | 'success' | 'failed' | 'timeout' | 'canceled' | 'killed'
   completedAt?: number
+  resultMsg?: string
+  serviceName?: string
 }
 
 // 最近完成任务60秒淡出 (REQ-U-016)
@@ -62,11 +64,19 @@ function TaskItem({
       {/* 信息 */}
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
-          <span className="text-sm font-medium text-[var(--color-text-primary)] truncate">
+          <a
+            href={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}` : `/extensions/${encodeURIComponent(task.extensionName)}`}
+            className="text-sm font-medium text-[var(--color-text-primary)] hover:text-[var(--color-brand-primary)] truncate"
+          >
             {task.extensionName}
-          </span>
+          </a>
           <span className="text-xs text-[var(--color-text-tertiary)]">{task.action}</span>
         </div>
+        {task.resultMsg && (task.status === 'failed' || task.status === 'timeout' || task.status === 'killed') && (
+          <p className="mt-0.5 text-xs text-[var(--color-text-error)] truncate" title={task.resultMsg}>
+            {task.resultMsg}
+          </p>
+        )}
         <div className="mt-1 flex items-center gap-2">
           {/* 进度条 */}
           {isRunning && (

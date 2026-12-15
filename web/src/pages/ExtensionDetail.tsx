@@ -1,7 +1,7 @@
 // REQ-U-006, REQ-F-041, REQ-F-042: 扩展详情页
 // 4个标签页：概览、配置（可视化表单）、环境变量（可视化）、运行历史
 
-import { useParams, useNavigate } from 'react-router'
+import { useParams, useNavigate, useSearchParams } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
@@ -658,9 +658,9 @@ function ConfigTab({ name, configPath }: { name: string; configPath?: string }) 
         }
       }
     }
-    // 兜底：API 无结果时显示内置运行时
+    // 兜底：API 无结果时仅显示内置运行时 bash/sh
     if (opts.length === 1) {
-      for (const r of ['bash', 'sh', 'python3', 'node']) {
+      for (const r of ['bash', 'sh']) {
         opts.push({ value: r, label: r })
       }
     }
@@ -1626,9 +1626,13 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
                 {selectedRunId && (
                   <button
                     onClick={() => {
-                      apiDelete(`/api/extensions/runs/${encodeURIComponent(selectedRunId)}/logs`).then(() => {
-                        queryClient.invalidateQueries({ queryKey: ['run-logs', selectedRunId] })
-                      })
+                      apiDelete(`/api/extensions/runs/${encodeURIComponent(selectedRunId)}/logs`)
+                        .then(() => {
+                          queryClient.invalidateQueries({ queryKey: ['run-logs', selectedRunId] })
+                        })
+                        .catch((err) => {
+                          toast.error(getErrorMessage(err, '清空日志失败'))
+                        })
                     }}
                     className="text-xs text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] rounded px-2 py-0.5 flex items-center gap-1"
                     title="清空当前运行的日志"
@@ -1664,11 +1668,18 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
 
 export default function ExtensionDetailPage() {
   const { name } = useParams<{ name: string }>()
+  const [searchParams] = useSearchParams()
+  const serviceParam = searchParams.get('service') || ''
   const navigate = useNavigate()
 
   const { data: ext, isLoading: loadingExt, isError: errorExt } = useQuery({
-    queryKey: ['extension', name],
-    queryFn: () => apiGet<Record<string, unknown>>(`/api/extensions/${name}`),
+    queryKey: ['extension', name, serviceParam],
+    queryFn: () =>
+      apiGet<Record<string, unknown>>(
+        serviceParam
+          ? `/api/extensions/${name}?service=${encodeURIComponent(serviceParam)}`
+          : `/api/extensions/${name}`,
+      ),
     enabled: !!name,
   })
 

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
 )
 
 // REQ-F-039: token 子命令组 — Token 管理
@@ -108,18 +109,19 @@ func runTokenVerify(cmd *cobra.Command, args []string) error {
 	return fmt.Errorf("token 无效")
 }
 
-// extractAuthToken 从配置内容中提取 auth_token
+// extractAuthToken 从配置内容中通过 YAML 解析安全提取 auth_token（支持单/双引号与行尾注释）
 func extractAuthToken(data string) string {
-	lines := strings.Split(data, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "auth_token:") {
-			value := strings.TrimPrefix(line, "auth_token:")
-			value = strings.TrimSpace(value)
-			// 去掉 YAML 值的引号
-			value = strings.Trim(value, `"`)
-			return value
-		}
+	var parsed struct {
+		Settings struct {
+			AuthToken string `yaml:"auth_token"`
+		} `yaml:"settings"`
+		AuthToken string `yaml:"auth_token"`
 	}
-	return ""
+	if err := yaml.Unmarshal([]byte(data), &parsed); err != nil {
+		return ""
+	}
+	if parsed.Settings.AuthToken != "" {
+		return parsed.Settings.AuthToken
+	}
+	return parsed.AuthToken
 }

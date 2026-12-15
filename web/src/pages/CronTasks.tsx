@@ -176,11 +176,9 @@ function RunFeedbackDrawer({
                   variant={
                     feedback.result.state === 'success'
                       ? 'success'
-                      : feedback.result.state === 'failed'
+                      : feedback.result.state === 'failed' || feedback.result.state === 'killed'
                         ? 'danger'
-                        : feedback.result.state === 'killed'
-                          ? 'warning'
-                          : 'warning'
+                        : 'warning'
                   }
                 >
                   {feedback.result.state}
@@ -664,7 +662,7 @@ export default function CronTasksPage() {
                     </TableRow>
                     {isExpanded && (
                       <TableRow className="bg-[var(--color-bg-tertiary)]">
-                        <TableCell colSpan={6} className="p-3">
+                        <TableCell colSpan={7} className="p-3">
                           <div className="rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-secondary)]">
                             <div className="flex items-center justify-between border-b border-[var(--color-border-secondary)] px-3 py-1.5">
                               <span className="text-xs font-medium text-[var(--color-text-secondary)]">

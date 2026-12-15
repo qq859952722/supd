@@ -94,19 +94,13 @@ func runRuntimesInstall(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// 获取当前 runtimes 配置
-	var currentSettings map[string]any
-	if err := client.GetJSON("/api/settings", &currentSettings); err != nil {
-		// 可能是新配置，使用空 map
-		currentSettings = make(map[string]any)
+	// P-02-02 修复：从 /api/settings/runtimes 获取当前 runtimes 配置（扁平 map[string]string）
+	runtimesMap := make(map[string]string)
+	if err := client.GetJSON("/api/settings/runtimes", &runtimesMap); err != nil {
+		runtimesMap = make(map[string]string)
 	}
-
-	// 更新 runtimes 配置
-	runtimesMap := make(map[string]interface{})
-	if existingRuntimes, ok := currentSettings["runtimes"].(map[string]interface{}); ok {
-		for k, v := range existingRuntimes {
-			runtimesMap[k] = v
-		}
+	if runtimesMap == nil {
+		runtimesMap = make(map[string]string)
 	}
 	runtimesMap[name] = execPath
 
@@ -128,20 +122,15 @@ func runRuntimesRemove(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// 删除操作：通过 PUT 更新 runtimes 配置移除该键
-	var currentSettings map[string]any
-	if err := client.GetJSON("/api/settings", &currentSettings); err != nil {
-		return fmt.Errorf("获取当前设置失败: %w", err)
+	// P-02-02 修复：从 /api/settings/runtimes 获取并移除指定键（扁平 map[string]string）
+	runtimesMap := make(map[string]string)
+	if err := client.GetJSON("/api/settings/runtimes", &runtimesMap); err != nil {
+		return fmt.Errorf("获取当前运行时配置失败: %w", err)
 	}
-
-	runtimesMap := make(map[string]interface{})
-	if existingRuntimes, ok := currentSettings["runtimes"].(map[string]interface{}); ok {
-		for k, v := range existingRuntimes {
-			if k != name {
-				runtimesMap[k] = v
-			}
-		}
+	if runtimesMap == nil {
+		runtimesMap = make(map[string]string)
 	}
+	delete(runtimesMap, name)
 
 	var result map[string]any
 	if err := client.PutJSON("/api/settings/runtimes", runtimesMap, &result); err != nil {

@@ -98,10 +98,7 @@ func (w *writer) tryEnqueue(c *command) bool {
 		w.dropped.Add(1)
 		return false
 	}
-	if w.closed.Load() {
-		return false
-	}
-	return true
+	return !w.closed.Load()
 }
 
 // submit 将权威写命令送入队列并等待执行结果。

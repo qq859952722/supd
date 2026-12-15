@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -15,7 +18,7 @@ var (
 var importCmd = &cobra.Command{
 	Use:   "import <path>",
 	Short: "导入服务或扩展",
-	Long:  "从文件导入服务或扩展的配置。通过 HTTP API 与运行中的 supd 通信。",
+	Long:  "从 .tar.gz 归档文件导入服务或扩展的配置。通过 HTTP API 与运行中的 supd 通信。",
 	Args:  exactArgs(1),
 	RunE:  runImport,
 }
@@ -26,6 +29,7 @@ func init() {
 
 // runImport 执行 import 命令
 // REQ-F-039: supd import <path> [--yes]
+// R-04-1 / P-02-03 修复：使用 multipart/form-data 上传归档文件，按后端契约预览并携带 name 确认导入。
 func runImport(cmd *cobra.Command, args []string) error {
 	client := getAPIClient()
 	if err := client.CheckSupdRunning(); err != nil {
@@ -33,41 +37,57 @@ func runImport(cmd *cobra.Command, args []string) error {
 	}
 
 	path := args[0]
-
-	// 检查文件是否存在
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return fmt.Errorf("文件 %s 不存在", path)
 	}
 
-	// 读取文件
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("读取文件失败: %w", err)
+	// 1. 上传 tar.gz 到 /api/services/import 预览
+	var preview struct {
+		ServiceName string `json:"service_name"`
+		ExistsLocal bool   `json:"exists_local"`
+		ServiceInfo *struct {
+			Name       string `json:"name"`
+			ArchiveVer string `json:"archive_version"`
+			LocalVer   string `json:"local_version"`
+		} `json:"service_info"`
 	}
-
-	// 先调用 /api/services/import 预览
-	var preview map[string]any
-	importBody := map[string]any{
-		"data": string(data),
-	}
-	if err := client.PostJSON("/api/services/import", importBody, &preview); err != nil {
+	if err := client.PostMultipartFile("/api/services/import", "file", path, nil, &preview); err != nil {
 		return fmt.Errorf("导入预览失败: %w", err)
 	}
 
-	if !importYes {
-		// 显示预览信息并确认
-		infof("即将导入:")
-		// NOTE: 更详细的预览信息待后续版本实现
-		infof("使用 --yes 自动确认，或按 Ctrl+C 取消")
-		// 简化确认：在非交互模式下直接继续
+	svcName := preview.ServiceName
+	if svcName == "" && preview.ServiceInfo != nil {
+		svcName = preview.ServiceInfo.Name
+	}
+	if svcName == "" {
+		return fmt.Errorf("归档中未找到有效的服务名称")
 	}
 
-	// 确认导入
+	if !importYes {
+		infof("即将导入服务: %s", svcName)
+		if preview.ExistsLocal && preview.ServiceInfo != nil {
+			infof("注意: 本地已存在同名服务（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", preview.ServiceInfo.LocalVer, preview.ServiceInfo.ArchiveVer)
+		}
+		fmt.Print("确认导入？[y/N]: ")
+		var in io.Reader = os.Stdin
+		if cmd != nil {
+			in = cmd.InOrStdin()
+		}
+		reader := bufio.NewReader(in)
+		answer, _ := reader.ReadString('\n')
+		answer = strings.ToLower(strings.TrimSpace(answer))
+		if answer != "y" && answer != "yes" {
+			infof("已取消导入")
+			return nil
+		}
+	}
+
+	// 2. 携带 file 与 name 调用 /api/services/import/confirm 确认导入
 	var result map[string]any
-	if err := client.PostJSON("/api/services/import/confirm", importBody, &result); err != nil {
+	if err := client.PostMultipartFile("/api/services/import/confirm", "file", path, map[string]string{"name": svcName}, &result); err != nil {
 		return fmt.Errorf("导入确认失败: %w", err)
 	}
 
-	infof("导入成功: %s", path)
+	infof("导入成功: %s (服务: %s)", path, svcName)
 	return nil
 }

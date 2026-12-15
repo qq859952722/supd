@@ -10,7 +10,7 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.2.1（双引擎审计全量整改与稳定性加固；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.2.2（18 类 100 项双引擎全面审计全量整改与 CLI/管道/并发加固；版本升级见 `version-upgrade-guide.md`）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -98,10 +98,16 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 09-14 | v0.1.4 发布 | 运行时与环境日志优化发布（PATCH）：质量门禁全绿 + 真实实例冒烟通过（builtin 收敛/严格扫描/wasm 400/env 静默/无残留 WARN）；README/version-upgrade-guide/session-notes 升 v0.1.4；提交 + push + tag v0.1.4 | [notes/2026-09-14.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-14.md) |
 | 12-13 | 虚拟系统与虚拟路径隔离 | 评估并全量实施虚拟系统（`systems/`）与服务虚拟路径（`mounts`）Mount Namespace 隔离方案：新增 `nsenter`/`launcher`/`CommandArgs`/`MountSpec`/`SystemConfig`、扩展继承与 `SUPD_SERVICE_DIR` 重写、watcher 跳过 `rootfs/`、文件白名单边界、`/api/systems` 与 `supd sys` CLI、前端设置页与服务表单隔离区块；全量单测、真实 Linux `CLONE_NEWNS`+`pivot_root` 集成测试与实机 `supd` 运行态 E2E 全部 PASS | [notes/2026-12-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-13.md) |
 | 12-14 | 双引擎全面审计、三轮整改与 v0.2.1 发布 | 升级 `tmp/audit_plan.md` 至 v3.0（18 类 100 项），完成三轮深度审计与全量 P0/P1/P2 修复（含 Token 轮换 `/api/auth/verify` 动态同步、`applyDebounce` 策略切换防 nil panic、PID 1 全局受管 PID 防抢收扩展、`Server.UpdateConfig` 统一刷新、热重载并发竞态消除与前端路由懒加载 0 warning）；全量 16 包 `-race`/隔离 3/3/前端 60/60/Skill 12 示例/实机动态 E2E 全绿；清理审计过程文件并发布 `v0.2.1` | [notes/2026-12-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-14.md) |
+| 12-16 | 全面只读审计、全量整改与 v0.2.2 升级 | 按 `tmp/audit_plan.md` 执行 18 类 100 项只读审计（检出 2🔴/18🟠/54🟡/20🔵），逐项核实并全量修复：共享 `DiscoveryResult.Systems` 跨锁竞态、`os.Pipe()` 消除 `cmd.Wait()` 管道竞态、CLI（`import`/`status`/`runtimes`/`root`/`token`）全链路修复、`CronScheduler` 多服务隔离、`PUT /api/services` 校验、前端暗色主题与 `?service=` 路由、`staticcheck` 38→0 警告、CI/Skill 同步；全量 `-race`/静态审计/动态 E2E 全绿并升级至 `v0.2.2` | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-14：主会话第三轮双引擎复审、P0/P1/P2 全量整改与 v0.2.1 发布）
+## 七、最近会话重点（2026-12-16：18 类 100 项全面审计、全量整改与 v0.2.2 升级）
+
+- **全量整改**：核实并修复本次审计发现的全部 🔴/🟠 及排期建议项——共享 `DiscoveryResult.Systems` 跨锁 Data Race（新增 `SystemsSnapshot`/`SetSystems`）、`StartProcess`/`StartIsolatedProcess` 改用显式 `os.Pipe()` 彻底解决 `cmd.Wait()` 提前关闭管道致短脚本输出丢失与 `-race` 偶发失败、CLI 全链路修复（`supd import` 改 `multipart/form-data`、`supd status` 读 `status` 并输出详情、`supd runtimes` 改用 `/api/settings/runtimes`、`getAPIClient` 读取 `config.yaml`、`token.go` 改 YAML 解析）、`CronScheduler`/`CronTrigger` 多服务作用域隔离与 `getEventPublisher()` 持锁读、`bootstrap` 就绪器失败杀进程组、`PUT /api/services/{name}` 补 `ValidateService`、`GET /api/extensions/{name}?service=` 消除同名串线、`N-03-01` 无效 `meta.yaml` 返 400、`/proc` 采集去 200ms 阻塞与 goroutine 膨胀、挂载 symlink 与 rootfs `os-release` 越界防护、清理 `init_examples.go` 死代码使 `staticcheck` 38→0 警告、前端 `@custom-variant dark` + WCAG 对比度 + `BottomDrawer`/过时重启提示修复、CI/Release 与 Skill 文档同步。
+- **验收与升级**：`go vet ./...`（0 警告）、`staticcheck ./...`（0 警告）、`cd web && pnpm build && pnpm test && npx tsc --noEmit --strict`（60/60 PASS、0 warning）、`go build -o supd ./cmd/supd/`、全量 15 个 Go 包 `go test -race -count=1` 全绿、`validate_dev.py` 12 示例 0 错误 0 警告、实机动态 E2E 全绿；升级至 **`v0.2.2`**。详情见 [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md)。
+
+### 更早会话重点（2026-12-14：主会话第三轮双引擎复审、P0/P1/P2 全量整改与 v0.2.1 发布）
 
 - **P0/P1/P2 全量整改**：修复运行期轮换 Token 后 `POST /api/auth/verify` 仍校验旧 Token 锁死登录（`D-02-001`）、`ActionTracker.applyDebounce` 热重载切走 `debounce` 时 TOCTOU nil panic（`B-05-001`）、PID 1 `ZombieReaper` 抢收扩展子进程（新增 `core.RegisterManagedPID`/`IsManagedPID`，`A-13-001`）、`Server.UpdateConfig` 通过 `configUpdater` 统一刷新全部 provider（`D-EX-001`/`J-01-001`）、`Dispatcher.globalEnvFiles` 与 `CoreServiceOperator` 并发读写竞态（`B-06-001`/`B-06-002`）、`OperationRunner`/`runReadinessCheck` 取消传播（`A-09-001`/`A-EX-001`）、`StateMachine.ResetTo` 串行化与幂等 `Close`（`B-EX-001`）；以及热重载分类器补全字段与动态认证归类、`/api/reload` 返回 `error_details: []`、YAML 非标准 Tag 拒绝、NUL 字节前置拦截、前端路由懒加载消除 629KB Vite 告警（`index.js` 降至 388KB）、清理废弃 `actions[].args` 与死代码 `rewindableReader`、`build-debian-slim-rootfs.sh` 原子输出。
 - **验收与发版**：前端 `pnpm build`（0 warning）+ `tsc --strict` + `pnpm test`（60/60 PASS）、`go vet ./...`（0 警告）、`go build -o supd ./cmd/supd/`（24M）、`go test -race ./... -count=1`（16/16 包全 PASS 0 竞态）、`unshare -rm` 隔离测试（3/3 PASS）、`validate_dev.py`（12/12 PASS）、实机动态 E2E（Token 轮换验证 / reload `error_details: []` / SPA / SIGTERM exit 0）全部 PASS；已清理 `tmp/` 审计过程文件（仅保留 `tmp/audit_plan.md`），升级至 **`v0.2.1`** 并推送 GitHub。详情见 [notes/2026-12-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-14.md)。

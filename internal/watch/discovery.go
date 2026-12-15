@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/supdorg/supd/internal/config"
 )
@@ -54,6 +55,27 @@ type DiscoveryResult struct {
 	Runtimes   map[string]string          // key=运行时名, value=二进制路径
 	Systems    map[string]*SystemEntry    // key=虚拟系统名
 	Errors     []DiscoveryError           // 发现过程中的错误
+	systemsMu  sync.RWMutex               // 保护运行期 Systems map 引用并发读写
+}
+
+// SystemsSnapshot 返回 Systems map 的并发安全引用快照（map 内容采用 COW 更新，不可原地修改）。
+func (r *DiscoveryResult) SystemsSnapshot() map[string]*SystemEntry {
+	if r == nil {
+		return nil
+	}
+	r.systemsMu.RLock()
+	defer r.systemsMu.RUnlock()
+	return r.Systems
+}
+
+// SetSystems 并发安全地替换 Systems map 引用（COW）。
+func (r *DiscoveryResult) SetSystems(next map[string]*SystemEntry) {
+	if r == nil {
+		return
+	}
+	r.systemsMu.Lock()
+	r.Systems = next
+	r.systemsMu.Unlock()
 }
 
 // REQ-F-025: 文件发现器

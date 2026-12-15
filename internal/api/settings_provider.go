@@ -155,12 +155,6 @@ func (p *ConfigSettingsProvider) UpdateDefaults(defaults config.DefaultRestart) 
 	return p.writeConfigFileLocked()
 }
 
-func (p *ConfigSettingsProvider) writeConfigFile() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.writeConfigFileLocked()
-}
-
 func (p *ConfigSettingsProvider) writeConfigFileLocked() error {
 	configPath := filepath.Join(p.BaseDir, "config.yaml")
 	data, err := yaml.Marshal(p.Config)

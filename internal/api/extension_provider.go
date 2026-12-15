@@ -44,7 +44,7 @@ func (p *CoreExtensionProvider) SetDiscovery(d *watch.DiscoveryResult) {
 }
 
 func (p *CoreExtensionProvider) ListExtensions() []ExtensionInfo {
-	var exts []ExtensionInfo
+	exts := make([]ExtensionInfo, 0)
 	// D-05-02 修复：Discovery 为 nil 时返回空列表（热重载期间可能短暂为 nil）
 	if p.Discovery == nil {
 		return exts

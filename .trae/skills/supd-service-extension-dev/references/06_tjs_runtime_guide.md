@@ -26,7 +26,7 @@ supd 执行器通过 `BuildCommand` 构造命令：`[/usr/local/bin/tjs, run.js]
 - `tjs run run.js` → `tjs-bin run run.js`（显式 `run`）
 - `tjs --version` → `tjs-bin --version`
 
-> **tjs 不是内置运行时**：supd 内置运行时只有 `bash`/`sh`/`python3`/`node`（PATH 查找）。`tjs` 通过 `config.yaml` 的 `runtimes` 映射注册（`supd init` 生成的默认配置已包含 `tjs: /usr/local/bin/tjs`），来源标记为 `config`。可通过 `supd runtimes list` 查看、`supd runtimes install tjs /path/to/tjs` 注册、`supd runtimes remove tjs` 移除。自 v0.1.2 起，系统在启动流程（`bootstrap.Run` 之前）已提前注入配置与扫描运行时的映射，因此 `pre_start` 阶段的生命周期钩子扩展即可安全使用 `tjs`。
+> **tjs 不是内置运行时**：supd 内置运行时只有 `bash`/`sh`（PATH 查找）。`tjs` 通过 `config.yaml` 的 `runtimes` 映射注册（`supd init` 生成的默认配置已包含 `tjs: /usr/local/bin/tjs`），来源标记为 `config`。可通过 `supd runtimes list` 查看、`supd runtimes install tjs /path/to/tjs` 注册、`supd runtimes remove tjs` 移除。自 v0.1.2 起，系统在启动流程（`bootstrap.Run` 之前）已提前注入配置与扫描运行时的映射，因此 `pre_start` 阶段的生命周期钩子扩展即可安全使用 `tjs`。
 
 ---
 

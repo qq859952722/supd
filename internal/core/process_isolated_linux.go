@@ -41,18 +41,28 @@ func StartIsolatedProcess(name string, spec nsenter.IsolationSpec, extraFiles ..
 	defer closeSpecRead()
 
 	cmd.Stdin = nil
-	stdoutPipe, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("process %s: stdout pipe: %w", name, err)
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, fmt.Errorf("process %s: stderr pipe: %w", name, err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return nil, fmt.Errorf("process %s: start isolated failed: %w", name, err)
 	}
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 	RegisterManagedPID(cmd.Process.Pid)
 
 	displayCmd := make([]string, len(spec.Command))
@@ -66,8 +76,8 @@ func StartIsolatedProcess(name string, spec nsenter.IsolationSpec, extraFiles ..
 		pgid:           cmd.Process.Pid,
 		startTime:      time.Now(),
 		done:           make(chan struct{}),
-		stdout:         stdoutPipe,
-		stderr:         stderrPipe,
+		stdout:         stdoutR,
+		stderr:         stderrR,
 	}, nil
 }
 

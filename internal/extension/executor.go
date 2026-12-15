@@ -50,7 +50,9 @@ type Executor struct {
 // 还会非阻塞 TryEnqueue 提交通知；nil 或队列满时被忽略（丢弃并计数），
 // 不影响扩展执行与新任务状态。
 func (e *Executor) SetNotifySink(sink notification.NotifySink) {
+	e.mu.Lock()
 	e.notifySink = sink
+	e.mu.Unlock()
 }
 
 // NewExecutor 创建扩展执行器
@@ -315,7 +317,12 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 	// stdout 读取 goroutine — REQ-F-017: 解析 ::progress:: 和 ::result:: 协议指令
 	// 设计稿 §六.4/§六.5：stdout 唯一 reader；排水安全读取；notify 非阻塞。
 	go func() {
-		defer func() { stdoutDone <- struct{}{} }()
+		defer func() {
+			if p := process.StdoutPipe(); p != nil {
+				_ = p.Close()
+			}
+			stdoutDone <- struct{}{}
+		}()
 		parser := NewProtocolParser()
 		rerr := stream.ReadLines(process.StdoutPipe(), executorLineLimit, func(line string) {
 			// REQ-F-017: 解析 stdout 协议指令（progress/result 行为保持不变）
@@ -385,7 +392,12 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 
 	// stderr 读取 goroutine（只写日志，不解析协议；排水安全读取）
 	go func() {
-		defer func() { stderrDone <- struct{}{} }()
+		defer func() {
+			if p := process.StderrPipe(); p != nil {
+				_ = p.Close()
+			}
+			stderrDone <- struct{}{}
+		}()
 		rerr := stream.ReadLines(process.StderrPipe(), executorLineLimit, func(line string) {
 			if extLogger != nil {
 				// C-01-006: 记录写入错误，不阻塞主流程
@@ -418,10 +430,13 @@ func isBenignReadErr(err error) bool {
 // 路由到对应操作 Topic；普通 Run 该字段为空 → 路由到扩展/服务默认 Topic。
 // Sink 为 nil 或队列满时忽略并计数，不影响扩展执行。
 func (e *Executor) enqueueNotify(pn *notification.ParsedNotify, meta *config.ExtensionMeta, tc TriggerContext, runID string) {
-	if e.notifySink == nil {
+	e.mu.RLock()
+	sink := e.notifySink
+	e.mu.RUnlock()
+	if sink == nil {
 		return
 	}
-	if !e.notifySink.TryEnqueue(notification.PendingNotification{
+	if !sink.TryEnqueue(notification.PendingNotification{
 		Level:         pn.Level,
 		Content:       pn.Content,
 		ServiceName:   tc.ServiceName,
@@ -434,8 +449,8 @@ func (e *Executor) enqueueNotify(pn *notification.ParsedNotify, meta *config.Ext
 	}
 }
 
-// executorLineLimit 扩展 stdout/stderr 单行读取字节上限（协议窗口 8KB）。
-const executorLineLimit = 8192
+// executorLineLimit 扩展 stdout/stderr 单行读取字节上限（复用 protocol.go maxLineLen=8192）。
+const executorLineLimit = maxLineLen
 
 // determineFinalState 判定最终任务状态（Step 11）
 // A-03-001 修复：最终状态判定优先级 — timeout/killed/canceled > ::result:: 协议 > exit code

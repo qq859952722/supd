@@ -283,6 +283,9 @@ func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) [
 	if old.Concurrency != new_.Concurrency {
 		immediateFields = append(immediateFields, "concurrency")
 	}
+	if !boolPtrEqual(old.Enabled, new_.Enabled) {
+		immediateFields = append(immediateFields, "enabled")
+	}
 	if len(immediateFields) > 0 {
 		changes = append(changes, ClassifiedChange{
 			File:     filePath,
@@ -292,13 +295,28 @@ func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) [
 		})
 	}
 
-	// timeout/run_as → NextRun
+	// timeout/run_as/entry/runtime/run_as_uid/run_as_gid/run_as_groups → NextRun
 	nextRunFields := []string{}
 	if old.TimeoutSeconds != new_.TimeoutSeconds {
 		nextRunFields = append(nextRunFields, "timeout")
 	}
+	if old.Entry != new_.Entry {
+		nextRunFields = append(nextRunFields, "entry")
+	}
+	if old.Runtime != new_.Runtime {
+		nextRunFields = append(nextRunFields, "runtime")
+	}
 	if old.RunAs != new_.RunAs {
 		nextRunFields = append(nextRunFields, "run_as")
+	}
+	if old.RunAsUID != new_.RunAsUID {
+		nextRunFields = append(nextRunFields, "run_as_uid")
+	}
+	if old.RunAsGID != new_.RunAsGID {
+		nextRunFields = append(nextRunFields, "run_as_gid")
+	}
+	if !intSliceEqual(old.RunAsGroups, new_.RunAsGroups) {
+		nextRunFields = append(nextRunFields, "run_as_groups")
 	}
 	if old.System != new_.System {
 		nextRunFields = append(nextRunFields, "system")
@@ -625,6 +643,16 @@ func triggerSupdLifecyclesEqual(a, b []config.TriggerSupdLifecycle) bool {
 		}
 	}
 	return true
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func intSliceEqual(a, b []int) bool {

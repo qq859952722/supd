@@ -649,7 +649,10 @@ export function ServiceDetail() {
       const params = profile && profile !== 'default' ? `?profile=${encodeURIComponent(profile)}` : ''
       const url = `/api/services/${encodeURIComponent(serviceName)}/export${params}`
       const response = await apiFetchRaw(url)
-      if (!response.ok) throw new Error(`导出失败: ${response.status}`)
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => null)
+        throw new Error(errBody?.error?.message || `导出失败: ${response.status}`)
+      }
       const blob = await response.blob()
       const downloadUrl = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -1185,7 +1188,7 @@ export function ServiceDetail() {
                             <Puzzle className="h-4 w-4 text-[var(--color-text-tertiary)] shrink-0" />
                             <div>
                               <Link
-                                to={`/extensions/${encodeURIComponent(ext.name)}`}
+                                to={`/extensions/${encodeURIComponent(ext.name)}?service=${encodeURIComponent(serviceName)}`}
                                 className="font-medium text-[var(--color-brand-primary)] hover:underline"
                               >
                                 {ext.name}
@@ -1831,9 +1834,13 @@ export function ServiceDetail() {
                 <button
                   onClick={() => {
                     if (!extSelectedRunId) return
-                    apiDelete(`/api/extensions/runs/${encodeURIComponent(extSelectedRunId)}/logs`).then(() => {
-                      queryClient.invalidateQueries({ queryKey: ['ext-run-logs', extSelectedRunId] })
-                    })
+                    apiDelete(`/api/extensions/runs/${encodeURIComponent(extSelectedRunId)}/logs`)
+                      .then(() => {
+                        queryClient.invalidateQueries({ queryKey: ['ext-run-logs', extSelectedRunId] })
+                      })
+                      .catch((err) => {
+                        toast.error(getErrorMessage(err, '清空日志失败'))
+                      })
                   }}
                   disabled={!extSelectedRunId}
                   className="text-xs text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] rounded px-2 py-1 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1843,10 +1850,14 @@ export function ServiceDetail() {
                 </button>
                 <button
                   onClick={() => {
-                    apiDelete(`/api/extensions/runs?service_name=${encodeURIComponent(serviceName)}&extension_name=${encodeURIComponent(extLogExt!)}`).then(() => {
-                      queryClient.invalidateQueries({ queryKey: ['service-ext-runs', serviceName, extLogExt] })
-                      setExtLogSelectedRunId(null)
-                    })
+                    apiDelete(`/api/extensions/runs?service_name=${encodeURIComponent(serviceName)}&extension_name=${encodeURIComponent(extLogExt!)}`)
+                      .then(() => {
+                        queryClient.invalidateQueries({ queryKey: ['service-ext-runs', serviceName, extLogExt] })
+                        setExtLogSelectedRunId(null)
+                      })
+                      .catch((err) => {
+                        toast.error(getErrorMessage(err, '清空运行记录失败'))
+                      })
                   }}
                   disabled={extRuns.length === 0}
                   className="text-xs text-[var(--color-text-tertiary)] hover:text-[var(--color-text-error)] hover:bg-[var(--color-surface-hover)] rounded px-2 py-1 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1954,7 +1965,7 @@ export function ServiceDetail() {
                       </span>
                     )}
                     <Link
-                      to={`/extensions/${encodeURIComponent(extLogExt)}`}
+                      to={`/extensions/${encodeURIComponent(extLogExt)}?service=${encodeURIComponent(serviceName)}`}
                       className="text-xs text-[var(--color-brand-primary)] hover:underline shrink-0"
                       onClick={() => { setExtLogExt(null); setExtLogSelectedRunId(null) }}
                     >

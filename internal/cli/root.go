@@ -5,10 +5,13 @@ package cli
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/supdorg/supd/internal/config"
 )
 
 // REQ-F-039: 全局 flags
@@ -119,13 +122,24 @@ func getConfigPath() string {
 
 // getAPIClient 创建 API 客户端，用于与运行中的 supd 通信
 // REQ-F-039: CLI 命令通过 HTTP API 与 supd 通信
-//
-// L-04-003 修复：改为变量形式以便测试覆盖。
-// 原函数形式使得 *WithoutSupd 类测试依赖 localhost:7979 不可连接，
-// 当真实 supd 运行时测试会间歇性失败。改为变量后，测试可临时覆盖为不可连接地址。
+// P-02-04 / R-01-4 修复：优先从 --config / --workdir 对应的 config.yaml 读取 http_listen 与 auth_token，
+// 失败时回退 http://localhost:7979 与空 token。
 var getAPIClient = func() *APIClient {
 	baseURL := "http://localhost:7979"
 	token := ""
+	if cfg, err := config.LoadConfig(getConfigPath()); err == nil && cfg != nil {
+		if listen := strings.TrimSpace(cfg.Settings.HTTPListen); listen != "" {
+			if strings.HasPrefix(listen, ":") {
+				baseURL = "http://localhost" + listen
+			} else if host, port, err := net.SplitHostPort(listen); err == nil {
+				if host == "" || host == "0.0.0.0" || host == "::" {
+					host = "localhost"
+				}
+				baseURL = "http://" + net.JoinHostPort(host, port)
+			}
+		}
+		token = cfg.Settings.AuthToken
+	}
 	return NewAPIClient(baseURL, token)
 }
 

@@ -5,7 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 )
+
+func isEffectiveExecutable(path string) bool {
+	return syscall.Access(path, 0x1) == nil
+}
 
 // ValidateRuntime 校验单个运行时的可用性。
 // REQ-F-029: 绝对路径检查文件存在 + 可执行；PATH 查找用 exec.LookPath
@@ -39,8 +44,8 @@ func validateAbsolutePath(entry *RuntimeEntry) {
 		return
 	}
 
-	// 检查可执行位
-	if info.Mode().Perm()&0111 == 0 {
+	// 检查有效可执行权限（使用 unix.Access X_OK 替代粗糙的 Perm()&0111）
+	if info.Mode().Perm()&0111 == 0 || !isEffectiveExecutable(entry.Path) {
 		entry.Available = false
 		entry.UnavailableReason = "not_executable"
 		entry.AbsPath = entry.Path

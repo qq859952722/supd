@@ -109,9 +109,9 @@ func validateService(sc *ServiceConfig) error {
 		return fmt.Errorf("version: invalid value %q, must be a valid version (e.g. 1.0.0)", sc.Version)
 	}
 
-	// command 必填，且至少1个元素
-	if len(sc.Command) == 0 {
-		return fmt.Errorf("command: is required and must have at least one element")
+	// command 必填，且至少1个非空元素
+	if len(sc.Command) == 0 || strings.TrimSpace(sc.Command[0]) == "" {
+		return fmt.Errorf("command: is required and must have at least one non-empty element")
 	}
 
 	// system 与 runtime / readonly_host_system 校验
@@ -222,12 +222,15 @@ func validateReadiness(r *ReadinessConfig) error {
 			return fmt.Errorf("readiness.fd: required and must be positive for fd_notify type, got %d", r.Fd)
 		}
 	case "tcp_check":
-		if r.Port <= 0 {
-			return fmt.Errorf("readiness.port: required and must be positive for tcp_check type, got %d", r.Port)
+		if r.Port <= 0 || r.Port > 65535 {
+			return fmt.Errorf("readiness.port: required and must be in range 1..65535 for tcp_check type, got %d", r.Port)
 		}
 	case "http_check":
 		if r.URL == "" {
 			return fmt.Errorf("readiness.url: required for http_check type")
+		}
+		if r.ExpectedStatus != 0 && (r.ExpectedStatus < 100 || r.ExpectedStatus > 599) {
+			return fmt.Errorf("readiness.expected_status: must be in range 100..599, got %d", r.ExpectedStatus)
 		}
 	case "script":
 		if len(r.Check) == 0 {
@@ -281,6 +284,9 @@ func validateStop(s *StopConfig) error {
 	}
 	if s.TimeoutSeconds <= 0 {
 		return fmt.Errorf("stop.timeout_seconds: must be positive, got %d", s.TimeoutSeconds)
+	}
+	if s.TimeoutSeconds < s.GraceSeconds {
+		return fmt.Errorf("stop.timeout_seconds (%d) must be >= grace_seconds (%d)", s.TimeoutSeconds, s.GraceSeconds)
 	}
 	return nil
 }

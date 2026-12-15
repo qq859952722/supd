@@ -69,7 +69,8 @@ func (v *PathValidator) tierOf(absPath string) pathTier {
 			return tierForbidden
 		}
 		if rel == "." {
-			return tierReadWrite
+			// H-EX-01 修复：baseDir 根目录仅允许只读列举，禁止直接写入/删除根目录
+			return tierReadOnly
 		}
 		parts := strings.Split(filepath.ToSlash(rel), "/")
 		first := parts[0]

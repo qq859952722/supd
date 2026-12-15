@@ -537,6 +537,9 @@ func (b *Bootstrap) checkReadiness(
 		checker, err = NewReadinessCheckerWithIsolation(readinessCfg, workdir, env, serviceRoot, isolation)
 		if err != nil {
 			sm.Transition(EventReadinessTimeout)
+			if kerr := proc.KillProcessGroup(); kerr != nil {
+				slog.Warn("KillProcessGroup failed after readiness checker creation error", "service", name, "error", kerr)
+			}
 			return fmt.Errorf("readiness checker for %s: %w", name, err)
 		}
 	}
@@ -574,6 +577,9 @@ func (b *Bootstrap) checkReadiness(
 			// 不做状态转移，由 supervisor goroutine 处理重启逻辑
 			return fmt.Errorf("process exited during readiness check for service %s", name)
 		case <-checkCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			// readiness 检查超时
 			// REQ-F-004: 规则6 up→failed，readiness检查超时
 			// C-04-001 修复：超时后必须终止进程，避免进程继续运行+supervisor goroutine 泄漏

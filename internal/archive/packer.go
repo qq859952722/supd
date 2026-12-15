@@ -74,17 +74,6 @@ func anyPatternMatch(patterns []string, relPath string) bool {
 	return false
 }
 
-// shouldPackEntry 根据打包规则判断给定相对路径是否应包含在导出包中。
-//
-// 规则优先级：
-//  1. service.yaml 强制包含（服务身份文件，导入必需）
-//  2. forcedExcludes 强制排除（临时/备份/日志文件）
-//  3. profile 的 include/exclude/default 规则
-//  4. profile 为 nil 时使用 DefaultPackageProfile
-func shouldPackEntry(relPath string, profile *config.PackageConfig) bool {
-	return shouldPackEntryWithRules(relPath, profile, forcedExcludes, "service.yaml")
-}
-
 func shouldPackEntryWithRules(relPath string, profile *config.PackageConfig, forced []string, forceInclude string) bool {
 	if relPath == forceInclude {
 		return true
@@ -99,14 +88,6 @@ func shouldPackEntryWithRules(relPath string, profile *config.PackageConfig, for
 		return anyPatternMatch(profile.Include, relPath)
 	}
 	return !anyPatternMatch(profile.Exclude, relPath)
-}
-
-// shouldSkipDirTree 判断是否应跳过整个目录树（不遍历子条目）。
-//
-// 在 default: include 模式下，目录匹配 exclude 时跳过整棵子树（性能优化）。
-// 在 default: exclude 模式下，仅当没有任何 include 模式可能匹配子条目时跳过。
-func shouldSkipDirTree(relPath string, profile *config.PackageConfig) bool {
-	return shouldSkipDirTreeWithRules(relPath, profile, forcedExcludes)
 }
 
 func shouldSkipDirTreeWithRules(relPath string, profile *config.PackageConfig, forced []string) bool {

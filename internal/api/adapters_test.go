@@ -1360,12 +1360,12 @@ func TestCoreExtensionProvider_SetDiscovery_Nil(t *testing.T) {
 	nilP.SetDiscovery(&watch.DiscoveryResult{}) // 不应 panic
 }
 
-// TestCoreExtensionProvider_ListExtensions_DiscoveryNil 验证 Discovery 为 nil 时返回空列表。
+// TestCoreExtensionProvider_ListExtensions_DiscoveryNil 验证 Discovery 为 nil 时返回空切片（JSON 序列化为 []）。
 func TestCoreExtensionProvider_ListExtensions_DiscoveryNil(t *testing.T) {
 	p := &CoreExtensionProvider{}
 	exts := p.ListExtensions()
-	if exts != nil {
-		t.Errorf("ListExtensions with nil Discovery = %v, want nil", exts)
+	if exts == nil || len(exts) != 0 {
+		t.Errorf("ListExtensions with nil Discovery = %v, want empty non-nil slice", exts)
 	}
 }
 
@@ -1996,8 +1996,8 @@ func TestCoreExtensionProvider_GetExtensionStatus_OK(t *testing.T) {
 func TestCoreTaskProvider_NilTaskMgr(t *testing.T) {
 	p := &CoreTaskProvider{}
 
-	if got := p.ListRuns(extension.RunFilter{}); got != nil {
-		t.Errorf("ListRuns with nil TaskMgr = %v, want nil", got)
+	if got := p.ListRuns(extension.RunFilter{}); got == nil || len(got) != 0 {
+		t.Errorf("ListRuns with nil TaskMgr = %v, want empty non-nil slice", got)
 	}
 	if got := p.GetRun("any"); got != nil {
 		t.Errorf("GetRun with nil TaskMgr = %v, want nil", got)
@@ -2201,17 +2201,17 @@ func TestCoreCronProvider_SetDiscovery_Nil(t *testing.T) {
 	nilP.SetDiscovery(&watch.DiscoveryResult{})
 }
 
-// TestCoreCronProvider_ListCronEntries_Nil 验证 CronScheduler 或 Discovery 为 nil 时返回 nil。
+// TestCoreCronProvider_ListCronEntries_Nil 验证 CronScheduler 或 Discovery 为 nil 时返回空切片（JSON 序列化为 []）。
 func TestCoreCronProvider_ListCronEntries_Nil(t *testing.T) {
 	// CronScheduler nil
 	p1 := &CoreCronProvider{Discovery: &watch.DiscoveryResult{}}
-	if got := p1.ListCronEntries(); got != nil {
-		t.Errorf("ListCronEntries with nil CronScheduler = %v, want nil", got)
+	if got := p1.ListCronEntries(); got == nil || len(got) != 0 {
+		t.Errorf("ListCronEntries with nil CronScheduler = %v, want empty non-nil slice", got)
 	}
 	// Discovery nil
 	p2 := &CoreCronProvider{CronScheduler: extension.NewCronScheduler(nil)}
-	if got := p2.ListCronEntries(); got != nil {
-		t.Errorf("ListCronEntries with nil Discovery = %v, want nil", got)
+	if got := p2.ListCronEntries(); got == nil || len(got) != 0 {
+		t.Errorf("ListCronEntries with nil Discovery = %v, want empty non-nil slice", got)
 	}
 }
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -164,14 +165,15 @@ func (p *CoreVirtualSystemProvider) buildItem(se *watch.SystemEntry, boundServic
 
 func (p *CoreVirtualSystemProvider) ListSystems() []VirtualSystemItem {
 	p.mu.RLock()
-	if p.Discovery == nil || len(p.Discovery.Systems) == 0 {
+	systems := p.Discovery.SystemsSnapshot()
+	if len(systems) == 0 {
 		p.mu.RUnlock()
 		return []VirtualSystemItem{}
 	}
 	bound := p.boundServicesMapLocked()
-	names := make([]string, 0, len(p.Discovery.Systems))
-	entries := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems))
-	for name, se := range p.Discovery.Systems {
+	names := make([]string, 0, len(systems))
+	entries := make(map[string]*watch.SystemEntry, len(systems))
+	for name, se := range systems {
 		names = append(names, name)
 		entries[name] = se
 	}
@@ -187,11 +189,12 @@ func (p *CoreVirtualSystemProvider) ListSystems() []VirtualSystemItem {
 
 func (p *CoreVirtualSystemProvider) GetSystem(name string) (*VirtualSystemItem, error) {
 	p.mu.RLock()
-	if p.Discovery == nil {
+	systems := p.Discovery.SystemsSnapshot()
+	if systems == nil {
 		p.mu.RUnlock()
 		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
 	}
-	se, ok := p.Discovery.Systems[name]
+	se, ok := systems[name]
 	if !ok {
 		p.mu.RUnlock()
 		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
@@ -242,8 +245,9 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 	// 并发安全：复制 Systems map（copy-on-write）而不是原地修改共享 map，避免与 CoreServiceOperator 并发读写竞争
 	p.mu.Lock()
 	if p.Discovery != nil {
-		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems)+1)
-		for k, v := range p.Discovery.Systems {
+		curSystems := p.Discovery.SystemsSnapshot()
+		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems)+1)
+		for k, v := range curSystems {
 			nextSystems[k] = v
 		}
 		nextSystems[name] = &watch.SystemEntry{
@@ -252,7 +256,7 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 			RootFSPath: filepath.Join(sysDir, "rootfs"),
 			Config:     sc,
 		}
-		p.Discovery.Systems = nextSystems
+		p.Discovery.SetSystems(nextSystems)
 	}
 	bound := p.boundServicesMapLocked()
 	item := p.buildItem(&watch.SystemEntry{
@@ -318,12 +322,13 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 	}
 	p.mu.Lock()
 	if p.Discovery != nil {
-		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems)+1)
-		for k, v := range p.Discovery.Systems {
+		curSystems := p.Discovery.SystemsSnapshot()
+		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems)+1)
+		for k, v := range curSystems {
 			nextSystems[k] = v
 		}
 		nextSystems[dstName] = se
-		p.Discovery.Systems = nextSystems
+		p.Discovery.SetSystems(nextSystems)
 	}
 	p.mu.Unlock()
 	p.invalidateDirSize(dstName)
@@ -370,12 +375,19 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	}
 	sysDir := filepath.Join(p.BaseDir, "systems", name)
 	rootfsDir := filepath.Join(sysDir, "rootfs")
-	if _, err := os.Stat(sysDir); err == nil {
-		return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", name))
+	// D-06-01 修复：使用 os.Mkdir 原子创建目录，避免 os.Stat+MkdirAll 并发 TOCTOU
+	if err := os.MkdirAll(filepath.Dir(sysDir), 0755); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, "prepare systems directory failed")
 	}
-
+	if err := os.Mkdir(sysDir, 0755); err != nil {
+		if os.IsExist(err) {
+			return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", name))
+		}
+		return nil, errors.NewServiceError(errors.ErrInternal, "create system directory failed")
+	}
 	if err := os.MkdirAll(rootfsDir, 0755); err != nil {
-		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("create rootfs dir: %v", err))
+		_ = os.RemoveAll(sysDir)
+		return nil, errors.NewServiceError(errors.ErrInternal, "create rootfs directory failed")
 	}
 	if err := archive.ExtractRootFSArchive(tmpPath, rootfsDir); err != nil {
 		_ = os.RemoveAll(sysDir)
@@ -412,12 +424,13 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	}
 	p.mu.Lock()
 	if p.Discovery != nil {
-		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems)+1)
-		for k, v := range p.Discovery.Systems {
+		curSystems := p.Discovery.SystemsSnapshot()
+		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems)+1)
+		for k, v := range curSystems {
 			nextSystems[k] = v
 		}
 		nextSystems[name] = se
-		p.Discovery.Systems = nextSystems
+		p.Discovery.SetSystems(nextSystems)
 	}
 	p.mu.Unlock()
 	p.invalidateDirSize(name)
@@ -449,14 +462,14 @@ func (p *CoreVirtualSystemProvider) DeleteSystem(name string, force bool) error 
 	}
 
 	p.mu.Lock()
-	if p.Discovery != nil && p.Discovery.Systems != nil {
-		nextSystems := make(map[string]*watch.SystemEntry, len(p.Discovery.Systems))
-		for k, v := range p.Discovery.Systems {
+	if curSystems := p.Discovery.SystemsSnapshot(); curSystems != nil {
+		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems))
+		for k, v := range curSystems {
 			if k != name {
 				nextSystems[k] = v
 			}
 		}
-		p.Discovery.Systems = nextSystems
+		p.Discovery.SetSystems(nextSystems)
 	}
 	p.mu.Unlock()
 	p.invalidateDirSize(name)
@@ -629,6 +642,11 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 				break
 			}
 			if err != nil {
+				var maxBytesErr *http.MaxBytesError
+				if stderrors.As(err, &maxBytesErr) {
+					respondError(w, errors.ErrFileTooLarge, "uploaded archive exceeds maximum allowed size")
+					return
+				}
 				respondError(w, errors.ErrInvalidRequest, "read multipart part failed: "+err.Error())
 				return
 			}
@@ -656,6 +674,11 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 				_ = part.Close()
 				closeErr := tmpFile.Close()
 				if copyErr != nil {
+					var maxBytesErr *http.MaxBytesError
+					if stderrors.As(copyErr, &maxBytesErr) {
+						respondError(w, errors.ErrFileTooLarge, "uploaded archive exceeds maximum allowed size")
+						return
+					}
 					respondError(w, errors.ErrInvalidRequest, "read uploaded archive: "+copyErr.Error())
 					return
 				}
