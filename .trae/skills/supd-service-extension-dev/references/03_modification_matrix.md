@@ -57,14 +57,24 @@
 | `user` / `group` 运行身份（User 模式） | 热重载，**标记为待重启** | 否 |
 | `uid` / `gid` / `groups` 运行身份（UID 模式） | 热重载，**标记为待重启** | 否 |
 | `system` / `readonly_host_system` / `mounts` | 热重载，**标记为待重启** | 否（重启服务后生效） |
+| `max_dir_size_mb` / `on_disk_exceeded` / `orphan_policy` | 热重载，**即时生效** | 否 |
 
 ### 2.3 虚拟系统 (`systems/<name>/system.yaml`) 热重载矩阵
 
 | 修改对象 | 生效方式 | 是否影响运行中的服务进程 |
 |---|---|---|
 | `description` 元信息 | 热重载，即时生效 | 否 |
-| `readonly` / `inherit_host_net_files` / `env` / `mounts` | 热重载，**标记为待重启** | 否（重启绑定该虚拟系统的服务后生效） |
+| `readonly` / `inherit_host_net_files` / `tmpfs_size_mb` / `env` / `mounts` | 热重载，**标记为待重启** | 否（重启绑定该虚拟系统的服务后生效） |
 | `rootfs/` 目录内文件（如 `apt install`） | watcher 跳过不监控 | 否（新启动或重启的服务立即可见） |
+
+### 2.4 全局配置 (`config.yaml`) 热重载要点
+
+| 修改对象 | 生效方式 | 说明 |
+|---|---|---|
+| `settings.http_listen` / `extension_dirs` | **需重启 supd** | 端口绑定与 watcher 监听根目录集合仅启动时建立 |
+| `settings.auth_mode` / `settings.auth_token` / `settings.local_networks` | 热重载，**即时生效** | 由 `DynamicAuthMiddleware` 实时动态读取 |
+| `settings.orphan_guard` / `settings.storage_guard` | 热重载，**即时生效** | 实时更新孤儿治理与目录防爆盘策略 |
+| `settings.log_*` / `shutdown_grace_seconds` / `extension_*` / `max_upload_size_mb` / `defaults.restart` | 热重载，**即时生效** | 立即应用于新任务或策略计算 |
 
 > **关键原则**：根据规格说明书，热重载绝不会主动强杀重启正在正常运行的服务进程。命令/身份类变更仅标记为“待重启”，等待用户手动重启后生效（依据 `internal/watch/reload_classifier.go` classifyServiceChange）。
 

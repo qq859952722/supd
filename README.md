@@ -11,14 +11,16 @@ supd 使用 SQLite（纯 Go 驱动）持久化**通知中心**与**操作中心*
 ## ✨ 核心特性
 
 - **轻量克制**：单二进制分发，无复杂依赖。满载 20 服务 + 50 扩展场景下常驻内存 < 50MB，CPU 占用极低。
-- **现代化 Web UI**：内置美观、响应式的控制面板，支持服务状态总览、实时日志流（长轮询实现，无 WebSocket）、配置在线编辑等。
-- **服务依赖与状态机**：支持严格的服务启动依赖拓扑图，内置7种服务状态与4种 Readiness 探针（fd, tcp, http, script）。
+- **现代化桌面 Web UI**：内置 10 Tab 导航 + 顶栏通知铃铛控制面板（最小宽度 1024px），支持服务总览、实时日志流（长轮询实现，无 WebSocket）、Monaco 在线编辑、操作中心、通知中心、虚拟系统管理与进程治理。
+- **服务依赖与状态机**：支持严格的服务启动依赖拓扑图，内置 7 种服务状态与 4 种 Readiness 探针（`fd_notify`、`tcp_check`、`http_check`、`script`）。
+- **虚拟系统与虚拟路径隔离**：基于 Linux Mount Namespace + `pivot_root` 的正交双层隔离（`systems/` 独立持久化 RootFS + `service.yaml` `mounts`/`readonly_host_system`），可在轻量 Alpine 容器内直接运行 Debian/glibc 或多文件生态服务。
+- **容器孤儿治理与目录防爆盘**：内置 `internal/guard` 引擎，容器内自动识别并四维溯源脱离进程组的孤儿进程树（支持自动清理与连带清扫）；单遍 `/proc` 统计多进程整树 PSS 物理内存；零空转唤醒目录空间配额统计与超限告警/停服防爆盘。
+- **操作中心与通知中心**：通过扩展 `actions[].operations` 注册两阶段聚合操作（全局顺序 → 服务有界并行），统一经 stdout `::notify::` 协议持久化通知至 `<baseDir>/data/supd.db`（WAL）。
 - **强大的扩展系统**：
   - 将 hook、定时任务（cron）、生命周期回调和手动触发统一抽象为“扩展（Extension）”。
-  - 支持全局扩展与服务级扩展。
-  - 支持多层级环境变量合并，及自动注入运行上下文（如 `SUPD_EVENT`, `SUPD_PHASE` 等）。
-- **自动化日志管理**：按服务独立收集日志，自动进行按大小轮转（Rotation），历史日志可搜索。
-- **优雅的进程管理**：使用进程组（Process Group）发信号，确保无僵尸进程，不依赖 cgroup。
+  - 支持全局扩展与服务级扩展，支持 User/UID 双模式身份与虚拟系统继承。
+  - 支持多层级环境变量合并，及自动注入运行上下文（如 `SUPD_EVENT`、`SUPD_PHASE`、`SUPD_SERVICE_DIR`、`SUPD_OPERATION_*` 等）。
+- **自动化日志管理**：按服务独立收集日志，自动按大小轮转（Rotation），历史日志支持 grep 搜索。
 
 ---
 
@@ -128,10 +130,12 @@ readiness:
 ```
 - **Readiness** 支持 `fd_notify` / `tcp_check` / `http_check` / `script`。
 - **依赖管理**：可通过 `depends_on: ["other-svc"]` 指定服务启动顺序。
+- **虚拟系统与隔离**：支持 `system`（绑定 `systems/<name>/`）、`mounts`、`readonly_host_system` 及 User/UID 双模式运行身份。
+- **空间配额与孤儿治理**：支持 `max_dir_size_mb`（目录空间配额 MB）、`on_disk_exceeded`（`alert` / `stop`）与 `orphan_policy`（`inherit` / `ignore`），均可在 Web UI 服务表单可视化配置。
 
 ### 2. 扩展 (Extension)
 
-扩展是一段可被触发执行的短生命周期脚本，可以是 bash、python 或 Node.js 脚本。
+扩展是一段可被触发执行的短生命周期脚本，支持 `bash`、`sh`、内置 `tjs`（JavaScript）及自定义运行时。
 支持放置在全局 (`extensions/`) 或服务私有目录 (`services/<服务名>/extensions/`)。
 
 **示例：`extensions/system-backup/meta.yaml`**
@@ -145,13 +149,12 @@ actions:
     label: "立即备份"
     button_style: primary
 triggers:
-  - type: on_schedule          # 定时触发
-    schedule: "0 2 * * *"      # 每天凌晨 2 点
-    action: start_backup
-  - type: on_demand            # WebUI 手动触发
-    action: start_backup
+  on_demand: true              # WebUI 手动触发
+  on_schedule:                 # 定时触发
+    - cron: "0 2 * * *"        # 每天凌晨 2 点
+      action: start_backup
 ```
-在对应的 `run.sh` 中即可编写备份逻辑，`supd` 提供了标准 stdout 协议 (`::progress::`, `::result::`) 以便向 Web UI 实时报告进度和结果。
+在对应的 `run.sh` 中即可编写备份逻辑，`supd` 提供标准 stdout 协议（`::progress::`、`::result::`、`::notify::`）向 Web UI 实时报告进度、结果与持久化通知。
 
 ---
 
@@ -164,37 +167,50 @@ triggers:
 ./supd --help
 ./supd version                    # 查看版本与构建信息
 
-# 核心管理命令（必须携带 --workdir 或通过配置指定）
-./supd status                     # 列出所有服务及当前状态
-./supd start <服务名>             # 手动启动服务
-./supd stop <服务名>              # 优雅停止服务
+# 核心管理命令
+./supd status                     # 列出所有服务及当前状态（支持 -o json）
+./supd start <服务名>             # 手动启动服务（--all 启动全部）
+./supd stop <服务名>              # 优雅停止服务（--all 停止全部）
 ./supd restart <服务名>           # 重启服务
-./supd signal <服务名> <信号>      # 向服务发送特定信号 (例如 SIGUSR1)
-./supd logs <服务名>              # 持续查看服务日志流
-./supd reload                     # 热重载配置 (相当于发 SIGHUP)
+./supd signal <服务名> <信号>      # 向服务发送特定信号（如 HUP / USR1）
+./supd logs <服务名> [-f] [-n 200] # 查看或实时跟踪服务日志
+./supd reload                     # 全量热重载配置（相当于发 SIGHUP）
 
 # 扩展执行
 ./supd ext list                   # 列出所有扩展
 ./supd ext show <扩展名>          # 查看扩展详情
-./supd ext run <扩展名> --action <action>   # 触发扩展执行
+./supd ext run <扩展名> --action <action> [--env KEY=VAL]  # 触发扩展执行
 ./supd ext status <扩展名>        # 查看扩展运行状态
 
 # 打包与导入
-./supd export <类型> <名称> --output <文件>   # 导出服务/扩展为 .supd 包
-./supd import <文件>                            # 从 .supd 包导入服务/扩展
+./supd export <服务名> -o <文件.tar.gz>             # 导出服务包
+./supd export --extension <扩展名> -o <文件.tar.gz>  # 导出扩展包
+./supd import <文件.tar.gz> [--yes]                 # 导入服务/扩展包
+
+# 虚拟系统管理（Linux Mount Namespace 隔离）
+./supd sys list                   # 列出所有虚拟系统
+./supd sys import <名称> <rootfs.tar.gz> [--description <说明>]
+./supd sys clone <源名称> <目标名称>
+./supd sys rm <名称> [-f|--force]
+./supd sys shell <名称>           # 进入虚拟系统交互维护 Shell
+
+# 容器孤儿进程治理
+./supd orphans [list]             # 查看容器环境与孤儿进程树列表
+./supd orphans kill <pid> [-f]    # 终止指定孤儿进程树
+./supd orphans clean [--all] [-f] # 批量清理残留孤儿进程
 
 # 鉴权 Token 管理
-./supd token generate            # 生成新 Token
-./supd token show                # 查看当前 Token
-./supd token verify <token>      # 验证 Token 有效性
+./supd token generate             # 生成新 Token
+./supd token show [--reveal]      # 查看当前 Token（默认掩码，--reveal 显示明文）
+./supd token verify <token>       # 验证 Token 有效性
 
 # 运行时管理（注册脚本运行时别名，如 bun / deno / tjs）
-./supd runtimes list             # 列出已注册运行时
-./supd runtimes install <名称> <绝对路径>
+./supd runtimes list              # 列出已注册运行时
+./supd runtimes install <名称> <路径>
 ./supd runtimes remove <名称>
 
-# 配置校验（启动前预检 services/ 与 extensions/）
-./supd validate                  # 校验工作目录结构与配置文件
+# 配置校验（启动前预检 config.yaml / systems / services / extensions）
+./supd validate [路径] [-o json]  # 校验工作目录结构与配置文件
 ```
 
 ---
@@ -205,13 +221,24 @@ triggers:
 
 ```text
 /etc/supd/                      # 配置与服务定义目录
-├── config.yaml                 # 核心配置 (监听端口、鉴权策略等)
+├── config.yaml                 # 核心配置（监听端口、鉴权、孤儿治理、目录防爆盘等）
+├── data/
+│   └── supd.db                 # SQLite WAL 数据库（仅操作中心/通知中心持久化）
+├── .supd/                      # 内部运行状态（PID 文件、storage_cache.json）
 ├── env/                        # 全局环境变量
 ├── extensions/                 # 全局扩展目录
+├── runtimes/                   # 静态编译/可执行运行时目录
+├── systems/                    # 虚拟系统目录（独立持久化 RootFS）
+│   └── <system-name>/
+│       ├── system.yaml         # 虚拟系统配置（含 tmpfs_size_mb 等）
+│       └── rootfs/             # 虚拟系统根文件系统
+├── assets/                     # 全局资产文件（certs/、templates/）
+├── history/                    # 文件历史版本快照
 ├── services/                   # 被监督的服务列表
 │   └── <service-name>/
 │       ├── service.yaml        # 服务主配置
 │       ├── env.yaml            # 服务环境变量
+│       ├── data/               # 服务持久化数据
 │       └── extensions/         # 服务私有扩展
 └── script_tmp/                 # 扩展运行时的工作临时目录
 
@@ -263,26 +290,36 @@ docker pull ghcr.io/qq859952722/supd:v0.3.1-debian
 
 > 也可从源码自行构建：`docker build -t supd:latest .`（Alpine 版）或 `docker build -f Dockerfile.debian -t supd:debian .`（Debian 版）。
 
-### 2. 启动容器
+### 2. 启动容器（推荐使用 Docker Compose）
+
+仓库根目录提供了开箱即用的 [`docker-compose.yml`](docker-compose.yml)（已配置 `network_mode: host`、`cap_add: [SYS_PTRACE, SYS_ADMIN]`、`shm_size: "512m"` 与 `stop_grace_period: 30s`）：
+
+```bash
+docker compose up -d
+docker compose logs -f supd
+```
+
+或使用 `docker run` 手动启动：
 
 ```bash
 # 准备宿主机持久化目录
 mkdir -p /opt/supd/etc /opt/supd/logs
 
-# 初始化配置（首次运行）
-docker run --rm \
-  -v /opt/supd/etc:/etc/supd \
-  ghcr.io/qq859952722/supd:latest init --workdir /etc/supd
-
-# 启动监督器（持久化配置 + 日志 + 端口映射）
+# 启动监督器（首次启动若缺少 config.yaml 会自动初始化）
 docker run -d \
   --name supd \
   --restart unless-stopped \
-  -p 7979:7979 \
+  --network host \
+  --cap-add SYS_PTRACE \
+  --cap-add SYS_ADMIN \
+  --shm-size 512m \
+  --stop-grace-period 30s \
   -v /opt/supd/etc:/etc/supd \
   -v /opt/supd/logs:/var/log/supd \
   ghcr.io/qq859952722/supd:latest
 ```
+
+> 能力说明：`SYS_PTRACE` 用于精确读取非 root 服务的端口 socket、PSS 物理内存与 Mount NS 溯源；`SYS_ADMIN` 仅在启用虚拟系统（`systems/`）或服务挂载（`mounts`）时需要；`--shm-size 512m` 用于避免虚拟系统内浏览器/FFmpeg/数据库触达 Docker 默认 64MB `/dev/shm` 上限。容器内置按需手动启动的 `dropbear-ssh` 服务（端口 `2222`，默认 `autostart: false`）。
 
 ### 3. 优雅停止
 
@@ -329,7 +366,7 @@ docker run -d --stop-grace-period 30s ...
 ## 📚 相关文档
 
 - [需求规格说明书 v1.7](docs/需求规格说明_v1.7.md) — 业务规则唯一权威来源
-- [服务与扩展开发指南](docs/服务扩展开发指南.md) — 服务/扩展的配置、开发、打包全流程
+- [服务与扩展开发技能指南](.trae/skills/supd-service-extension-dev/SKILL.md) — 服务/扩展的配置、开发、校验、打包与在线运维全流程
 - [Releases](https://github.com/qq859952722/supd/releases) — 版本发布与变更记录
 
 ---
@@ -339,8 +376,8 @@ docker run -d --stop-grace-period 30s ...
 欢迎提交 Issue 与 Pull Request。提交前请确保：
 
 ```bash
-go build ./... && go vet ./... && go test ./... -count=1
-cd web && pnpm build
+go build ./... && go vet ./... && staticcheck ./... && go test -race ./... -count=1
+cd web && npx tsc --noEmit --strict && pnpm build && pnpm test
 ```
 
 > 业务逻辑相关变更请先对照 `docs/需求规格说明_v1.7.md`，避免引入与规格冲突的行为。

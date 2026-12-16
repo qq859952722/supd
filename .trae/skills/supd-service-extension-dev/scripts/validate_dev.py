@@ -362,6 +362,17 @@ def validate_service(service_dir):
             log_fail("启用 system 时禁止设置 readonly_host_system: true（请使用 system.yaml 的 readonly 控制）")
     validate_mounts_block(content, "service")
 
+    # 4c. 空间配额与孤儿治理字段校验（max_dir_size_mb / on_disk_exceeded / orphan_policy）
+    m_max_dir = re.search(r"^\s*max_dir_size_mb:\s*(-?\d+)", content, re.MULTILINE)
+    if m_max_dir and int(m_max_dir.group(1)) < 0:
+        log_fail(f"max_dir_size_mb 必须为非负整数（0=继承全局/不限），当前值: {m_max_dir.group(1)}")
+    m_disk_act = re.search(r"^\s*on_disk_exceeded:\s*[\"']?([^\"'\s#]+)[\"']?", content, re.MULTILINE)
+    if m_disk_act and m_disk_act.group(1) not in {"alert", "stop"}:
+        log_fail(f"on_disk_exceeded 仅允许 alert 或 stop，当前值: '{m_disk_act.group(1)}'")
+    m_orphan_pol = re.search(r"^\s*orphan_policy:\s*[\"']?([^\"'\s#]+)[\"']?", content, re.MULTILINE)
+    if m_orphan_pol and m_orphan_pol.group(1) not in {"inherit", "ignore"}:
+        log_fail(f"orphan_policy 仅允许 inherit 或 ignore，当前值: '{m_orphan_pol.group(1)}'")
+
     # 5. env.yaml 格式校验
     validate_env_yaml(service_dir)
 

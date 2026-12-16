@@ -71,7 +71,7 @@ supd 扩展环境采用“`os.Environ()` 系统底图 + 最多 4 层 env 文件�
 [第 2 层：服务 env]  <baseDir>/services/<svc>/env.yaml
 ```
 
-> 服务进程**不包含**扩展私有 env 层（扩展 env 仅在扩展执行时注入）。服务私有扩展在默认 `inherit_service_env: true` 且所属服务启用 `system` 时，同样继承虚拟系统 `env` 且 `SUPD_SERVICE_DIR` 自动重写为 `/opt/<svc>`。
+> 服务进程**不包含**扩展私有 env 层（扩展 env 仅在扩展执行时注入），但启动时会自动注入只读血缘溯源变量 `SUPD_ORIGIN=service:<name>`（启用虚拟系统时附带 `SUPD_VIRTUAL_SYSTEM=<sys>`），不可被 `env.yaml` 覆盖。服务私有扩展在默认 `inherit_service_env: true` 且所属服务启用 `system` 时，同样继承虚拟系统 `env` 且 `SUPD_SERVICE_DIR` 自动重写为 `/opt/<svc>`。
 
 ### 2.2 扩展进程（buildMergedEnv）
 
@@ -120,7 +120,7 @@ KEY
 
 ---
 
-## 4. 操作中心注入的 5 个 SUPD_* 上下文环境变量（已实现，节点 07/08）
+## 4. 操作中心注入的 5 个 SUPD_* 上下文环境变量
 
 > 操作 Run（`OperationID` 非空）时在原有 14 个 `SUPD_*` 基础上追加注入以下 5 个变量，与既有 `SUPD_*` 一致，均可覆盖同名既有变量；参数仅注入环境变量，**不进入命令行、不 shell 展开**。普通 Run（非操作触发）不注入这 5 个变量。
 

@@ -29,7 +29,9 @@
 | `supd run --no-pid1` | 禁用 PID 1 子进程回收（**Docker 容器内禁用**，仅用于调试） |
 | `supd run --workdir <path>` | 指定工作目录 |
 | `supd validate [path] [-o json]` | 校验 `config.yaml` 以及工作区下的服务、扩展、虚拟系统（`systems/`）与挂载冲突/单文件 `rw` 警告 |
-| `supd sys list/import/clone/rm/shell` | 管理虚拟系统 RootFS：列举、导入 tar 归档、克隆、删除或进入交互维护 Shell |
+| `supd sys list/import/clone/rm/shell` | 管理虚拟系统 RootFS：列举、导入 tar 归档（支持 `--description`）、克隆、删除（`-f`）或进入交互维护 Shell |
+| `supd orphans [list\|kill <pid>\|clean]` | 容器孤儿进程治理：查看环境与孤儿进程树（`--refresh`）、终止指定进程树（`-f`）、批量清理（`--all` / `-f`） |
+| `supd token generate/show/verify` | Token 管理；`token show` 默认掩码，`--reveal` 显示明文 |
 | `supd runtimes list` | 列出已注册运行时（含 source/available） |
 | `supd runtimes install <name> <path>` | 注册运行时别名（写入 `config.yaml` 的 `runtimes` 映射；支持绝对路径或相对 `<baseDir>` 的路径，不下载二进制） |
 | `supd runtimes remove <name>` | 移除运行时别名（从 `config.yaml` 删除映射，不删除二进制文件） |
@@ -281,8 +283,8 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 | PUT | `/api/services/{name}/env` | 保存服务 env.yaml |
 | GET | `/api/services/{name}/logs` | 查看服务日志 |
 | GET | `/api/services/{name}/logs/search` | 搜索服务日志（上限 1000 行） |
-| GET | `/api/services/{name}/resources` | 服务资源占用（CPU/内存） |
-| GET | `/api/services/{name}/processes` | 服务进程树（含端口） |
+| GET | `/api/services/{name}/resources` | 服务整树资源快照（CPU / PSS 优先内存 / RSS / FD / 僵尸数 / 已删句柄 / 脱管孤儿 / 目录配额 / 端口） |
+| GET | `/api/services/{name}/processes` | 服务进程树与关联脱管孤儿详情（返回 `{processes, escaped_orphans}`） |
 | GET | `/api/services/{name}/history` | 服务状态变更历史 |
 | GET | `/api/services/{name}/deaths` | 服务死亡记录 |
 | GET | `/api/services/{name}/export?profile=<name>` | 导出服务包（可选 profile） |
@@ -378,12 +380,23 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/systems` | 列出所有虚拟系统（含 OS 识别、空间占用、绑定服务统计） |
+| GET | `/api/systems` | 列出所有虚拟系统（含 OS 识别、`tmpfs_size_mb`、空间占用、绑定服务与 `orphan_count` 统计） |
 | GET | `/api/systems/{name}` | 获取单个虚拟系统配置详情 |
-| PUT | `/api/systems/{name}` | 更新虚拟系统配置（`system.yaml`） |
+| PUT | `/api/systems/{name}` | 更新虚拟系统配置（`system.yaml`，含 `tmpfs_size_mb`） |
 | DELETE | `/api/systems/{name}` | 删除虚拟系统（若被服务引用则返回 409 `SYSTEM_IN_USE`） |
 | POST | `/api/systems/{name}/clone` | 克隆已有虚拟系统 |
 | POST | `/api/systems/import` | 流式上传 RootFS 压缩包创建虚拟系统 |
+
+### 4.11 容器孤儿治理与目录防爆盘 API（v0.3.0 新增，6 个）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/system/orphans` | 获取容器环境探测、自适应巡检状态、孤儿进程树列表、`Deleted-but-Open` 泄露与审计日志（支持 `?refresh=true`） |
+| POST | `/api/system/orphans/kill` | 终止指定孤儿进程树（`targets`）或按范围清理（`scope: "residual" \| "all"`，可选 `force: true`） |
+| POST | `/api/system/orphans/ignore` | 添加临时忽略（`pid` + `start_time_ticks`）或持久化命令白名单（`command`） |
+| DELETE | `/api/system/orphans/ignore` | 移除临时忽略或持久化白名单规则 |
+| GET | `/api/system/storage` | 获取分区零 I/O 水位与各服务目录物理块占用、Top 3 子目录、配额状态 |
+| POST | `/api/system/storage/refresh` | 立即刷新指定服务或全部服务的目录空间快照 |
 
 ---
 
@@ -434,4 +447,4 @@ curl -X POST "$API/services/demo-app/restart"
 curl -o demo-app.tar.gz "$API/services/demo-app/export?profile=migrate"
 ```
 
-> **认证模式**：默认 `local_skip`（局域网免认证）；如设为 `always_token`，所有非 GET 请求需带 `Authorization: Bearer <token>` 头。
+> **认证模式**：默认 `local_skip`（局域网免认证）；如设为 `always_token`，除 `/api/health` 与 `/api/auth/verify` 外的所有 API 请求均需携带 `Authorization: Bearer <token>` 头。

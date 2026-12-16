@@ -77,7 +77,7 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 > - `actions[].button_style` 可选，默认继承 `ui.button_style` 的值；空字符串允许（默认值填充前）。
 > - `actions[].icon` 字段**在代码中不存在**（YAML 写入会被静默忽略）。如需为单个 action 配置不同图标，请在 `ui.icon` 中设置扩展级图标。
 
-> **`actions[].operations` 字段（已实现，节点 07/08）**：可选字符串数组，操作 ID 匹配 `^[a-z][a-z0-9-]*$`；同一扩展内（action 集合展平后）重复 ID 为配置错误（`extension_validate.go` 校验）；**全局扩展** action 的 operations 注册操作按钮（进入操作中心"操作"页）；**服务扩展** action 的 operations 绑定响应指定操作（不生成按钮，仅在操作的服务阶段按所属服务执行一次）。不同全局扩展注册同 ID 时合并取"稳定排序第一项"并 warning（`operation_registry.go`）。运行详情见 `references/05_env_spec.md` §4 与示例 `examples/11-operation-global-ext/`、`examples/12-operation-responder-ext/`。
+> **`actions[].operations` 字段**：可选字符串数组，操作 ID 匹配 `^[a-z][a-z0-9-]*$`；同一扩展内（action 集合展平后）重复 ID 为配置错误（`extension_validate.go` 校验）；**全局扩展** action 的 operations 注册操作按钮（进入操作中心"操作"页）；**服务扩展** action 的 operations 绑定响应指定操作（不生成按钮，仅在操作的服务阶段按所属服务执行一次）。不同全局扩展注册同 ID 时合并取"稳定排序第一项"并 warning（`operation_registry.go`）。运行详情见 `references/05_env_spec.md` §4 与示例 `examples/11-operation-global-ext/`、`examples/12-operation-responder-ext/`。
 
 > **身份配置说明**（§2.2.13）：
 > - **User 模式**（`run_as`）：通过用户名查找，值为 `root` / `<用户名>` / 空。
