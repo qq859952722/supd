@@ -1,0 +1,213 @@
+name: 虚拟系统 RootFS 独立 Release
+
+# 独立于 supd 二进制的虚拟系统根文件系统打包与发布工作流。
+# 触发方式：
+#   1. 推送 rootfs-vX.Y.Z 标签（例如：git tag rootfs-v1.0.0 && git push origin rootfs-v1.0.0）
+#   2. GitHub Actions 页面手动触发（Run workflow），可指定 release tag 与打包变体
+on:
+  push:
+    tags:
+      - "rootfs-v[0-9]+.[0-9]+.[0-9]+"
+      - "rootfs-v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release 标签名（如 rootfs-v1.0.0）"
+        required: true
+        default: "rootfs-v1.0.0"
+      variants:
+        description: "构建变体"
+        required: false
+        type: choice
+        options:
+          - all
+          - debian-mini
+          - wolfi
+        default: "all"
+
+jobs:
+  meta:
+    name: "解析 RootFS 发布元数据"
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.parse.outputs.tag }}
+      is_prerelease: ${{ steps.parse.outputs.is_prerelease }}
+      build_debian_mini: ${{ steps.parse.outputs.build_debian_mini }}
+      build_wolfi: ${{ steps.parse.outputs.build_wolfi }}
+
+    steps:
+      - name: 解析触发参数
+        id: parse
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            VARIANTS="${{ inputs.variants }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VARIANTS="all"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          case "${TAG#rootfs-}" in
+            *-*) echo "is_prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "is_prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+          case "${VARIANTS}" in
+            all)
+              echo "build_debian_mini=true" >> "$GITHUB_OUTPUT"
+              echo "build_wolfi=true" >> "$GITHUB_OUTPUT"
+              ;;
+            debian-mini)
+              echo "build_debian_mini=true" >> "$GITHUB_OUTPUT"
+              echo "build_wolfi=false" >> "$GITHUB_OUTPUT"
+              ;;
+            wolfi)
+              echo "build_debian_mini=false" >> "$GITHUB_OUTPUT"
+              echo "build_wolfi=true" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+  build-debian-mini:
+    name: "构建 Debian 12 Slim Mini (${{ matrix.arch }})"
+    if: needs.meta.outputs.build_debian_mini == 'true'
+    needs: [meta]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 构建 Debian 12 Slim Mini (.tar.gz 与 .tar.xz)
+        run: |
+          chmod +x scripts/build-debian-slim-rootfs.sh
+          ./scripts/build-debian-slim-rootfs.sh \
+            "dist/supd-rootfs-debian12-slim-mini-${{ matrix.arch }}.tar.gz" \
+            "${{ matrix.arch }}" mini
+          ./scripts/build-debian-slim-rootfs.sh \
+            "dist/supd-rootfs-debian12-slim-mini-${{ matrix.arch }}.tar.xz" \
+            "${{ matrix.arch }}" mini
+
+      - name: 上传 Debian Slim Mini 产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: rootfs-debian-mini-${{ matrix.arch }}
+          path: dist/supd-rootfs-debian12-slim-mini-${{ matrix.arch }}.tar.*
+          retention-days: 1
+
+  build-wolfi:
+    name: "构建 Wolfi glibc 极简 (${{ matrix.arch }})"
+    if: needs.meta.outputs.build_wolfi == 'true'
+    needs: [meta]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 构建 Wolfi glibc RootFS (.tar.gz 与 .tar.xz)
+        run: |
+          chmod +x scripts/build-wolfi-rootfs.sh
+          ./scripts/build-wolfi-rootfs.sh \
+            "dist/supd-rootfs-wolfi-glibc-${{ matrix.arch }}.tar.gz" \
+            "${{ matrix.arch }}"
+          ./scripts/build-wolfi-rootfs.sh \
+            "dist/supd-rootfs-wolfi-glibc-${{ matrix.arch }}.tar.xz" \
+            "${{ matrix.arch }}"
+
+      - name: 上传 Wolfi 产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: rootfs-wolfi-${{ matrix.arch }}
+          path: dist/supd-rootfs-wolfi-glibc-${{ matrix.arch }}.tar.*
+          retention-days: 1
+
+  release:
+    name: "发布虚拟系统 RootFS Release"
+    if: always() && needs.meta.result == 'success' && (needs.build-debian-mini.result == 'success' || needs.build-debian-mini.result == 'skipped') && (needs.build-wolfi.result == 'success' || needs.build-wolfi.result == 'skipped')
+    needs: [meta, build-debian-mini, build-wolfi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 下载所有 RootFS 产物
+        uses: actions/download-artifact@v8
+        with:
+          path: ./rootfs-assets
+          pattern: rootfs-*
+          merge-multiple: true
+
+      - name: 生成校验和与大小清单
+        id: stats
+        run: |
+          cd rootfs-assets
+          sha256sum *.tar.* > checksums.txt
+          ls -lh
+          cat checksums.txt
+
+      - name: 生成 Release Notes
+        run: |
+          {
+            echo "## 虚拟系统 RootFS（独立发布）"
+            echo ""
+            echo "本 Release 仅包含供 \`supd\` 虚拟系统功能（\`systems/\`）使用的预置根文件系统，独立于 \`supd\` 二进制版本发布。"
+            echo ""
+            echo "### 规格对比"
+            echo ""
+            echo "| 发行版 | C 库 | 包管理 | 预装基础工具 | 适用场景 |"
+            echo "|--------|------|--------|--------------|----------|"
+            echo "| **Debian 12 Slim (Mini)** | glibc | \`apt\`（预置清华 TUNA HTTPS 源） | \`ca-certificates\` \`curl\` \`xz-utils\` \`jq\` \`unzip\` \`procps\` + 底包自带 \`bash/tar/gzip/coreutils\` | 需要完整 Debian \`apt\` 生态、国内高速源、标准 glibc 兼容 |"
+            echo "| **Wolfi (glibc 极简)** | glibc | \`apk\`（海外官方源） | \`ca-certificates\` \`curl\` \`xz\` \`jq\` \`bash\` + BusyBox | 需要 glibc 兼容且追求极致最小体积 |"
+            echo ""
+            echo "### 产物文件与大小"
+            echo ""
+            echo "| 文件 | 大小 | 格式说明 |"
+            echo "|------|------|----------|"
+            for f in rootfs-assets/*.tar.*; do
+              name="$(basename "$f")"
+              size="$(du -h "$f" | cut -f1)"
+              case "$name" in
+                *.tar.xz) fmt="体积最小（需宿主机具备 \`xz\`）" ;;
+                *.tar.gz) fmt="通用格式（\`supd\` 内置 Go 解压，零外部依赖）" ;;
+              esac
+              echo "| \`${name}\` | ${size} | ${fmt} |"
+            done
+            echo ""
+            echo "### 导入方式"
+            echo ""
+            echo "- Web UI：「虚拟系统 → 创建虚拟系统 → 上传压缩包」"
+            echo "- CLI：\`supd sys import <名称> <rootfs压缩包>\`"
+          } > /tmp/rootfs-release-notes.md
+
+      - name: 创建或更新 GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: "supd Virtual System RootFS (${{ needs.meta.outputs.tag }})"
+          body_path: /tmp/rootfs-release-notes.md
+          prerelease: ${{ needs.meta.outputs.is_prerelease == 'true' }}
+          make_latest: false
+          draft: false
+          files: |
+            rootfs-assets/*.tar.*
+            rootfs-assets/checksums.txt
