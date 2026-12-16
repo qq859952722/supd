@@ -106,36 +106,47 @@ func BuildServiceProcessEnvWithSystem(baseDir, serviceName string, envFiles []st
 		}
 	}
 
-	// 无 env.yaml 层时直接返回 os.Environ()（保持原顺序，避免无谓的拷贝）
-	if len(layers) == 0 {
-		return env
-	}
-
 	// 合并 env.yaml 层，注入 enabled 变量
-	merged := config.MergeEnv(layers...)
-	injected := config.ToInjectEnv(merged)
-
-	if len(injected) == 0 {
-		return env
-	}
-
-	// 索引 os.Environ() 中已存在的 key（用于就地覆盖，保留原顺序）
-	existingIdx := make(map[string]int, len(env))
-	for i, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			existingIdx[k] = i
+	if len(layers) > 0 {
+		merged := config.MergeEnv(layers...)
+		injected := config.ToInjectEnv(merged)
+		if len(injected) > 0 {
+			existingIdx := make(map[string]int, len(env))
+			for i, kv := range env {
+				if k, _, ok := strings.Cut(kv, "="); ok {
+					existingIdx[k] = i
+				}
+			}
+			for k, v := range injected {
+				kv := k + "=" + v
+				if i, ok := existingIdx[k]; ok {
+					env[i] = kv
+				} else {
+					env = append(env, kv)
+				}
+			}
 		}
 	}
 
-	// env.yaml 注入的变量覆盖同名既有变量；新变量追加到末尾
-	for k, v := range injected {
-		kv := k + "=" + v
-		if i, ok := existingIdx[k]; ok {
-			env[i] = kv
-		} else {
-			env = append(env, kv)
-		}
+	// 注入只读血缘溯源环境变量（供容器孤儿治理器与资源引擎精确归因）
+	if serviceName != "" {
+		env = setOrAppendEnv(env, "SUPD_ORIGIN", "service:"+serviceName)
+	}
+	if sysCfg != nil && sysCfg.Name != "" {
+		env = setOrAppendEnv(env, "SUPD_VIRTUAL_SYSTEM", sysCfg.Name)
 	}
 
 	return env
+}
+
+func setOrAppendEnv(env []string, key, val string) []string {
+	prefix := key + "="
+	kv := prefix + val
+	for i, existing := range env {
+		if strings.HasPrefix(existing, prefix) {
+			env[i] = kv
+			return env
+		}
+	}
+	return append(env, kv)
 }

@@ -15,6 +15,7 @@ import { t } from '@/lib/i18n'
 import { Save, Plus, Trash2, Info, AlertTriangle, Upload, Loader2, RefreshCw } from 'lucide-react'
 import { useState, useEffect, useRef } from 'react'
 import { getErrorMessage } from '@/lib/error-utils'
+import type { OrphanGuardConfig, StorageGuardConfig } from '@/types/guard'
 
 interface RestartDefaults {
   policy: string
@@ -45,6 +46,8 @@ interface SettingsData {
   run_history_retention_seconds: number
   file_history_versions: number
   max_upload_size_mb: number
+  orphan_guard?: OrphanGuardConfig
+  storage_guard?: StorageGuardConfig
   env_files?: string[]
   extension_dirs?: string[]
   defaults?: {
@@ -57,6 +60,8 @@ const sections = [
   { id: 'general', label: '基本设置' },
   { id: 'log', label: '日志设置' },
   { id: 'shutdown', label: '关闭与扩展' },
+  { id: 'orphan', label: '孤儿进程治理' },
+  { id: 'storage', label: '服务空间防爆盘' },
   { id: 'upload', label: '文件上传' },
   { id: 'restart', label: '默认重启策略' },
   { id: 'envfiles', label: '环境变量文件' },
@@ -701,6 +706,267 @@ export default function SettingsPage() {
         {/* 运行时配置 */}
         <div ref={(el) => { sectionRefs.current.runtime = el }} style={{ scrollMarginTop: '80px' }}>
           <RuntimeSettings />
+        </div>
+
+        {/* 孤儿进程治理（热生效，无需重启 supd） */}
+        <div id="orphan" ref={(el) => { sectionRefs.current.orphan = el }} style={{ scrollMarginTop: '80px' }}>
+          <Card>
+            <CardHeader>
+              <CardTitle>容器孤儿进程治理</CardTitle>
+              <CardDescription>
+                自动识别 Docker 容器环境并治理脱管孤儿进程（保存后立即热生效，无需重启 supd）
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">孤儿守护运行模式</label>
+                  <Select
+                    value={formState.orphan_guard?.mode ?? 'auto'}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), mode: e.target.value as OrphanGuardConfig['mode'] },
+                      }))
+                    }
+                    options={[
+                      { value: 'auto', label: 'auto — 容器环境自动启用（推荐）' },
+                      { value: 'enabled', label: 'enabled — 强制启用（Subreaper 模式）' },
+                      { value: 'disabled', label: 'disabled — 关闭孤儿守护' },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">周期自动清理策略</label>
+                  <Select
+                    value={formState.orphan_guard?.auto_action ?? 'reap_residual'}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), auto_action: e.target.value as OrphanGuardConfig['auto_action'] },
+                      }))
+                    }
+                    options={[
+                      { value: 'reap_residual', label: '自动清理已停服务/扩展残留（推荐默认）' },
+                      { value: 'observe', label: '仅监控与通知告警（手动清理）' },
+                      { value: 'reap_all', label: '严格全量自动清理（含运行期脱管）' },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">巡检频率（秒，0 = 智能自适应 60s/10s + 事件快扫）</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={3600}
+                    value={formState.orphan_guard?.scan_interval_seconds ?? 0}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), scan_interval_seconds: Number(e.target.value) || 0 },
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">自动清理前宽限观察期（秒）</label>
+                  <Input
+                    type="number"
+                    min={5}
+                    max={3600}
+                    value={formState.orphan_guard?.grace_period_seconds ?? 30}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), grace_period_seconds: Number(e.target.value) || 30 },
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">单孤儿树内存熔断上限（MB，0 = 不限）</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={formState.orphan_guard?.max_memory_mb ?? 0}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_memory_mb: Number(e.target.value) || 0 },
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">孤儿最大存活熔断（分钟，0 = 不限）</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={formState.orphan_guard?.max_lifetime_minutes ?? 0}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_lifetime_minutes: Number(e.target.value) || 0 },
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-6 pt-1">
+                <label className="flex items-center gap-2 text-sm text-[var(--color-text-primary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formState.orphan_guard?.cleanup_on_service_stop ?? true}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), cleanup_on_service_stop: e.target.checked },
+                      }))
+                    }
+                  />
+                  服务停止/重启时自动连带清扫其脱管孤儿
+                </label>
+                <label className="flex items-center gap-2 text-sm text-[var(--color-text-primary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formState.orphan_guard?.notify_on_action ?? true}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), notify_on_action: e.target.checked },
+                      }))
+                    }
+                  />
+                  检出或自动清理孤儿时写入通知中心
+                </label>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">
+                  命令白名单（逗号分隔，支持通配符，如 dbus-daemon, gpg-agent）
+                </label>
+                <Input
+                  value={(formState.orphan_guard?.ignore_commands ?? []).join(', ')}
+                  onChange={(e) =>
+                    setFormState((prev) => ({
+                      ...prev,
+                      orphan_guard: {
+                        ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)),
+                        ignore_commands: e.target.value
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      },
+                    }))
+                  }
+                  placeholder="dbus-daemon, gpg-agent"
+                />
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* 服务空间防爆盘（独立卡片，与孤儿进程解耦，热生效） */}
+        <div id="storage" ref={(el) => { sectionRefs.current.storage = el }} style={{ scrollMarginTop: '80px' }}>
+          <Card>
+            <CardHeader>
+              <CardTitle>服务空间防爆盘</CardTitle>
+              <CardDescription>
+                零磁盘唤醒机制：通过纯内存 Statfs 与 /proc/pid/io 写入增量感知空间变化，仅对活跃大写入服务触发有界目录扫描（保存后立即热生效）
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-medium text-[var(--color-text-primary)]">启用低唤醒服务目录空间监控</span>
+                <label className="flex items-center gap-2 text-xs text-[var(--color-text-secondary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formState.storage_guard?.enabled ?? true}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), enabled: e.target.checked },
+                      }))
+                    }
+                  />
+                  启用空间防爆盘监测
+                </label>
+              </div>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">分区预警 / 紧急水位 (%)</label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      min={50}
+                      max={98}
+                      value={formState.storage_guard?.disk_warn_percent ?? 85}
+                      onChange={(e) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), disk_warn_percent: Number(e.target.value) || 85 },
+                        }))
+                      }
+                    />
+                    <Input
+                      type="number"
+                      min={51}
+                      max={99}
+                      value={formState.storage_guard?.disk_critical_percent ?? 95}
+                      onChange={(e) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), disk_critical_percent: Number(e.target.value) || 95 },
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">写增量触发阈值 (MB) / 冷却 (分钟)</label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      min={10}
+                      value={formState.storage_guard?.write_trigger_mb ?? 100}
+                      onChange={(e) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), write_trigger_mb: Number(e.target.value) || 100 },
+                        }))
+                      }
+                    />
+                    <Input
+                      type="number"
+                      min={1}
+                      value={formState.storage_guard?.min_rescan_minutes ?? 15}
+                      onChange={(e) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), min_rescan_minutes: Number(e.target.value) || 15 },
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">全局默认单服务配额 (MB，0 = 不限)</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={formState.storage_guard?.default_service_quota_mb ?? 0}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), default_service_quota_mb: Number(e.target.value) || 0 },
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
         </div>
 
         {/* 关于 — REQ-2.9.10 */}

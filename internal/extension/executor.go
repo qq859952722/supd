@@ -165,10 +165,12 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 	} else {
 		baseEnv = os.Environ()
 	}
-	envSlice := make([]string, 0, len(baseEnv)+len(mergedEnv)+len(supdEnv))
+	envSlice := make([]string, 0, len(baseEnv)+len(mergedEnv)+len(supdEnv)+1)
 	envSlice = append(envSlice, baseEnv...)
 	envSlice = append(envSlice, mergedEnv...)
 	envSlice = append(envSlice, supdEnv...)
+	// 注入只读血缘来源标记（覆盖继承自服务的 SUPD_ORIGIN，防止扩展脱管孤儿被误归因给服务）
+	envSlice = append(envSlice, "SUPD_ORIGIN=extension:"+meta.Name)
 
 	// 工作目录与 entry 路径解析
 	workDir := e.baseDir
@@ -258,6 +260,7 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		if sysCfg != nil {
 			spec.ReadOnlyRoot = sysCfg.ReadOnly
 			spec.InheritHostNetFiles = sysCfg.EffectiveInheritHostNetFiles()
+			spec.TmpfsSizeMB = sysCfg.EffectiveTmpfsSizeMB()
 		}
 
 		// 延迟降权：优先使用扩展自身身份，服务级扩展为空时继承服务身份
@@ -669,9 +672,19 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		// 先读取 ::result:: 协议输出，优先以协议为准（§2.2.10）
 	}
 
-	// 等待 stdout/stderr goroutine 完成
-	<-stdoutDone
-	<-stderrDone
+	// 等待 stdout/stderr goroutine 完成（给予 250ms 缓冲排水期；若脱管孤儿继承了管道写端导致
+	// 永远无 EOF，则主动关闭读端释放读取协程，防止扩展永久死锁）。
+	drainPipesWithTimeout := func(done <-chan struct{}) {
+		select {
+		case <-done:
+			return
+		case <-time.After(250 * time.Millisecond):
+			process.ClosePipes()
+			<-done
+		}
+	}
+	drainPipesWithTimeout(stdoutDone)
+	drainPipesWithTimeout(stderrDone)
 
 	// 从 protocolCh 读取所有更新，在主 goroutine 中安全写入 result
 	hasResultProtocol := false

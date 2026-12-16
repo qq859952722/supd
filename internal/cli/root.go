@@ -76,6 +76,7 @@ func init() {
 	rootCmd.AddCommand(reloadCmd)
 	rootCmd.AddCommand(runtimesCmd)
 	rootCmd.AddCommand(sysCmd)
+	rootCmd.AddCommand(orphansCmd)
 	rootCmd.AddCommand(validateCmd)
 
 	// P-01-05: 设置 flag 错误处理函数为中文，递归应用到所有子命令

@@ -2,7 +2,7 @@
 
 > 跨会话上下文传递。Agent 新会话启动时首先阅读本文件（主索引）+ `blockers.md`。
 > 历史日志已压缩归档至 `archive/notes-20260721-20260901-source.md`（**仅保留 supd 仓库源码/文档调整**；对 188/190 服务器的远程运维操作不记录于开发日志）。
-> 业务规则唯一权威来源：`docs/需求规格说明_v1.6.md`。偏差台账见 `deviations.md`，阻断见 `blockers.md`。核心机制备忘见 `notes/core-mechanisms.md`。
+> 业务规则唯一权威来源：`docs/需求规格说明_v1.7.md`。偏差台账见 `deviations.md`，阻断见 `blockers.md`。核心机制备忘见 `notes/core-mechanisms.md`。
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.2.2（18 类 100 项双引擎全面审计全量整改与 CLI/管道/并发加固；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.3.1（容器孤儿进程治理、多进程 PSS 资源统计重构、零唤醒目录防爆盘、服务表单控件补齐与规格 v1.7 对齐；版本升级见 `version-upgrade-guide.md`）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -99,10 +99,22 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-13 | 虚拟系统与虚拟路径隔离 | 评估并全量实施虚拟系统（`systems/`）与服务虚拟路径（`mounts`）Mount Namespace 隔离方案：新增 `nsenter`/`launcher`/`CommandArgs`/`MountSpec`/`SystemConfig`、扩展继承与 `SUPD_SERVICE_DIR` 重写、watcher 跳过 `rootfs/`、文件白名单边界、`/api/systems` 与 `supd sys` CLI、前端设置页与服务表单隔离区块；全量单测、真实 Linux `CLONE_NEWNS`+`pivot_root` 集成测试与实机 `supd` 运行态 E2E 全部 PASS | [notes/2026-12-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-13.md) |
 | 12-14 | 双引擎全面审计、三轮整改与 v0.2.1 发布 | 升级 `tmp/audit_plan.md` 至 v3.0（18 类 100 项），完成三轮深度审计与全量 P0/P1/P2 修复（含 Token 轮换 `/api/auth/verify` 动态同步、`applyDebounce` 策略切换防 nil panic、PID 1 全局受管 PID 防抢收扩展、`Server.UpdateConfig` 统一刷新、热重载并发竞态消除与前端路由懒加载 0 warning）；全量 16 包 `-race`/隔离 3/3/前端 60/60/Skill 12 示例/实机动态 E2E 全绿；清理审计过程文件并发布 `v0.2.1` | [notes/2026-12-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-14.md) |
 | 12-16 | 全面只读审计、全量整改与 v0.2.2 升级 | 按 `tmp/audit_plan.md` 执行 18 类 100 项只读审计（检出 2🔴/18🟠/54🟡/20🔵），逐项核实并全量修复：共享 `DiscoveryResult.Systems` 跨锁竞态、`os.Pipe()` 消除 `cmd.Wait()` 管道竞态、CLI（`import`/`status`/`runtimes`/`root`/`token`）全链路修复、`CronScheduler` 多服务隔离、`PUT /api/services` 校验、前端暗色主题与 `?service=` 路由、`staticcheck` 38→0 警告、CI/Skill 同步；全量 `-race`/静态审计/动态 E2E 全绿并升级至 `v0.2.2` | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
+| 12-16 | 容器孤儿治理、多进程 PSS 与目录防爆盘（v0.3.0） | 新增 `internal/guard`（容器自动识别、`docker exec` 豁免、事件+自适应巡检、Mount NS+`SUPD_ORIGIN` 溯源、默认 `reap_residual` 自动清理与停服连带清扫）、单遍 `/proc` PSS 资源统计重构、零唤醒目录防爆盘（`Statfs`+`/proc/io`+`Blocks*512`+已删句柄检测）；修复 `os.Pipe` 孤儿死锁与 `tmpfs` 512MB 上限；新增 `/orphans` 一级页与 `supd orphans` CLI；16 包 `-race`/静态审计/前端 60 测/实机 E2E 全绿并升级至 `v0.3.0` | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
+| 12-16 | 需求规格说明书升级至 v1.7（正文整合与去补丁化） | 将 `需求规格说明_v1.6.md` 升级整合为 `需求规格说明_v1.7.md` 并删除旧版：合并操作/通知中心、虚拟系统、v0.3.0 孤儿/存储守护等补丁内容至正文（新增 §2.17），修正 `auth_*` 热重载、10 Tab、104 API、CLI、技术栈与 16 个 `internal/` 目录冲突，删除补丁附录减少上下文占用，同步更新 `AGENTS.md`/`README.md`/`init.go` 等引用 | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-16：18 类 100 项全面审计、全量整改与 v0.2.2 升级）
+## 七、最近会话重点（2026-12-16：需求规格说明书升级至 v1.7）
+
+- **规格重构与正文整合**：将 `docs/需求规格说明_v1.6.md` 升级为 `docs/需求规格说明_v1.7.md` 并移除旧版，把散落的补丁标签（`v1.6 新增`/`D1~D10`/`7→8 Tab`）与文末补丁附录（决策备忘、修订记录、v0.3.0 增量附录、实现优先级）全部清理或合并入正文，在补全内容的同时精简篇幅减少上下文占用。
+- **代码对齐修复与表单补齐**：修正 `auth_mode`/`auth_token`/`local_networks` 为立即生效、WebUI 统一为 10 Tab（含 `/orphans`）、API 端点清单对齐 104 个端点与 PSS/护卫响应结构、CLI 移除不存在的 `--daemon`/`--systemd`/`reload --service` 并补入 `supd orphans` 与 `--reveal`/`--description`、清理 §2.9.12 `shadcn/ui` 残留、技术栈与 16 个 `internal/` 包与 `go.mod` 完全一致；同时在前后端（`internal/api/service_handler.go`、`ServiceForm.tsx`、`Services.tsx`、`ServiceDetail.tsx`）补齐 `max_dir_size_mb`/`on_disk_exceeded`/`orphan_policy` 可视化表单控件与接口透传；在 `/mnt/inas/dev/toolchain` 统一通过 `mise` 安装 Go `1.25.14` 工具链并完成全量构建与 `-race` 测试。详情见 [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md)。
+
+### 更早会话重点（2026-12-16：容器孤儿进程治理、多进程 PSS 资源重构与低唤醒目录防爆盘 v0.3.0）
+
+- **功能落地与存量加固**：新增 `internal/guard/`（`env_detect.go`/`proc_snapshot.go`/`orphan_guard.go`/`storage_guard.go`），实现多信号容器自动探测、事件驱动+60s/10s 自适应巡检、Mount NS Inode + `SUPD_ORIGIN` 血缘溯源、默认 `reap_residual` 自动清理 + `cleanup_on_service_stop` 连带清扫 + 关机收尾清扫、单遍 `/proc` 多进程整树 `smaps_rollup` PSS 物理内存统计与 Cgroup 限额视图、零空转唤醒目录空间防爆盘（`Statfs` + `/proc/io` 写触发 + `Blocks*512` 有界单飞扫描 + `Deleted-but-Open` 句柄泄露检测）；修复 `os.Pipe` 孤儿继承致扩展死锁与 `ServiceLogger` 泄漏、`readiness_script`/`rootfs` `managedPID` 补全、虚拟系统 `/tmp` `tmpfs_size_mb` 默认 512MB 防 OOM、Subreaper 与 `RLIMIT_NOFILE` 前置至 `bootstrap.Run` 前；新增 6 个 API、顶层 `/orphans`「进程治理」页与 `supd orphans` CLI。
+- **验收与升级**：`go vet ./...`（0 警告）、`staticcheck ./...`（0 警告）、全量 16/16 Go 包 `go test -race ./... -count=1` 全绿（0 竞态）、`cd web && npx tsc --noEmit --strict && pnpm build && pnpm test`（60/60 PASS，0 warning）、`validate_dev.py` 12 示例 0 错误 0 警告、实机 `supd 0.3.0` 动态 E2E 全绿；升级至 **`v0.3.0`**。详情见 [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md)。
+
+### 更早会话重点（2026-12-16：18 类 100 项全面审计、全量整改与 v0.2.2 升级）
 
 - **全量整改**：核实并修复本次审计发现的全部 🔴/🟠 及排期建议项——共享 `DiscoveryResult.Systems` 跨锁 Data Race（新增 `SystemsSnapshot`/`SetSystems`）、`StartProcess`/`StartIsolatedProcess` 改用显式 `os.Pipe()` 彻底解决 `cmd.Wait()` 提前关闭管道致短脚本输出丢失与 `-race` 偶发失败、CLI 全链路修复（`supd import` 改 `multipart/form-data`、`supd status` 读 `status` 并输出详情、`supd runtimes` 改用 `/api/settings/runtimes`、`getAPIClient` 读取 `config.yaml`、`token.go` 改 YAML 解析）、`CronScheduler`/`CronTrigger` 多服务作用域隔离与 `getEventPublisher()` 持锁读、`bootstrap` 就绪器失败杀进程组、`PUT /api/services/{name}` 补 `ValidateService`、`GET /api/extensions/{name}?service=` 消除同名串线、`N-03-01` 无效 `meta.yaml` 返 400、`/proc` 采集去 200ms 阻塞与 goroutine 膨胀、挂载 symlink 与 rootfs `os-release` 越界防护、清理 `init_examples.go` 死代码使 `staticcheck` 38→0 警告、前端 `@custom-variant dark` + WCAG 对比度 + `BottomDrawer`/过时重启提示修复、CI/Release 与 Skill 文档同步。
 - **验收与升级**：`go vet ./...`（0 警告）、`staticcheck ./...`（0 警告）、`cd web && pnpm build && pnpm test && npx tsc --noEmit --strict`（60/60 PASS、0 warning）、`go build -o supd ./cmd/supd/`、全量 15 个 Go 包 `go test -race -count=1` 全绿、`validate_dev.py` 12 示例 0 错误 0 警告、实机动态 E2E 全绿；升级至 **`v0.2.2`**。详情见 [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md)。

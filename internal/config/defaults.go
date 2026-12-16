@@ -78,6 +78,51 @@ func SetDefaults(cfg *Config) {
 		s.MaxUploadSizeMB = 100
 	}
 
+	// 容器孤儿进程治理默认值（规格 v1.7）
+	og := &s.OrphanGuard
+	if og.Mode == "" {
+		og.Mode = "auto"
+	}
+	if og.ConfirmSeconds == 0 {
+		og.ConfirmSeconds = 3
+	}
+	if og.CleanupOnServiceStop == nil {
+		t := true
+		og.CleanupOnServiceStop = &t
+	}
+	if og.AutoAction == "" {
+		og.AutoAction = "reap_residual"
+	}
+	if og.GracePeriodSeconds == 0 {
+		og.GracePeriodSeconds = 30
+	}
+	if og.KillTimeoutSeconds == 0 {
+		og.KillTimeoutSeconds = 5
+	}
+	if og.NotifyOnAction == nil {
+		t := true
+		og.NotifyOnAction = &t
+	}
+
+	// 低唤醒目录空间防爆盘默认值（规格 v1.7）
+	sg := &s.StorageGuard
+	if sg.Enabled == nil {
+		t := true
+		sg.Enabled = &t
+	}
+	if sg.DiskWarnPercent == 0 {
+		sg.DiskWarnPercent = 85
+	}
+	if sg.DiskCriticalPercent == 0 {
+		sg.DiskCriticalPercent = 95
+	}
+	if sg.WriteTriggerMB == 0 {
+		sg.WriteTriggerMB = 100
+	}
+	if sg.MinRescanMinutes == 0 {
+		sg.MinRescanMinutes = 15
+	}
+
 	// 默认env文件
 	if len(cfg.EnvFiles) == 0 {
 		cfg.EnvFiles = []string{"env/00-base.yaml"}

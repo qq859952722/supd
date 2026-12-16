@@ -116,6 +116,17 @@ func (pm *ProcessManager) List() []string {
 	return names
 }
 
+// Snapshot 返回当前所有已注册服务进程的只读浅拷贝，供进程快照与孤儿治理器无锁遍历。
+func (pm *ProcessManager) Snapshot() map[string]*Process {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	out := make(map[string]*Process, len(pm.procs))
+	for k, v := range pm.procs {
+		out[k] = v
+	}
+	return out
+}
+
 // ListRunning 返回所有已注册且进程仍在运行的服务名
 // REQ-F-032: 用于关机时确定需要停止哪些服务
 // 在 ProcessManager 架构中，进程停止后会被 Unregister，

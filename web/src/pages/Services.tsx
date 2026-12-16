@@ -15,7 +15,8 @@ import { Input } from '@/components/ui/Input'
 import { Badge } from '@/components/ui/Badge'
 import { Select } from '@/components/ui/Select'
 import { Dialog, DialogTrigger, DialogContent, DialogHeader, DialogTitle, DialogFooter, useDialog } from '@/components/ui/Dialog'
-import { Play, Square, LayoutGrid, List, Filter, Plus, Upload, AlertTriangle, CheckCircle, Loader2 } from 'lucide-react'
+import { Play, Square, LayoutGrid, List, Filter, Plus, Upload, AlertTriangle, CheckCircle, Loader2, HardDrive, RefreshCw } from 'lucide-react'
+import type { StorageOverviewResponse } from '@/types/guard'
 import { toast } from '@/components/ui/Toast'
 import { SkeletonTable } from '@/components/ui/Skeleton'
 import { getErrorMessage } from '@/lib/error-utils'
@@ -74,6 +75,23 @@ export function Services() {
   })
 
   const services = data?.services ?? []
+
+  // 低唤醒目录空间状态（纯内存缓存查询，绝不触发磁盘遍历）
+  const { data: storageData } = useQuery({
+    queryKey: ['system-storage'],
+    queryFn: () => apiGet<StorageOverviewResponse>('/api/system/storage', undefined, true),
+    refetchInterval: 30_000,
+  })
+
+  const refreshAllStorageMutation = useMutation({
+    mutationFn: () => apiPost('/api/system/storage/refresh', {}, true),
+    onSuccess: () => {
+      toast.success('已刷新全部服务目录空间占用')
+      queryClient.invalidateQueries({ queryKey: ['services-list'] })
+      queryClient.invalidateQueries({ queryKey: ['system-storage'] })
+    },
+    onError: (err: unknown) => toast.error(getErrorMessage(err, '刷新目录空间失败')),
+  })
 
   // 收集所有tag
   const allTags = useMemo(() => {
@@ -152,6 +170,9 @@ export function Services() {
         groups: config.groups?.length ? config.groups : undefined,
         depends_on: config.depends_on?.length ? config.depends_on : undefined,
         tags: config.tags?.length ? config.tags : undefined,
+        max_dir_size_mb: config.max_dir_size_mb,
+        on_disk_exceeded: config.on_disk_exceeded || undefined,
+        orphan_policy: config.orphan_policy || undefined,
         autostart: config.autostart,
         readiness: config.readiness,
         restart: config.restart,
@@ -291,6 +312,16 @@ export function Services() {
           导入服务
         </Button>
         <Button
+          variant="default"
+          size="sm"
+          onClick={() => refreshAllStorageMutation.mutate()}
+          disabled={refreshAllStorageMutation.isPending}
+          title="手动扫描各服务目录真实占盘（平时采用零唤醒机制，不主动读盘）"
+        >
+          {refreshAllStorageMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+          刷新空间
+        </Button>
+        <Button
           variant="primary"
           size="sm"
           onClick={() => startAllMutation.mutate()}
@@ -315,6 +346,22 @@ export function Services() {
         <div className="flex items-center gap-2 rounded-md border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-3 py-2 text-sm text-[var(--color-text-error)]">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>服务列表加载失败，将在稍后自动重试。</span>
+        </div>
+      )}
+
+      {/* 分区空间水位预警（仅在分区达到 warning/critical 水位时展示，平时零噪音） */}
+      {storageData?.partition && storageData.partition.level !== 'ok' && (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-300">
+          <div className="flex items-center gap-2">
+            <HardDrive className="h-4 w-4 shrink-0" />
+            <span>
+              工作目录分区空间紧张：已用 <strong>{storageData.partition.used_percent.toFixed(1)}%</strong>（剩余{' '}
+              {(storageData.partition.free_mb / 1024).toFixed(2)} GB），请检查下方大占用服务目录。
+            </span>
+          </div>
+          <Button variant="default" size="sm" onClick={() => refreshAllStorageMutation.mutate()} disabled={refreshAllStorageMutation.isPending}>
+            刷新目录占用
+          </Button>
         </div>
       )}
 

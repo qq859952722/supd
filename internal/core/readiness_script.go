@@ -64,7 +64,7 @@ func (s *scriptChecker) Check(ctx context.Context) error {
 			return err
 		}
 		defer cleanup()
-		return cmd.Run()
+		return RunManagedCommand(cmd)
 	}
 	cmd := exec.CommandContext(ctx, s.check[0], s.check[1:]...)
 	// A-11-002 修复：设置独立进程组，超时取消时清理整个子进程组防止孙进程泄漏
@@ -83,7 +83,7 @@ func (s *scriptChecker) Check(ctx context.Context) error {
 	if len(s.env) > 0 {
 		cmd.Env = s.env
 	}
-	return cmd.Run()
+	return RunManagedCommand(cmd)
 }
 
 // Close script无需清理

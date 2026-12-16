@@ -171,7 +171,12 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 	if err := os.MkdirAll(tmpTarget, 01777); err != nil {
 		return fmt.Errorf("mkdir /tmp in rootfs: %w", err)
 	}
-	if err := unix.Mount("tmpfs", tmpTarget, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=1777"); err != nil {
+	tmpfsMB := spec.TmpfsSizeMB
+	if tmpfsMB <= 0 {
+		tmpfsMB = DefaultTmpfsSizeMB
+	}
+	tmpfsOpts := fmt.Sprintf("mode=1777,size=%dm", tmpfsMB)
+	if err := unix.Mount("tmpfs", tmpTarget, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, tmpfsOpts); err != nil {
 		return fmt.Errorf("mount tmpfs /tmp: %w", err)
 	}
 

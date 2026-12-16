@@ -17,6 +17,13 @@ interface SystemStatus {
   memory_mb?: number
   disk_total_mb?: number
   disk_used_mb?: number
+  host_mem_total_mb?: number
+  host_mem_used_mb?: number
+  container_mem_limit_mb?: number
+  container_mem_used_mb?: number
+  orphan_count?: number
+  orphan_mem_mb?: number
+  shm_low_warning?: boolean
 }
 
 // 定时任务条目（GET /api/cron 返回，与 CronTasks.tsx 一致）
@@ -119,7 +126,7 @@ export function SystemResourcesPanel() {
             <div className="text-xs text-[var(--color-text-tertiary)]">supd 进程</div>
           </div>
 
-          {/* 内存 — supd 进程 RSS 内存 */}
+          {/* 内存 — 容器/系统内存与服务 PSS 总览 */}
           <div className="space-y-2">
             <div className="flex items-center gap-2 text-sm">
               <MemoryStick className="h-4 w-4 text-[var(--color-text-success)]" />
@@ -132,7 +139,22 @@ export function SystemResourcesPanel() {
                 {data?.memory_mb != null ? formatMB(data.memory_mb) : '暂不可用'}
               </div>
             )}
-            <div className="text-xs text-[var(--color-text-tertiary)]">supd 进程 RSS</div>
+            {(data?.container_mem_limit_mb || data?.host_mem_total_mb) ? (
+              <>
+                <ProgressBar
+                  value={
+                    ((serviceMemoryTotal + (data.orphan_mem_mb ?? 0) + (data.memory_mb ?? 0)) /
+                      (data.container_mem_limit_mb || data.host_mem_total_mb || 1)) * 100
+                  }
+                  color="bg-[var(--color-text-success)]"
+                />
+                <div className="text-xs text-[var(--color-text-tertiary)]">
+                  supd {formatMB(data.memory_mb ?? 0)} / {data.container_mem_limit_mb ? `容器限额 ${formatMB(data.container_mem_limit_mb)}` : `系统 ${formatMB(data.host_mem_total_mb ?? 0)}`}
+                </div>
+              </>
+            ) : (
+              <div className="text-xs text-[var(--color-text-tertiary)]">supd 进程 RSS</div>
+            )}
           </div>
 
           {/* 磁盘 — 工作目录所在分区占用 */}
@@ -214,7 +236,9 @@ export function SystemResourcesPanel() {
                   {services.length > 0 ? formatMB(serviceMemoryTotal) : '-'}
                 </div>
               )}
-              <div className="text-xs text-[var(--color-text-tertiary)]">所有服务进程求和</div>
+              <div className="text-xs text-[var(--color-text-tertiary)]">
+                多进程整树物理分摊 (PSS){(data?.orphan_mem_mb ?? 0) > 0 ? ` · 游离孤儿 ${formatMB(data!.orphan_mem_mb!)}` : ''}
+              </div>
             </div>
 
             {/* 正在运行服务 */}

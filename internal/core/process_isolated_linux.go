@@ -74,6 +74,7 @@ func StartIsolatedProcess(name string, spec nsenter.IsolationSpec, extraFiles ..
 		displayCommand: displayCmd,
 		pid:            cmd.Process.Pid,
 		pgid:           cmd.Process.Pid,
+		mountNSInode:   readMountNSInode(cmd.Process.Pid),
 		startTime:      time.Now(),
 		done:           make(chan struct{}),
 		stdout:         stdoutR,

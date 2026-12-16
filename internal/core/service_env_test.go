@@ -53,10 +53,13 @@ func TestBuildServiceProcessEnv_NoEnvFiles(t *testing.T) {
 	// 不创建任何 env.yaml
 	env := BuildServiceProcessEnv(tmp, "svc1", nil)
 
-	// 应该等于 os.Environ()
+	// 应该等于 os.Environ() + SUPD_ORIGIN=service:svc1
 	osEnv := os.Environ()
-	if len(env) != len(osEnv) {
-		t.Errorf("len(env) = %d, want %d (os.Environ)", len(env), len(osEnv))
+	if len(env) != len(osEnv)+1 {
+		t.Errorf("len(env) = %d, want %d (os.Environ + SUPD_ORIGIN)", len(env), len(osEnv)+1)
+	}
+	if m := envToMap(env); m["SUPD_ORIGIN"] != "service:svc1" {
+		t.Errorf("SUPD_ORIGIN = %q, want service:svc1", m["SUPD_ORIGIN"])
 	}
 }
 
@@ -153,10 +156,13 @@ func TestBuildServiceProcessEnv_MissingFilesSkipped(t *testing.T) {
 	// 引用不存在的全局 env 文件 + 不存在的服务 env
 	env := BuildServiceProcessEnv(tmp, "nonexistent-svc", []string{"env/missing.yaml"})
 
-	// 应该等于 os.Environ()，不报错
+	// 应该等于 os.Environ() + SUPD_ORIGIN=service:nonexistent-svc，不报错
 	osEnv := os.Environ()
-	if len(env) != len(osEnv) {
-		t.Errorf("len(env) = %d, want %d (missing files should be silently skipped)", len(env), len(osEnv))
+	if len(env) != len(osEnv)+1 {
+		t.Errorf("len(env) = %d, want %d (missing files should be silently skipped)", len(env), len(osEnv)+1)
+	}
+	if m := envToMap(env); m["SUPD_ORIGIN"] != "service:nonexistent-svc" {
+		t.Errorf("SUPD_ORIGIN = %q, want service:nonexistent-svc", m["SUPD_ORIGIN"])
 	}
 }
 

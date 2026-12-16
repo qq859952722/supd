@@ -1,0 +1,152 @@
+package cli
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"text/tabwriter"
+
+	"github.com/spf13/cobra"
+
+	"github.com/supdorg/supd/internal/guard"
+)
+
+var (
+	orphansRefresh bool
+	orphansForce   bool
+	orphansAll     bool
+)
+
+var orphansCmd = &cobra.Command{
+	Use:   "orphans",
+	Short: "管理容器孤儿进程（list / kill / clean）",
+	Long:  "查看、溯源并清理 Docker 容器内脱离受管进程组的孤儿进程树。",
+	RunE:  runOrphansList,
+}
+
+var orphansListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "列出当前检测到的孤儿进程树",
+	Args:  exactArgs(0),
+	RunE:  runOrphansList,
+}
+
+var orphansKillCmd = &cobra.Command{
+	Use:   "kill <pid>",
+	Short: "终止指定 PID 对应的孤儿进程树",
+	Args:  exactArgs(1),
+	RunE:  runOrphansKill,
+}
+
+var orphansCleanCmd = &cobra.Command{
+	Use:   "clean",
+	Short: "批量清理孤儿进程（默认仅清理已停服务残留，加 --all 清理全部未豁免孤儿）",
+	Args:  exactArgs(0),
+	RunE:  runOrphansClean,
+}
+
+func init() {
+	orphansCmd.Flags().BoolVar(&orphansRefresh, "refresh", true, "强制触发一次即时扫描")
+	orphansListCmd.Flags().BoolVar(&orphansRefresh, "refresh", true, "强制触发一次即时扫描")
+	orphansKillCmd.Flags().BoolVarP(&orphansForce, "force", "f", false, "直接发送 SIGKILL 强制杀死")
+	orphansCleanCmd.Flags().BoolVar(&orphansAll, "all", false, "清理全部未豁免孤儿（含关联运行中服务的脱管进程）")
+	orphansCleanCmd.Flags().BoolVarP(&orphansForce, "force", "f", false, "直接发送 SIGKILL 强制杀死")
+
+	orphansCmd.AddCommand(orphansListCmd)
+	orphansCmd.AddCommand(orphansKillCmd)
+	orphansCmd.AddCommand(orphansCleanCmd)
+}
+
+func runOrphansList(cmd *cobra.Command, args []string) error {
+	client := getAPIClient()
+	path := "/api/system/orphans"
+	if orphansRefresh {
+		path += "?refresh=true"
+	}
+	var resp guard.OrphanOverviewResponse
+	if err := client.GetJSON(path, &resp); err != nil {
+		return fmt.Errorf("获取孤儿进程状态失败: %w", err)
+	}
+
+	status := "休眠"
+	if resp.Active {
+		status = fmt.Sprintf("运行中 (%s, %ds)", resp.AdaptiveStage, resp.CurrentIntervalSec)
+	}
+	fmt.Printf("环境: %s (PID=%d, PID1=%v) | 守护状态: %s | 策略: %s\n",
+		resp.Env.Runtime, resp.Env.PID, resp.Env.IsPID1, status, resp.Config.AutoAction)
+	if !resp.Active && resp.InactiveReason != "" {
+		fmt.Printf("说明: %s\n", resp.InactiveReason)
+	}
+	if len(resp.Orphans) == 0 {
+		fmt.Println("当前未检测到孤儿进程。")
+		return nil
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "PID\t子进程\t风险分类\t来源服务\t虚拟系统\t内存(MB)\t存活(s)\t命令")
+	for _, o := range resp.Orphans {
+		svc := o.OriginService
+		if svc == "" {
+			svc = "-"
+		}
+		sys := o.VirtualSystem
+		if sys == "" {
+			sys = "-"
+		}
+		risk := o.RiskCategory
+		if o.Ignored {
+			risk = "ignored(" + o.IgnoreReason + ")"
+		}
+		cmdStr := o.Command
+		if len(cmdStr) > 60 {
+			cmdStr = cmdStr[:57] + "..."
+		}
+		fmt.Fprintf(w, "%d\t+%d\t%s\t%s\t%s\t%.1f\t%d\t%s\n",
+			o.PID, o.ChildCount, risk, svc, sys, o.MemoryMB, o.AgeSeconds, cmdStr)
+	}
+	_ = w.Flush()
+	return nil
+}
+
+func runOrphansKill(cmd *cobra.Command, args []string) error {
+	pid, err := strconv.Atoi(args[0])
+	if err != nil || pid <= 1 {
+		return fmt.Errorf("无效 PID: %s", args[0])
+	}
+	client := getAPIClient()
+	body := map[string]any{
+		"targets": []map[string]any{{"pid": pid}},
+		"force":   orphansForce,
+	}
+	var res guard.KillResult
+	if err := client.PostJSON("/api/system/orphans/kill", body, &res); err != nil {
+		return fmt.Errorf("终止孤儿进程失败: %w", err)
+	}
+	fmt.Printf("已清理 %d/%d 个孤儿进程树（释放内存 %.1f MB）\n", res.Killed, res.Requested, res.ReleasedMemMB)
+	for _, e := range res.Errors {
+		fmt.Printf("  警告: %s\n", e)
+	}
+	return nil
+}
+
+func runOrphansClean(cmd *cobra.Command, args []string) error {
+	scope := "residual"
+	if orphansAll {
+		scope = "all"
+	}
+	client := getAPIClient()
+	body := map[string]any{
+		"scope": scope,
+		"force": orphansForce,
+	}
+	var res guard.KillResult
+	if err := client.PostJSON("/api/system/orphans/kill", body, &res); err != nil {
+		return fmt.Errorf("批量清理孤儿进程失败: %w", err)
+	}
+	fmt.Printf("批量清理完成（范围: %s）：已清理 %d/%d 个孤儿进程树，释放内存 %.1f MB\n",
+		scope, res.Killed, res.Requested, res.ReleasedMemMB)
+	for _, e := range res.Errors {
+		fmt.Printf("  警告: %s\n", e)
+	}
+	return nil
+}

@@ -1,13 +1,16 @@
 // REQ-U-005: 进程树 — 进程树+每进程详情，10秒自动刷新
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { apiGet } from '@/lib/api-client'
+import { useNavigate } from 'react-router'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { apiGet, apiPost } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Badge } from '@/components/ui/Badge'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
 import { Button } from '@/components/ui/Button'
-import { RefreshCw, Cpu, MemoryStick, Clock, User } from 'lucide-react'
+import { toast } from '@/components/ui/Toast'
+import { RefreshCw, Cpu, MemoryStick, Clock, User, ShieldAlert, Trash2 } from 'lucide-react'
+import type { OrphanProcessTree } from '@/types/guard'
 
 interface ProcessInfo {
   pid: number
@@ -19,6 +22,8 @@ interface ProcessInfo {
   command: string
   cpu_percent: number
   memory_mb: number
+  memory_rss_mb?: number
+  memory_metric?: string
   memory_percent?: number
   status?: string
   state?: string
@@ -28,6 +33,7 @@ interface ProcessInfo {
 
 interface ProcessesResponse {
   processes: ProcessInfo[]
+  escaped_orphans?: OrphanProcessTree[]
 }
 
 // 将 Linux 进程状态码翻译为用户友好文字
@@ -92,6 +98,8 @@ function formatUserGroup(proc: ProcessInfo): string {
 
 export function ProcessTree({ serviceName }: { serviceName: string }) {
   const [isAutoRefresh, setIsAutoRefresh] = useState(true)
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
 
   const { data, refetch, isLoading } = useQuery({
     queryKey: ['service-processes', serviceName],
@@ -100,9 +108,22 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
     enabled: isAutoRefresh,
   })
 
+  const killOrphanMutation = useMutation({
+    mutationFn: (o: OrphanProcessTree) =>
+      apiPost('/api/system/orphans/kill', { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: false }),
+    onSuccess: () => {
+      toast.success('已发送终止信号清理关联孤儿进程')
+      queryClient.invalidateQueries({ queryKey: ['service-processes', serviceName] })
+      queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
+    },
+    onError: () => toast.error('终止孤儿进程失败'),
+  })
+
   const processes = data?.processes ?? []
+  const escapedOrphans = data?.escaped_orphans ?? []
 
   return (
+    <div className="space-y-4">
     <Card>
       <CardHeader>
         <div className="flex items-center justify-between">
@@ -166,8 +187,11 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
                       </Badge>
                     </TableCell>
                     <TableCell>{proc.cpu_percent.toFixed(1)}%</TableCell>
-                    <TableCell>
+                    <TableCell title={proc.memory_rss_mb ? `PSS 物理分摊 / RSS ${formatBytes(proc.memory_rss_mb)}` : undefined}>
                       <span>{formatBytes(proc.memory_mb)}</span>
+                      {proc.memory_metric && (
+                        <span className="ml-1 text-[10px] uppercase text-[var(--color-text-tertiary)]">{proc.memory_metric}</span>
+                      )}
                       {proc.memory_percent != null && (
                         <span className="ml-1 text-[var(--color-text-tertiary)]">({proc.memory_percent.toFixed(1)}%)</span>
                       )}
@@ -183,5 +207,47 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
         )}
       </CardContent>
     </Card>
+
+    {escapedOrphans.length > 0 && (
+      <Card className="border-amber-500/40">
+        <CardHeader>
+          <div className="flex items-center justify-between">
+            <CardTitle className="flex items-center gap-2 text-sm text-amber-500">
+              <ShieldAlert className="h-4 w-4" />
+              检测到 {escapedOrphans.length} 个脱离进程组的关联孤儿进程
+            </CardTitle>
+            <Button variant="default" size="sm" onClick={() => navigate('/orphans')}>
+              前往进程治理
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="space-y-2">
+            {escapedOrphans.map((o) => (
+              <div key={o.pid} className="flex items-center justify-between rounded-md bg-[var(--color-surface-secondary)] px-3 py-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-mono font-medium">PID {o.pid}</span>
+                  {o.child_count > 0 && <Badge variant="secondary">+{o.child_count} 子进程</Badge>}
+                  <span className="font-mono truncate text-[var(--color-text-secondary)]" title={o.command}>{o.command}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 ml-2">
+                  <span className="font-mono text-[var(--color-text-tertiary)]">{formatBytes(o.memory_mb)}</span>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={() => killOrphanMutation.mutate(o)}
+                    disabled={killOrphanMutation.isPending}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    终止
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+    )}
+    </div>
   )
 }

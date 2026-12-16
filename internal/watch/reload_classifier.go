@@ -230,6 +230,15 @@ func classifyServiceChange(filePath string, old, new_ *config.ServiceConfig) []C
 	if !loggingEqual(old.Logging, new_.Logging) {
 		immediateFields = append(immediateFields, "logging")
 	}
+	if old.MaxDirSizeMB != new_.MaxDirSizeMB {
+		immediateFields = append(immediateFields, "max_dir_size_mb")
+	}
+	if old.OnDiskExceeded != new_.OnDiskExceeded {
+		immediateFields = append(immediateFields, "on_disk_exceeded")
+	}
+	if old.OrphanPolicy != new_.OrphanPolicy {
+		immediateFields = append(immediateFields, "orphan_policy")
+	}
 	if !sliceEqual(old.Tags, new_.Tags) {
 		immediateFields = append(immediateFields, "tags")
 	}
@@ -401,6 +410,12 @@ func classifyConfigChange(filePath string, old, new_ *config.Config) []Classifie
 	if old.Settings.FileHistoryVersions != new_.Settings.FileHistoryVersions {
 		immediateFields = append(immediateFields, "settings.file_history_versions")
 	}
+	if !orphanGuardEqual(old.Settings.OrphanGuard, new_.Settings.OrphanGuard) {
+		immediateFields = append(immediateFields, "settings.orphan_guard")
+	}
+	if !storageGuardEqual(old.Settings.StorageGuard, new_.Settings.StorageGuard) {
+		immediateFields = append(immediateFields, "settings.storage_guard")
+	}
 	if len(immediateFields) > 0 {
 		changes = append(changes, ClassifiedChange{
 			File:     filePath,
@@ -442,6 +457,9 @@ func classifySystemChange(filePath string, old, new_ *config.SystemConfig) []Cla
 	if old.EffectiveInheritHostNetFiles() != new_.EffectiveInheritHostNetFiles() {
 		needRestartFields = append(needRestartFields, "inherit_host_net_files")
 	}
+	if old.EffectiveTmpfsSizeMB() != new_.EffectiveTmpfsSizeMB() {
+		needRestartFields = append(needRestartFields, "tmpfs_size_mb")
+	}
 	if !stringMapEqual(old.Env, new_.Env) {
 		needRestartFields = append(needRestartFields, "env")
 	}
@@ -474,6 +492,30 @@ func stringMapEqual(a, b map[string]string) bool {
 }
 
 // --- 比较辅助函数 ---
+
+func orphanGuardEqual(a, b config.OrphanGuardConfig) bool {
+	return a.Mode == b.Mode &&
+		a.ScanIntervalSeconds == b.ScanIntervalSeconds &&
+		a.ConfirmSeconds == b.ConfirmSeconds &&
+		a.EffectiveCleanupOnServiceStop() == b.EffectiveCleanupOnServiceStop() &&
+		a.AutoAction == b.AutoAction &&
+		a.GracePeriodSeconds == b.GracePeriodSeconds &&
+		a.KillTimeoutSeconds == b.KillTimeoutSeconds &&
+		a.EffectiveNotifyOnAction() == b.EffectiveNotifyOnAction() &&
+		a.MaxMemoryMB == b.MaxMemoryMB &&
+		a.MaxLifetimeMinutes == b.MaxLifetimeMinutes &&
+		a.MaxOrphanCount == b.MaxOrphanCount &&
+		sliceEqual(a.IgnoreCommands, b.IgnoreCommands)
+}
+
+func storageGuardEqual(a, b config.StorageGuardConfig) bool {
+	return a.EffectiveEnabled() == b.EffectiveEnabled() &&
+		a.DiskWarnPercent == b.DiskWarnPercent &&
+		a.DiskCriticalPercent == b.DiskCriticalPercent &&
+		a.WriteTriggerMB == b.WriteTriggerMB &&
+		a.MinRescanMinutes == b.MinRescanMinutes &&
+		a.DefaultServiceQuotaMB == b.DefaultServiceQuotaMB
+}
 
 // sliceEqual 比较两个字符串切片是否相等
 func sliceEqual(a, b []string) bool {

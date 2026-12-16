@@ -51,6 +51,7 @@ type CoreServiceOperator struct {
 	cancelFuncsMu         sync.Mutex
 	LifecycleLocks        *core.LifecycleLocks
 	DependencyCoordinator *core.DependencyCoordinator
+	OnAfterServiceStop    func(serviceName string)
 }
 
 // SetNotifySink 注入服务 stdout ::notify:: 接收点（节点 08）。在服务启动/重启创建
@@ -647,6 +648,9 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 	if hasSM && sm.Current() == core.StateStopping {
 		sm.Transition(core.EventProcessExited)
 	}
+	if o.OnAfterServiceStop != nil {
+		o.OnAfterServiceStop(name)
+	}
 
 	return err
 }
@@ -765,6 +769,9 @@ func (o *CoreServiceOperator) ForceStopService(name string) error {
 
 	if hasSM && sm.Current() == core.StateStopping {
 		sm.Transition(core.EventProcessExited)
+	}
+	if o.OnAfterServiceStop != nil {
+		o.OnAfterServiceStop(name)
 	}
 
 	return nil

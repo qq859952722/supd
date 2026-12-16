@@ -120,7 +120,7 @@ func createDefaultConfig(path string) error {
 #   - 标注【需重启】的字段必须重启 supd 才能生效
 #   - 服务级配置（services/*/service.yaml）单独热重载
 #
-# 规格参考：docs/需求规格说明_v1.6.md §1.4（REQ-D-006）
+# 规格参考：docs/需求规格说明_v1.7.md §1.4（REQ-D-006）
 # =============================================================================
 
 # settings — supd 自身运行参数

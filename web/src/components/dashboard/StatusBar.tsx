@@ -1,10 +1,11 @@
 // REQ-U-004: 顶部状态条 — 运行状态+运行时长+版本+监听地址+认证模式
 // P-03-01: 健康度聚合 — 根据所有服务状态显示多态健康指示
 import { useQuery } from '@tanstack/react-query'
+import { useNavigate } from 'react-router'
 import { apiGet } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import { Badge } from '@/components/ui/Badge'
-import { Activity, Clock, Hash, Globe, Shield } from 'lucide-react'
+import { Activity, Clock, Hash, Globe, Shield, ShieldAlert } from 'lucide-react'
 import type { ServiceItem, ServicesResponse } from '@/types/service'
 
 interface SupdStatus {
@@ -14,6 +15,10 @@ interface SupdStatus {
   http_listen: string
   auth_mode: string
   memory_mb?: number
+  in_container?: boolean
+  orphan_guard_active?: boolean
+  orphan_count?: number
+  orphan_mem_mb?: number
 }
 
 interface HealthState {
@@ -44,6 +49,7 @@ function formatUptime(seconds: number): string {
 }
 
 export function StatusBar() {
+  const navigate = useNavigate()
   const { data, isLoading, isError } = useQuery({
     queryKey: ['supd-status'],
     queryFn: () => apiGet<SupdStatus>('/api/system/status', undefined, true),
@@ -101,6 +107,19 @@ export function StatusBar() {
         <span className="text-sm text-[var(--color-text-secondary)]">{t.dashboard.authMode}</span>
         <span className="text-sm font-medium text-[var(--color-text-primary)]">{data?.auth_mode ?? '-'}</span>
       </div>
+      {data?.orphan_guard_active && (
+        <button
+          onClick={() => navigate('/orphans')}
+          className="ml-auto flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-[var(--color-surface-hover)]"
+        >
+          <ShieldAlert className={`h-3.5 w-3.5 ${(data.orphan_count ?? 0) > 0 ? 'text-amber-500' : 'text-[var(--color-text-success)]'}`} />
+          <Badge variant={(data.orphan_count ?? 0) > 0 ? 'warning' : 'success'}>
+            {(data.orphan_count ?? 0) > 0
+              ? `孤儿进程: ${data.orphan_count}`
+              : '孤儿守护: 正常'}
+          </Badge>
+        </button>
+      )}
     </div>
   )
 }

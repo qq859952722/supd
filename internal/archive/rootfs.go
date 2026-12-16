@@ -19,6 +19,10 @@ const (
 	MaxRootFSFiles = 200000
 )
 
+// TrackChildPID 可选外部钩子：解压子进程（xz/zstd）启动后注册 PID，返回退出时的注销函数，
+// 防止 PID 1 ZombieReaper 抢收及孤儿巡检器误判。
+var TrackChildPID func(pid int) func()
+
 // ExtractRootFSArchive 流式解压虚拟系统 rootfs 归档（支持 .tar/.tar.gz/.tgz/.tar.xz/.txz/.tar.zst/.tzst），
 // 保留文件权限与软链接，统一在 Go 层校验路径穿越、软链接父目录穿透、硬链接越界与解压总大小上限。
 func ExtractRootFSArchive(archivePath, destDir string) error {
@@ -27,6 +31,7 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 	var reader io.Reader
 	var cmd *exec.Cmd
 	var cmdStdout io.ReadCloser
+	var untrack func()
 
 	switch {
 	case strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".txz"):
@@ -41,6 +46,9 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		}
 		if err := c.Start(); err != nil {
 			return fmt.Errorf("启动 xz 解压失败: %w", err)
+		}
+		if TrackChildPID != nil && c.Process != nil {
+			untrack = TrackChildPID(c.Process.Pid)
 		}
 		reader = stdout
 		cmd = c
@@ -57,6 +65,9 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		}
 		if err := c.Start(); err != nil {
 			return fmt.Errorf("启动 zstd 解压失败: %w", err)
+		}
+		if TrackChildPID != nil && c.Process != nil {
+			untrack = TrackChildPID(c.Process.Pid)
 		}
 		reader = stdout
 		cmd = c
@@ -90,6 +101,9 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 			}
 		}
 		waitErr := cmd.Wait()
+		if untrack != nil {
+			untrack()
+		}
 		if extractErr == nil && waitErr != nil {
 			return fmt.Errorf("归档解压子进程退出失败: %w", waitErr)
 		}

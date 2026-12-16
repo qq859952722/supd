@@ -349,6 +349,20 @@ export default function SystemsPage() {
                     </div>
                   )}
 
+                  {(sys.orphan_count ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/orphans?system=${encodeURIComponent(sys.name)}`)}
+                      className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-500 flex items-center justify-between hover:bg-amber-500/20 transition-colors"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        发现 {sys.orphan_count} 个关联孤儿进程
+                      </span>
+                      <span className="underline">去治理 →</span>
+                    </button>
+                  )}
+
                   {/* 第 3 行：紧凑单行关键属性条 */}
                   <div className="flex items-center justify-between gap-2 rounded-md bg-[var(--color-surface-secondary)]/70 px-2.5 py-1.5 text-xs">
                     <span className="font-mono font-medium text-[var(--color-text-primary)] whitespace-nowrap">
@@ -833,6 +847,7 @@ function EditVirtualSystemDrawer({
   const [description, setDescription] = useState(system.description ?? '')
   const [readonly, setReadonly] = useState(!!system.readonly)
   const [inheritNet, setInheritNet] = useState(system.inherit_host_net_files ?? true)
+  const [tmpfsSizeMB, setTmpfsSizeMB] = useState<number>(system.tmpfs_size_mb ?? 512)
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>(() =>
     Object.entries(system.env ?? {}).map(([key, value]) => ({ key, value })),
   )
@@ -860,6 +875,7 @@ function EditVirtualSystemDrawer({
       description: description.trim(),
       readonly,
       inherit_host_net_files: inheritNet,
+      tmpfs_size_mb: tmpfsSizeMB > 0 ? tmpfsSizeMB : 512,
       env: envObj,
       mounts: mounts.filter((m) => {
         const parts = m.split(':')
@@ -988,6 +1004,22 @@ function EditVirtualSystemDrawer({
                     </p>
                   </div>
                 </label>
+
+                <div className="rounded-lg border border-[var(--color-border-primary)] p-3.5 space-y-1.5">
+                  <label className="text-sm font-medium text-[var(--color-text-primary)]">
+                    隔离 /tmp 内存盘容量上限（tmpfs_size_mb，MB）
+                  </label>
+                  <Input
+                    type="number"
+                    min={16}
+                    max={65536}
+                    value={tmpfsSizeMB}
+                    onChange={(e) => setTmpfsSizeMB(Number(e.target.value) || 512)}
+                  />
+                  <p className="text-xs text-[var(--color-text-tertiary)]">
+                    默认 512 MB，防止虚拟系统内复杂软件向 /tmp 写入大临时文件耗尽宿主机物理内存触发 OOM。
+                  </p>
+                </div>
               </div>
 
               {/* 绑定服务 */}

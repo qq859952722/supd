@@ -11,8 +11,17 @@ type SystemConfig struct {
 	Description         string            `yaml:"description" json:"description,omitempty"`
 	ReadOnly            bool              `yaml:"readonly" json:"readonly"`
 	InheritHostNetFiles *bool             `yaml:"inherit_host_net_files" json:"inherit_host_net_files,omitempty"`
+	TmpfsSizeMB         int               `yaml:"tmpfs_size_mb,omitempty" json:"tmpfs_size_mb,omitempty"`
 	Env                 map[string]string `yaml:"env" json:"env,omitempty"`
 	Mounts              []string          `yaml:"mounts" json:"mounts,omitempty"`
+}
+
+// EffectiveTmpfsSizeMB 返回虚拟系统 /tmp tmpfs 上限（MB），默认 512MB。
+func (sc *SystemConfig) EffectiveTmpfsSizeMB() int {
+	if sc == nil || sc.TmpfsSizeMB <= 0 {
+		return 512
+	}
+	return sc.TmpfsSizeMB
 }
 
 // EffectiveInheritHostNetFiles 返回是否自动继承宿主机网络配置文件（默认 true）。
@@ -52,6 +61,10 @@ func ValidateSystem(sc *SystemConfig, expectedName string) error {
 		if k == "" {
 			return fmt.Errorf("env: key must not be empty")
 		}
+	}
+
+	if sc.TmpfsSizeMB < 0 || sc.TmpfsSizeMB > 65536 {
+		return fmt.Errorf("tmpfs_size_mb: must be between 0 and 65536, got %d", sc.TmpfsSizeMB)
 	}
 
 	if _, err := ValidateMountList("mounts", sc.Mounts); err != nil {

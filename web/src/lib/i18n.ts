@@ -11,6 +11,7 @@ export const t = {
     systems: '虚拟系统',
     schedules: '定时任务',
     operations: '操作',
+    orphans: '孤儿进程',
     notifications: '通知',
     events: '事件流',
     files: '文件',

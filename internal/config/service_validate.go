@@ -146,6 +146,17 @@ func validateService(sc *ServiceConfig) error {
 		}
 	}
 
+	// 空间防爆盘与孤儿策略校验（规格 v1.7）
+	if sc.MaxDirSizeMB < 0 {
+		return fmt.Errorf("max_dir_size_mb: must be non-negative, got %d", sc.MaxDirSizeMB)
+	}
+	if sc.OnDiskExceeded != "" && sc.OnDiskExceeded != "alert" && sc.OnDiskExceeded != "stop" {
+		return fmt.Errorf("on_disk_exceeded: invalid value %q, must be one of: alert, stop", sc.OnDiskExceeded)
+	}
+	if sc.OrphanPolicy != "" && sc.OrphanPolicy != "inherit" && sc.OrphanPolicy != "ignore" {
+		return fmt.Errorf("orphan_policy: invalid value %q, must be one of: inherit, ignore", sc.OrphanPolicy)
+	}
+
 	// readiness 校验
 	if sc.Readiness != nil {
 		if err := validateReadiness(sc.Readiness); err != nil {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
+	"github.com/supdorg/supd/internal/guard"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -43,6 +44,9 @@ type Server struct {
 	operationProvider     OperationProvider
 	notificationProvider  NotificationProvider
 	virtualSystemProvider VirtualSystemProvider
+	snapEngine            *guard.ProcessSnapshotEngine
+	orphanGuard           *guard.OrphanGuard
+	storageGuard          *guard.StorageGuard
 	eventRing             *EventRingBuffer
 	longPollLimiter      *LongPollLimiter
 	pathValidator        *PathValidator
@@ -236,11 +240,34 @@ func (s *Server) UpdateConfig(cfg *config.Config) {
 			u.SetConfig(cfg)
 		}
 	}
+	if s.orphanGuard != nil {
+		s.orphanGuard.UpdateConfig(cfg.Settings.OrphanGuard)
+	}
+	if s.storageGuard != nil {
+		s.storageGuard.UpdateConfig(cfg.Settings.StorageGuard)
+	}
 }
 
 // SetVirtualSystemProvider 注入虚拟系统管理 Provider。
 func (s *Server) SetVirtualSystemProvider(p VirtualSystemProvider) {
 	s.virtualSystemProvider = p
+}
+
+// SetGuardEngines 注入单遍进程快照引擎、容器孤儿治理引擎与低唤醒目录空间防爆盘引擎。
+func (s *Server) SetGuardEngines(snap *guard.ProcessSnapshotEngine, orphan *guard.OrphanGuard, storage *guard.StorageGuard) {
+	s.snapEngine = snap
+	s.orphanGuard = orphan
+	s.storageGuard = storage
+}
+
+// SettingsProvider 返回已注入的 SettingsProvider。
+func (s *Server) SettingsProvider() (SettingsProvider, bool) {
+	return s.settingsProvider, s.settingsProvider != nil
+}
+
+// StateProvider 返回已注入的 StateProvider（线程安全读取服务状态与配置快照）。
+func (s *Server) StateProvider() (StateProvider, bool) {
+	return s.stateProvider, s.stateProvider != nil
 }
 
 // setupRoutes 注册所有 API 路由（含服务/扩展/文件/设置/操作/通知/虚拟系统共 97 端点）。
@@ -411,6 +438,14 @@ func (s *Server) setupRoutes() {
 			r.Get("/status", s.handleSystemStatus)
 			r.Get("/diagnostic", s.handleDiagnostic)
 			r.Get("/events/recent", s.handleRecentEvents)
+			// 容器孤儿进程治理（v0.3.0）
+			r.Get("/orphans", s.handleGetOrphans)
+			r.Post("/orphans/kill", s.handleKillOrphans)
+			r.Post("/orphans/ignore", s.handleIgnoreOrphan)
+			r.Delete("/orphans/ignore", s.handleUnignoreOrphan)
+			// 低唤醒目录空间防爆盘（v0.3.0）
+			r.Get("/storage", s.handleGetStorage)
+			r.Post("/storage/refresh", s.handleRefreshStorage)
 		})
 
 		// 热重载

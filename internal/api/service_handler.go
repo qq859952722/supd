@@ -62,9 +62,17 @@ type ServiceSummary struct {
 	RestartCount int        `json:"restart_count"`
 	Icon         string     `json:"icon,omitempty"`
 	Tags         []string   `json:"tags,omitempty"`
-	CPUPercent   float64    `json:"cpu_percent"`
-	MemoryMB     float64    `json:"memory_mb"`
-	Ports        []PortInfo `json:"ports,omitempty"` // 服务监听端口（含 HTTP 判定）
+	CPUPercent         float64    `json:"cpu_percent"`
+	MemoryMB           float64    `json:"memory_mb"`
+	MemoryRSSMB        float64    `json:"memory_rss_mb,omitempty"`
+	MemoryMetric       string     `json:"memory_metric,omitempty"`
+	ProcessCount       int        `json:"process_count,omitempty"`
+	ZombieCount        int        `json:"zombie_count,omitempty"`
+	EscapedOrphanCount int        `json:"escaped_orphan_count,omitempty"`
+	DirAllocatedMB     float64    `json:"dir_allocated_mb,omitempty"`
+	DirQuotaMB         int        `json:"dir_quota_mb,omitempty"`
+	DirQuotaExceeded   bool       `json:"dir_quota_exceeded,omitempty"`
+	Ports              []PortInfo `json:"ports,omitempty"` // 服务监听端口（含 HTTP 判定）
 }
 
 // ServiceDetail GET /api/services/{name} 响应
@@ -103,6 +111,9 @@ type ServiceConfigDetail struct {
 	Workdir            string   `json:"workdir"`
 	DependsOn          []string `json:"depends_on"`
 	Tags               []string `json:"tags"`
+	MaxDirSizeMB       int      `json:"max_dir_size_mb,omitempty"`
+	OnDiskExceeded     string   `json:"on_disk_exceeded,omitempty"`
+	OrphanPolicy       string   `json:"orphan_policy,omitempty"`
 }
 
 // CreateServiceRequest POST /api/services 请求体
@@ -123,8 +134,11 @@ type CreateServiceRequest struct {
 	GID                *int               `json:"gid,omitempty"`
 	Groups             []int              `json:"groups,omitempty"`
 	Workdir            string             `json:"workdir,omitempty"`
-	DependsOn   []string `json:"depends_on,omitempty"`
-	Tags        []string `json:"tags,omitempty"`
+	DependsOn          []string           `json:"depends_on,omitempty"`
+	Tags               []string           `json:"tags,omitempty"`
+	MaxDirSizeMB       int                `json:"max_dir_size_mb,omitempty"`
+	OnDiskExceeded     string             `json:"on_disk_exceeded,omitempty"`
+	OrphanPolicy       string             `json:"orphan_policy,omitempty"`
 	// E-09-002/F-01-001 修复：补充完整配置块（与 service.yaml 字段一致）
 	Readiness *ReadinessRequest `json:"readiness,omitempty"`
 	Restart   *RestartRequest   `json:"restart,omitempty"`
@@ -200,11 +214,23 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 			summary.Tags = info.Config.Tags
 		}
 
-		// 采集运行中服务的 CPU/内存/端口
+		// 采集运行中服务的 CPU/内存/端口（v0.3.0 优先复用单遍进程快照引擎，精准整树 PSS 聚合）
 		if info.PID > 0 {
-			if res, err := collectProcessResources(info.PID); err == nil {
+			if s.snapEngine != nil {
+				snap := s.snapEngine.Snapshot(false)
+				agg := s.snapEngine.CollectServiceResources(snap, info.PID, info.PID, 0)
+				if agg.ProcessCount > 0 {
+					summary.CPUPercent = agg.CPUPercent
+					summary.MemoryMB = agg.MemoryMB
+					summary.MemoryRSSMB = agg.MemoryRSSMB
+					summary.MemoryMetric = agg.MemoryMetric
+					summary.ProcessCount = agg.ProcessCount
+					summary.ZombieCount = agg.ZombieCount
+				}
+			} else if res, err := collectProcessResources(info.PID); err == nil {
 				summary.CPUPercent = res.CPUPercent
 				summary.MemoryMB = res.MemoryMB
+				summary.ProcessCount = res.ProcessCount
 			} else {
 				// 降级方案：PID命名空间不一致时，通过命令行匹配 /proc
 				cmdPattern := ""
@@ -217,6 +243,20 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			summary.Ports = collectProcessPorts(info.PID)
+		}
+		if s.orphanGuard != nil {
+			for _, o := range s.orphanGuard.EscapedOrphansForService(name) {
+				if !o.Ignored {
+					summary.EscapedOrphanCount += 1 + o.ChildCount
+				}
+			}
+		}
+		if s.storageGuard != nil {
+			if se := s.storageGuard.GetServiceEntry(name); se != nil && !se.NeverScanned {
+				summary.DirAllocatedMB = se.AllocatedMB
+				summary.DirQuotaMB = se.QuotaMB
+				summary.DirQuotaExceeded = se.QuotaExceeded
+			}
 		}
 
 		services = append(services, summary)
@@ -291,6 +331,9 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 			Workdir:            info.Config.Workdir,
 			DependsOn:          deps,
 			Tags:               tags,
+			MaxDirSizeMB:       info.Config.MaxDirSizeMB,
+			OnDiskExceeded:     info.Config.OnDiskExceeded,
+			OrphanPolicy:       info.Config.OrphanPolicy,
 		}
 	}
 
@@ -646,6 +689,15 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 	}
 	if len(req.Groups) > 0 {
 		cfg["groups"] = req.Groups
+	}
+	if req.MaxDirSizeMB > 0 {
+		cfg["max_dir_size_mb"] = req.MaxDirSizeMB
+	}
+	if req.OnDiskExceeded != "" {
+		cfg["on_disk_exceeded"] = req.OnDiskExceeded
+	}
+	if req.OrphanPolicy != "" {
+		cfg["orphan_policy"] = req.OrphanPolicy
 	}
 	// E-09-002/F-01-001 修复：补充完整配置块
 	if req.Readiness != nil {

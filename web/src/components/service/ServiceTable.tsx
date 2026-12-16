@@ -6,9 +6,10 @@ import { Button } from '@/components/ui/Button'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
 import { Link } from 'react-router'
 import { IconRenderer } from '@/components/common/IconRenderer'
-import { useQuery } from '@tanstack/react-query'
-import { apiGet } from '@/lib/api-client'
-import { Play, Square, RotateCw, FileText, X, Loader2, Terminal, Eraser, XCircle } from 'lucide-react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { apiGet, apiPost } from '@/lib/api-client'
+import { Play, Square, RotateCw, FileText, X, Loader2, Terminal, Eraser, XCircle, RefreshCw } from 'lucide-react'
+import { toast } from '@/components/ui/Toast'
 import { useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useHTTPProbe, sortAndLimitPorts, type ProbedPortInfo } from '@/lib/http-probe'
@@ -43,7 +44,18 @@ export interface ServiceTableItem {
   tags?: string[]
   cpu_percent?: number
   memory_mb?: number
+  memory_rss_mb?: number
+  memory_metric?: string
+  process_count?: number
+  dir_allocated_mb?: number
+  dir_quota_mb?: number
+  dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
+}
+
+function formatDirMB(mb: number): string {
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`
+  return `${mb.toFixed(1)} MB`
 }
 
 interface ServiceTableProps {
@@ -256,6 +268,7 @@ export function ServiceTable({ services }: ServiceTableProps) {
             <TableHead>端口</TableHead>
             <TableHead>CPU</TableHead>
             <TableHead>内存</TableHead>
+            <TableHead>目录空间</TableHead>
             <TableHead>{t.service.uptime}</TableHead>
             <TableHead>{t.service.restarts}</TableHead>
             <TableHead>{t.service.tags}</TableHead>
@@ -265,7 +278,7 @@ export function ServiceTable({ services }: ServiceTableProps) {
         <TableBody>
           {services.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={10} className="text-center text-[var(--color-text-tertiary)] py-8">
+              <TableCell colSpan={11} className="text-center text-[var(--color-text-tertiary)] py-8">
                 {t.common.noData}
               </TableCell>
             </TableRow>
@@ -287,6 +300,15 @@ export function ServiceTable({ services }: ServiceTableProps) {
 function ServiceTableRow({ svc, onHistory, onNavigate }: { svc: ServiceTableItem; onHistory: () => void; onNavigate: () => void }) {
   const probedPorts = useHTTPProbe(svc.ports)
   const displayPorts = sortAndLimitPorts(probedPorts, 3)
+  const queryClient = useQueryClient()
+  const refreshDirMutation = useMutation({
+    mutationFn: () => apiPost('/api/system/storage/refresh', { service: svc.name }, true),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['services-list'] })
+      queryClient.invalidateQueries({ queryKey: ['system-storage'] })
+    },
+    onError: () => toast.error(`刷新 ${svc.name} 目录空间失败`),
+  })
 
   return (
     <TableRow>
@@ -310,8 +332,38 @@ function ServiceTableRow({ svc, onHistory, onNavigate }: { svc: ServiceTableItem
       <TableCell className="text-[var(--color-text-secondary)] font-mono text-xs">
         {svc.cpu_percent != null ? `${svc.cpu_percent.toFixed(1)}%` : '-'}
       </TableCell>
-      <TableCell className="text-[var(--color-text-secondary)] font-mono text-xs">
+      <TableCell
+        className="text-[var(--color-text-secondary)] font-mono text-xs"
+        title={
+          svc.memory_rss_mb
+            ? `整树 ${svc.process_count ?? 1} 进程 · ${(svc.memory_metric ?? 'pss').toUpperCase()} / RSS ${svc.memory_rss_mb.toFixed(1)}MB`
+            : undefined
+        }
+      >
         {svc.memory_mb != null ? `${svc.memory_mb.toFixed(1)}MB` : '-'}
+      </TableCell>
+      <TableCell className="text-xs">
+        <div className="flex items-center gap-1.5">
+          {svc.dir_allocated_mb != null && svc.dir_allocated_mb > 0 ? (
+            <span
+              className={`font-mono ${svc.dir_quota_exceeded ? 'text-red-500 font-semibold' : 'text-[var(--color-text-secondary)]'}`}
+              title={svc.dir_quota_mb ? `配额 ${formatDirMB(svc.dir_quota_mb)}` : '真实物理占盘 (Blocks*512)'}
+            >
+              {formatDirMB(svc.dir_allocated_mb)}
+            </span>
+          ) : (
+            <span className="text-[var(--color-text-tertiary)]">未统计</span>
+          )}
+          <button
+            type="button"
+            onClick={() => refreshDirMutation.mutate()}
+            disabled={refreshDirMutation.isPending}
+            title="按需刷新此服务目录占盘（不唤醒其他磁盘）"
+            className="rounded p-0.5 text-[var(--color-text-tertiary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+          >
+            <RefreshCw className={`h-3 w-3 ${refreshDirMutation.isPending ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
       </TableCell>
       <TableCell className="text-[var(--color-text-secondary)]">
         {formatUptime(svc.uptime)}

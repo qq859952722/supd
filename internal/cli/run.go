@@ -14,9 +14,11 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/supdorg/supd/internal/api"
+	"github.com/supdorg/supd/internal/archive"
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
 	"github.com/supdorg/supd/internal/extension"
+	"github.com/supdorg/supd/internal/guard"
 	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/notification"
 	"github.com/supdorg/supd/internal/store"
@@ -208,6 +210,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 	ensureBuiltinTjsLink(dir)
 	// 在 discovery/watcher 启动前恢复被异常中断的目录导入事务。
 	api.RecoverInterruptedImports(dir)
+	// 提前提升 RLIMIT_NOFILE 与设置 Subreaper，确保 autostart 服务继承高 FD 软限并由 supd 收养启动期孤儿
+	core.BumpNoFileLimit()
+	if cfg.Settings.OrphanGuard.Mode == "enabled" || (cfg.Settings.OrphanGuard.Mode == "auto" && guard.DetectRuntimeEnv().InContainer) {
+		if serr := core.EnsureSubreaper(); serr != nil {
+			slog.Warn("设置 PR_SET_CHILD_SUBREAPER 失败", "error", serr)
+		}
+	}
 	bootstrap := core.NewBootstrap(bsCfg)
 	result, err := bootstrap.Run(ctx)
 	if err != nil {
@@ -263,10 +272,18 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// 节点 08-3：注入通知中心 Provider（store 最小面，含 changes epoch/seq）。
 	apiServer.SetNotificationProvider(api.NewCoreNotificationProvider(dbStore))
 	// 虚拟系统管理 Provider（仅元数据与生命周期，不暴露命令执行接口）
-	apiServer.SetVirtualSystemProvider(&api.CoreVirtualSystemProvider{
+	vsysProvider := &api.CoreVirtualSystemProvider{
 		BaseDir:   dir,
 		Discovery: result.Discovery,
-	})
+	}
+	apiServer.SetVirtualSystemProvider(vsysProvider)
+
+	// 提升 RLIMIT_NOFILE 软限制以适配多进程虚拟系统服务，并注册归档解压子进程 PID 追踪
+	core.BumpNoFileLimit()
+	archive.TrackChildPID = func(pid int) func() {
+		core.RegisterManagedPID(pid)
+		return func() { core.UnregisterManagedPID(pid) }
+	}
 
 	// REQ-F-028: 设置 runtime 别名解析所需的三层来源
 	executor.SetRuntimes(cfg.Runtimes, result.Discovery.Runtimes)
@@ -282,6 +299,125 @@ func runRun(cmd *cobra.Command, args []string) error {
 	svcOperator := injectProviders(apiServer, result, cfg, dir, logDir, eventRing, executor, cronScheduler, serviceLifecycleTrigger, supdLifecycleTrigger, dispatcher, taskMgr, ctx, lifecycleLocks)
 	// 节点 08-2：服务侧通知接入落库路由（API 启动/重启的服务 stdout ::notify:: 入 store）。
 	svcOperator.SetNotifySink(notifyRouter)
+
+	// v0.3.0: 初始化单遍进程快照引擎、容器孤儿治理引擎与低唤醒目录空间防爆盘引擎
+	snapEngine := guard.NewProcessSnapshotEngine()
+	getGuardServices := func() map[string]guard.ServiceMeta {
+		out := make(map[string]guard.ServiceMeta)
+		procs := result.ProcessMgr.Snapshot()
+		sp, ok := apiServer.StateProvider()
+		if !ok {
+			return out
+		}
+		for name, st := range sp.ListServiceStates() {
+			meta := guard.ServiceMeta{
+				Name:       name,
+				State:      st.State,
+				PID:        st.PID,
+				ServiceDir: filepath.Join(dir, "services", name),
+			}
+			if st.ConfigPath != "" {
+				meta.ServiceDir = filepath.Dir(st.ConfigPath)
+			}
+			if st.Config != nil {
+				meta.SystemName = st.Config.System
+				meta.OrphanPolicy = st.Config.OrphanPolicy
+				meta.MaxDirSizeMB = st.Config.MaxDirSizeMB
+				meta.OnDiskExceeded = st.Config.OnDiskExceeded
+			}
+			if p, exists := procs[name]; exists && p != nil {
+				meta.PID = p.PID()
+				meta.PGID = p.PGID()
+				meta.MountNSInode = p.MountNSInode()
+			}
+			out[name] = meta
+		}
+		return out
+	}
+
+	orphanGuard := guard.NewOrphanGuard(dir, cfg.Settings.OrphanGuard, snapEngine, guard.OrphanGuardHooks{
+		GetServices: getGuardServices,
+		OnNotify: func(level, content string) {
+			notifyRouter.TryEnqueue(notification.PendingNotification{
+				Level:         notification.NotifyLevel(level),
+				Content:       content,
+				ExtensionName: "orphan-guard",
+			})
+		},
+		OnEvent: func(payload map[string]any) {
+			if eventRing != nil {
+				eventRing.Publish("system_resource_warning", payload)
+			}
+		},
+		OnPersistIgnoreCommand: func(cmd string, add bool) error {
+			// 通过 ConfigSettingsProvider 持久化白名单并写回 config.yaml
+			cur := cfg.Settings
+			if sp, ok := apiServer.SettingsProvider(); ok {
+				if latest := sp.GetSettings(); latest != nil {
+					cur = *latest
+				}
+				list := append([]string(nil), cur.OrphanGuard.IgnoreCommands...)
+				if add {
+					exists := false
+					for _, item := range list {
+						if item == cmd {
+							exists = true
+							break
+						}
+					}
+					if !exists {
+						list = append(list, cmd)
+					}
+				} else {
+					filtered := make([]string, 0, len(list))
+					for _, item := range list {
+						if item != cmd {
+							filtered = append(filtered, item)
+						}
+					}
+					list = filtered
+				}
+				cur.OrphanGuard.IgnoreCommands = list
+				if err := sp.UpdateSettings(&cur); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+
+	storageGuard := guard.NewStorageGuard(dir, logDir, cfg.Settings.StorageGuard, snapEngine, guard.StorageGuardHooks{
+		GetServices: getGuardServices,
+		OnStopService: func(serviceName string) error {
+			return svcOperator.StopService(serviceName)
+		},
+		OnNotify: func(level, content string) {
+			notifyRouter.TryEnqueue(notification.PendingNotification{
+				Level:         notification.NotifyLevel(level),
+				Content:       content,
+				ExtensionName: "storage-guard",
+			})
+		},
+		OnEvent: func(payload map[string]any) {
+			if eventRing != nil {
+				eventRing.Publish("system_resource_warning", payload)
+			}
+		},
+	})
+
+	apiServer.SetGuardEngines(snapEngine, orphanGuard, storageGuard)
+	vsysProvider.GetOrphanCounts = orphanGuard.OrphansByVirtualSystem
+	vsysProvider.OnBeforeSystemDelete = func(sysName string) {
+		orphanGuard.CleanupForSystem(context.Background(), sysName)
+	}
+	svcOperator.OnAfterServiceStop = func(svcName string) {
+		orphanGuard.CleanupForService(context.Background(), svcName)
+		orphanGuard.NotifyLifecycleEvent("service_stop:" + svcName)
+	}
+	orphanGuard.Start(ctx)
+	defer orphanGuard.Stop()
+	storageGuard.Start(ctx)
+	defer storageGuard.Stop()
 	// REQ-F-002: 前端静态文件嵌入（非dev模式）
 	webFS := getWebFS()
 	if webFS != nil {
@@ -321,9 +457,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 	sigHandler.StartReloadOnly()
 	defer sigHandler.Stop()
 
-	// REQ-F-012: PID1 模式下启动僵尸进程回收（含 10s 周期 poll 兜底）
+	// REQ-F-012: PID1 模式或启用 Subreaper 孤儿守护时启动僵尸进程回收（含 10s 周期 poll 兜底）
 	// P1-006: 使用 ZombieReaper 结构体，支持 Stop 方法，与 SignalHandler 设计一致
-	if core.IsPID1() && !runNoPID1 {
+	if (core.IsPID1() && !runNoPID1) || cfg.Settings.OrphanGuard.Mode == "enabled" {
 		reaper := system.NewZombieReaper()
 		reaper.SetManagedPIDCheck(func(pid int) bool {
 			return result.ProcessMgr.HasPID(pid) || core.IsManagedPID(pid)
@@ -375,6 +511,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 	})
 	shutdownCoord.SetLifecycleLockAcquirer(lifecycleLocks.Lock)
+	shutdownCoord.SetOrphanSweeper(func(sCtx context.Context) {
+		orphanGuard.ShutdownSweep(sCtx)
+	})
 
 	// Watcher 事件处理 goroutine（SIGHUP 热重载）
 	// N-04-01/N-04-02: 传入 lifecycle triggers、cron scheduler、event ring 以便热重载后同步更新

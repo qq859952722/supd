@@ -248,8 +248,8 @@ docker pull ghcr.io/qq859952722/supd:latest
 docker pull ghcr.io/qq859952722/supd:debian
 
 # 或指定具体版本
-docker pull ghcr.io/qq859952722/supd:v0.2.2
-docker pull ghcr.io/qq859952722/supd:v0.2.2-debian
+docker pull ghcr.io/qq859952722/supd:v0.3.1
+docker pull ghcr.io/qq859952722/supd:v0.3.1-debian
 ```
 
 **镜像标签对照表**：
@@ -317,7 +317,7 @@ docker run -d --stop-grace-period 30s ...
 
 | 项目 | 说明 |
 |------|------|
-| 当前版本 | `v0.2.2` |
+| 当前版本 | `v0.3.1` |
 | 平台支持 | Linux amd64 / Linux arm64 |
 | 后端语言 | Go 1.25+ |
 | 前端技术栈 | React 19 + TypeScript + Vite + Tailwind CSS 4 |
@@ -328,7 +328,7 @@ docker run -d --stop-grace-period 30s ...
 
 ## 📚 相关文档
 
-- [需求规格说明书 v1.6](docs/需求规格说明_v1.6.md) — 业务规则唯一权威来源
+- [需求规格说明书 v1.7](docs/需求规格说明_v1.7.md) — 业务规则唯一权威来源
 - [服务与扩展开发指南](docs/服务扩展开发指南.md) — 服务/扩展的配置、开发、打包全流程
 - [Releases](https://github.com/qq859952722/supd/releases) — 版本发布与变更记录
 
@@ -343,4 +343,4 @@ go build ./... && go vet ./... && go test ./... -count=1
 cd web && pnpm build
 ```
 
-> 业务逻辑相关变更请先对照 `docs/需求规格说明_v1.6.md`，避免引入与规格冲突的行为。
+> 业务逻辑相关变更请先对照 `docs/需求规格说明_v1.7.md`，避免引入与规格冲突的行为。

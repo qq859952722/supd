@@ -14,6 +14,14 @@ export interface ServiceItem {
   tags?: string[]
   cpu_percent?: number
   memory_mb?: number
+  memory_rss_mb?: number
+  memory_metric?: string
+  process_count?: number
+  zombie_count?: number
+  escaped_orphan_count?: number
+  dir_allocated_mb?: number
+  dir_quota_mb?: number
+  dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
 }
 

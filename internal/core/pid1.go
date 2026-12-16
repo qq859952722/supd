@@ -39,3 +39,29 @@ func SetupPID1IfNeeded(noPID1 bool) error {
 	}
 	return SetupPID1Mode()
 }
+
+// EnsureSubreaper 确保当前进程具备子孙孤儿收养能力（非 PID 1 场景下调用 PR_SET_CHILD_SUBREAPER）。
+func EnsureSubreaper() error {
+	if IsPID1() {
+		return nil
+	}
+	return SetupPID1Mode()
+}
+
+// BumpNoFileLimit 启动时尝试将 RLIMIT_NOFILE 软限制提升至 min(Hard, 65535)，
+// 避免复杂多进程虚拟系统服务触及过低的 1024 默认 FD 上限。
+func BumpNoFileLimit() {
+	var rlim unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rlim); err != nil {
+		return
+	}
+	const target uint64 = 65535
+	desired := rlim.Max
+	if desired > target {
+		desired = target
+	}
+	if rlim.Cur < desired {
+		rlim.Cur = desired
+		_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &rlim)
+	}
+}

@@ -214,6 +214,7 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 		spec.RootFS = sysEntry.RootFSPath
 		spec.ReadOnlyRoot = sysCfg.ReadOnly
 		spec.InheritHostNetFiles = sysCfg.EffectiveInheritHostNetFiles()
+		spec.TmpfsSizeMB = sysCfg.EffectiveTmpfsSizeMB()
 	}
 
 	credSpec := svcConfig.ToCredentialSpec()

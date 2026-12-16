@@ -73,6 +73,9 @@ export interface ServiceConfig {
   workdir?: string
   depends_on?: string[]
   tags?: string[]
+  max_dir_size_mb?: number
+  on_disk_exceeded?: 'alert' | 'stop' | ''
+  orphan_policy?: 'inherit' | 'ignore' | ''
   readiness?: ReadinessConfig
   restart?: RestartConfig
   stop?: StopConfig
@@ -155,6 +158,15 @@ export function serializeServiceConfig(config: ServiceConfig): string {
   if (config.tags?.length) {
     lines.push('tags:')
     for (const tag of config.tags) lines.push(`  - ${yamlStr(tag)}`)
+  }
+  if (config.max_dir_size_mb !== undefined && config.max_dir_size_mb > 0) {
+    lines.push(`max_dir_size_mb: ${config.max_dir_size_mb}`)
+  }
+  if (config.on_disk_exceeded) {
+    lines.push(`on_disk_exceeded: ${yamlStr(config.on_disk_exceeded)}`)
+  }
+  if (config.orphan_policy) {
+    lines.push(`orphan_policy: ${yamlStr(config.orphan_policy)}`)
   }
 
   if (config.readiness) {
@@ -365,6 +377,10 @@ interface FormState {
   signalReload: string
   signalRotateLogs: string
   signalGracefulQuit: string
+  // 空间配额与孤儿治理（v0.3.0 / 规格 v1.7）
+  maxDirSizeMb: string
+  onDiskExceeded: string
+  orphanPolicy: string
 }
 
 function defaultFormState(): FormState {
@@ -410,6 +426,9 @@ function defaultFormState(): FormState {
     signalReload: '',
     signalRotateLogs: '',
     signalGracefulQuit: '',
+    maxDirSizeMb: '',
+    onDiskExceeded: '',
+    orphanPolicy: '',
   }
 }
 
@@ -461,6 +480,9 @@ function formStateFromConfig(config?: Partial<ServiceConfig>): FormState {
     signalReload: config.signals?.reload ?? '',
     signalRotateLogs: config.signals?.rotate_logs ?? '',
     signalGracefulQuit: config.signals?.graceful_quit ?? '',
+    maxDirSizeMb: config.max_dir_size_mb && config.max_dir_size_mb > 0 ? String(config.max_dir_size_mb) : '',
+    onDiskExceeded: config.on_disk_exceeded ?? '',
+    orphanPolicy: config.orphan_policy ?? '',
   }
 }
 
@@ -510,6 +532,7 @@ const serviceFormSchema = z.object({
   maxFiles: intStr(1, 1000, '保留文件数 '),
   uid: intStr(1, 4294967295, 'UID '),
   gid: intStr(1, 4294967295, 'GID '),
+  maxDirSizeMb: intStr(0, 10_485_760, '目录空间配额 '),
 })
 
 type FormErrors = Partial<Record<keyof FormState, string>>
@@ -657,6 +680,16 @@ function buildConfig(form: FormState): ServiceConfig {
     if (form.signalGracefulQuit.trim()) config.signals.graceful_quit = form.signalGracefulQuit.trim()
   }
 
+  // 空间配额与孤儿治理
+  const maxDir = toInt(form.maxDirSizeMb)
+  if (maxDir !== undefined && maxDir > 0) config.max_dir_size_mb = maxDir
+  if (form.onDiskExceeded === 'alert' || form.onDiskExceeded === 'stop') {
+    config.on_disk_exceeded = form.onDiskExceeded
+  }
+  if (form.orphanPolicy === 'inherit' || form.orphanPolicy === 'ignore') {
+    config.orphan_policy = form.orphanPolicy
+  }
+
   return config
 }
 
@@ -675,6 +708,18 @@ const RESTART_POLICY_OPTIONS = [
   { value: 'always', label: 'always（总是重启）' },
   { value: 'on-failure', label: 'on-failure（失败时重启）' },
   { value: 'never', label: 'never（从不重启）' },
+]
+
+const ON_DISK_EXCEEDED_OPTIONS = [
+  { value: '', label: '默认（仅告警通知）' },
+  { value: 'alert', label: 'alert（仅告警通知）' },
+  { value: 'stop', label: 'stop（超限自动停止服务）' },
+]
+
+const ORPHAN_POLICY_OPTIONS = [
+  { value: '', label: '默认（继承全局策略）' },
+  { value: 'inherit', label: 'inherit（继承全局策略）' },
+  { value: 'ignore', label: 'ignore（豁免该服务孤儿进程）' },
 ]
 
 // ===== 辅助组件 =====
@@ -1379,6 +1424,45 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
               value={form.signalGracefulQuit}
               onChange={(e) => set('signalGracefulQuit', e.target.value)}
               placeholder="QUIT"
+            />
+          </Field>
+        </div>
+      </CollapsibleSection>
+
+      {/* 空间配额与孤儿治理 */}
+      <CollapsibleSection title="空间配额与孤儿治理（防爆盘 / 进程治理）" defaultOpen={false}>
+        <div className="grid grid-cols-3 gap-3">
+          <Field
+            label="目录空间配额（MB）"
+            hint="max_dir_size_mb，留空或 0 表示继承全局默认 / 不限"
+            error={errors.maxDirSizeMb}
+          >
+            <Input
+              type="number"
+              min={0}
+              value={form.maxDirSizeMb}
+              onChange={(e) => set('maxDirSizeMb', e.target.value)}
+              placeholder="0（不限）"
+            />
+          </Field>
+          <Field
+            label="超配额处置策略"
+            hint="on_disk_exceeded，超出配额时的动作"
+          >
+            <Select
+              value={form.onDiskExceeded}
+              onChange={(e) => set('onDiskExceeded', e.target.value)}
+              options={ON_DISK_EXCEEDED_OPTIONS}
+            />
+          </Field>
+          <Field
+            label="孤儿进程治理策略"
+            hint="orphan_policy，控制是否豁免该服务残留进程"
+          >
+            <Select
+              value={form.orphanPolicy}
+              onChange={(e) => set('orphanPolicy', e.target.value)}
+              options={ORPHAN_POLICY_OPTIONS}
             />
           </Field>
         </div>

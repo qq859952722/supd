@@ -1,0 +1,673 @@
+package guard
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/supdorg/supd/internal/config"
+)
+
+const (
+	maxDirScanInodes   = 100_000
+	maxDirScanDuration = 3 * time.Second
+)
+
+// SubdirUsage 服务目录下占用最高的子目录摘要。
+type SubdirUsage struct {
+	Name       string  `json:"name"`
+	SizeBytes  int64   `json:"size_bytes"`
+	SizeMB     float64 `json:"size_mb"`
+	FileCount  int     `json:"file_count"`
+}
+
+// ServiceStorageEntry 单个服务目录空间占用统计缓存项。
+type ServiceStorageEntry struct {
+	ServiceName      string        `json:"service_name"`
+	DirPath          string        `json:"dir_path"`
+	AllocatedBytes   int64         `json:"allocated_bytes"` // 真实物理块占用（Blocks*512），防稀疏文件误报
+	AllocatedMB      float64       `json:"allocated_mb"`
+	LogicalBytes     int64         `json:"logical_bytes"`
+	FileCount        int           `json:"file_count"`
+	Truncated        bool          `json:"truncated"` // 达到 10 万 inode 或 3s 上限时置 true
+	QuotaMB          int           `json:"quota_mb"`
+	OnDiskExceeded   string        `json:"on_disk_exceeded,omitempty"` // alert | stop
+	QuotaPercent     float64       `json:"quota_percent,omitempty"`
+	QuotaExceeded    bool          `json:"quota_exceeded"`
+	RecentWriteMB    float64       `json:"recent_write_mb,omitempty"` // /proc/<pid>/io 观测到的累计增量
+	TopSubdirs       []SubdirUsage `json:"top_subdirs"`
+	LastScannedAt    string        `json:"last_scanned_at,omitempty"`
+	ScanDurationMs   int64         `json:"scan_duration_ms,omitempty"`
+	NeverScanned     bool          `json:"never_scanned"`
+}
+
+// PartitionStorageStatus 工作目录所在分区零 I/O 水位快照。
+type PartitionStorageStatus struct {
+	Path            string  `json:"path"`
+	TotalMB         float64 `json:"total_mb"`
+	UsedMB          float64 `json:"used_mb"`
+	FreeMB          float64 `json:"free_mb"`
+	UsedPercent     float64 `json:"used_percent"`
+	Level           string  `json:"level"` // ok | warning | critical
+	WarnPercent     int     `json:"warn_percent"`
+	CriticalPercent int     `json:"critical_percent"`
+}
+
+// StorageOverviewResponse GET /api/system/storage 完整响应。
+type StorageOverviewResponse struct {
+	Enabled   bool                      `json:"enabled"`
+	Config    config.StorageGuardConfig `json:"config"`
+	Partition PartitionStorageStatus    `json:"partition"`
+	Services  []ServiceStorageEntry     `json:"services"`
+	TotalMB   float64                   `json:"total_services_mb"`
+}
+
+type persistedStorageCache struct {
+	UpdatedAt string                         `json:"updated_at"`
+	Services  map[string]ServiceStorageEntry `json:"services"`
+}
+
+// StorageGuardHooks 外部回调，解耦 core/api/store。
+type StorageGuardHooks struct {
+	GetServices   func() map[string]ServiceMeta
+	OnStopService func(serviceName string) error
+	OnNotify      func(level, content string)
+	OnEvent       func(payload map[string]any)
+}
+
+// StorageGuard 零空转唤醒的服务目录空间统计与防爆盘引擎。
+type StorageGuard struct {
+	mu           sync.Mutex
+	scanMu       sync.Mutex // singleflight 串行化后台目录扫描，防止并发 IOPS 抖动
+	baseDir      string
+	logDir       string
+	cfg          config.StorageGuardConfig
+	snapEngine   *ProcessSnapshotEngine
+	hooks        StorageGuardHooks
+
+	entries          map[string]ServiceStorageEntry
+	lastWriteBytes   map[string]uint64
+	lastScanTime     map[string]time.Time
+	quotaAlerted     map[string]bool
+	lastPartFreeMB   float64
+	partAlertLevel   string
+
+	stopCh  chan struct{}
+	stopped chan struct{}
+	started bool
+}
+
+// NewStorageGuard 创建低唤醒目录空间防爆盘引擎（启动时仅加载持久化缓存，0 次全盘扫描）。
+func NewStorageGuard(baseDir, logDir string, cfg config.StorageGuardConfig, snapEngine *ProcessSnapshotEngine, hooks StorageGuardHooks) *StorageGuard {
+	sg := &StorageGuard{
+		baseDir:        baseDir,
+		logDir:         logDir,
+		cfg:            cfg,
+		snapEngine:     snapEngine,
+		hooks:          hooks,
+		entries:        make(map[string]ServiceStorageEntry),
+		lastWriteBytes: make(map[string]uint64),
+		lastScanTime:   make(map[string]time.Time),
+		quotaAlerted:   make(map[string]bool),
+		partAlertLevel: "ok",
+		stopCh:         make(chan struct{}),
+		stopped:        make(chan struct{}),
+	}
+	sg.loadCacheFromDisk()
+	return sg
+}
+
+// Start 启动 60s 零磁盘 I/O 水位哨兵。
+func (sg *StorageGuard) Start(ctx context.Context) {
+	sg.mu.Lock()
+	if sg.started {
+		sg.mu.Unlock()
+		return
+	}
+	sg.started = true
+	sg.mu.Unlock()
+
+	go sg.runLoop(ctx)
+}
+
+// Stop 停止哨兵协程。
+func (sg *StorageGuard) Stop() {
+	sg.mu.Lock()
+	if !sg.started {
+		sg.mu.Unlock()
+		return
+	}
+	sg.mu.Unlock()
+	select {
+	case <-sg.stopCh:
+	default:
+		close(sg.stopCh)
+	}
+	<-sg.stopped
+}
+
+// UpdateConfig 运行期热更新配置。
+func (sg *StorageGuard) UpdateConfig(cfg config.StorageGuardConfig) {
+	sg.mu.Lock()
+	sg.cfg = cfg
+	sg.mu.Unlock()
+}
+
+func (sg *StorageGuard) runLoop(ctx context.Context) {
+	defer close(sg.stopped)
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sg.stopCh:
+			return
+		case <-ticker.C:
+			sg.mu.Lock()
+			enabled := sg.cfg.EffectiveEnabled()
+			sg.mu.Unlock()
+			if !enabled {
+				continue
+			}
+			sg.tickCheck(ctx)
+		}
+	}
+}
+
+// tickCheck 仅使用纯内存 Statfs + /proc/<pid>/io write_bytes 判定是否需要定向扫描活跃写入服务。
+func (sg *StorageGuard) tickCheck(ctx context.Context) {
+	part := sg.ReadPartitionStatus()
+
+	sg.mu.Lock()
+	cfg := sg.cfg
+	prevFree := sg.lastPartFreeMB
+	sg.lastPartFreeMB = part.FreeMB
+	prevLevel := sg.partAlertLevel
+	sg.partAlertLevel = part.Level
+	sg.mu.Unlock()
+
+	// 分区水位跃升告警
+	if part.Level != "ok" && part.Level != prevLevel {
+		level := "warning"
+		if part.Level == "critical" {
+			level = "error"
+		}
+		msg := fmt.Sprintf("工作目录所在分区空间紧张：已用 %.1f%%（剩余 %.1f MB / 总计 %.1f MB）",
+			part.UsedPercent, part.FreeMB, part.TotalMB)
+		if sg.hooks.OnNotify != nil {
+			sg.hooks.OnNotify(level, msg)
+		}
+		if sg.hooks.OnEvent != nil {
+			sg.hooks.OnEvent(map[string]any{
+				"category":     "storage_guard",
+				"level":        part.Level,
+				"used_percent": part.UsedPercent,
+				"free_mb":      part.FreeMB,
+				"message":      msg,
+			})
+		}
+	}
+
+	// 判断是否发生分区骤降（> 1GB）或处于紧急水位
+	urgentPartition := part.Level != "ok" || (prevFree > 0 && prevFree-part.FreeMB > 1024)
+
+	if sg.hooks.GetServices == nil {
+		return
+	}
+	services := sg.hooks.GetServices()
+	snap := sg.snapEngine.Snapshot(false)
+
+	triggerBytes := uint64(cfg.WriteTriggerMB) * 1024 * 1024
+	if triggerBytes == 0 {
+		triggerBytes = 100 << 20
+	}
+	cooldown := time.Duration(cfg.MinRescanMinutes) * time.Minute
+	if cooldown <= 0 {
+		cooldown = 15 * time.Minute
+	}
+
+	var toScan []ServiceMeta
+	now := time.Now()
+	sg.mu.Lock()
+	for name, sm := range services {
+		var curWrite uint64
+		if sm.PID > 0 {
+			for _, pid := range CollectServiceTreePIDs(snap, sm.PID, sm.PGID) {
+				curWrite += readProcWriteBytes(pid)
+			}
+		}
+		prevWrite := sg.lastWriteBytes[name]
+		var delta uint64
+		if curWrite >= prevWrite {
+			delta = curWrite - prevWrite
+		} else {
+			// 服务重启后 write_bytes 归零重新累计
+			delta = curWrite
+		}
+
+		// 更新展示用最近写入增量
+		if entry, ok := sg.entries[name]; ok {
+			entry.RecentWriteMB = float64(delta) / (1024 * 1024)
+			sg.entries[name] = entry
+		}
+
+		lastAt := sg.lastScanTime[name]
+		if (delta >= triggerBytes && now.Sub(lastAt) >= cooldown) || (urgentPartition && now.Sub(lastAt) >= cooldown) {
+			toScan = append(toScan, sm)
+			sg.lastWriteBytes[name] = curWrite
+		}
+	}
+	sg.mu.Unlock()
+
+	for _, sm := range toScan {
+		if ctx.Err() != nil {
+			return
+		}
+		sg.scanAndEvaluateService(sm)
+	}
+}
+
+// ReadPartitionStatus 纯内存读取工作目录所在分区水位（0 次物理寻道）。
+func (sg *StorageGuard) ReadPartitionStatus() PartitionStorageStatus {
+	sg.mu.Lock()
+	warnPct := sg.cfg.DiskWarnPercent
+	critPct := sg.cfg.DiskCriticalPercent
+	sg.mu.Unlock()
+	if warnPct <= 0 {
+		warnPct = 85
+	}
+	if critPct <= warnPct {
+		critPct = 95
+	}
+
+	st := PartitionStorageStatus{
+		Path:            sg.baseDir,
+		WarnPercent:     warnPct,
+		CriticalPercent: critPct,
+		Level:           "ok",
+	}
+	var stat syscall.Statfs_t
+	if sg.baseDir != "" {
+		if err := syscall.Statfs(sg.baseDir, &stat); err == nil && stat.Blocks > 0 && stat.Bsize > 0 {
+			total := float64(stat.Blocks*uint64(stat.Bsize)) / (1024 * 1024)
+			free := float64(stat.Bavail*uint64(stat.Bsize)) / (1024 * 1024)
+			used := total - free
+			if used < 0 {
+				used = 0
+			}
+			pct := (used / total) * 100
+			st.TotalMB = total
+			st.UsedMB = used
+			st.FreeMB = free
+			st.UsedPercent = pct
+			if pct >= float64(critPct) || free < 2048 {
+				st.Level = "critical"
+			} else if pct >= float64(warnPct) {
+				st.Level = "warning"
+			}
+		}
+	}
+	return st
+}
+
+// GetOverview 返回所有服务的目录空间占用缓存快照（绝不触发隐式磁盘遍历）。
+func (sg *StorageGuard) GetOverview() StorageOverviewResponse {
+	part := sg.ReadPartitionStatus()
+	services := map[string]ServiceMeta{}
+	if sg.hooks.GetServices != nil {
+		services = sg.hooks.GetServices()
+	}
+
+	sg.mu.Lock()
+	cfg := sg.cfg
+	out := make([]ServiceStorageEntry, 0, len(services))
+	var totalMB float64
+	for name, sm := range services {
+		entry, ok := sg.entries[name]
+		if !ok {
+			dir := sm.ServiceDir
+			if dir == "" {
+				dir = filepath.Join(sg.baseDir, "services", name)
+			}
+			entry = ServiceStorageEntry{
+				ServiceName:  name,
+				DirPath:      dir,
+				TopSubdirs:   []SubdirUsage{},
+				NeverScanned: true,
+			}
+		}
+		quota := sm.MaxDirSizeMB
+		if quota == 0 {
+			quota = cfg.DefaultServiceQuotaMB
+		}
+		entry.QuotaMB = quota
+		entry.OnDiskExceeded = sm.OnDiskExceeded
+		if entry.OnDiskExceeded == "" {
+			entry.OnDiskExceeded = "alert"
+		}
+		if quota > 0 && !entry.NeverScanned {
+			entry.QuotaPercent = (entry.AllocatedMB / float64(quota)) * 100
+			entry.QuotaExceeded = entry.AllocatedMB >= float64(quota)
+		} else {
+			entry.QuotaPercent = 0
+			entry.QuotaExceeded = false
+		}
+		totalMB += entry.AllocatedMB
+		out = append(out, entry)
+	}
+	sg.mu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AllocatedBytes != out[j].AllocatedBytes {
+			return out[i].AllocatedBytes > out[j].AllocatedBytes
+		}
+		return out[i].ServiceName < out[j].ServiceName
+	})
+
+	return StorageOverviewResponse{
+		Enabled:   cfg.EffectiveEnabled(),
+		Config:    cfg,
+		Partition: part,
+		Services:  out,
+		TotalMB:   totalMB,
+	}
+}
+
+// GetServiceEntry 获取单个服务的最新空间缓存（供服务详情页直接复用，0 磁盘读取）。
+func (sg *StorageGuard) GetServiceEntry(serviceName string) *ServiceStorageEntry {
+	sg.mu.Lock()
+	defer sg.mu.Unlock()
+	if e, ok := sg.entries[serviceName]; ok {
+		cp := e
+		return &cp
+	}
+	return nil
+}
+
+// RefreshService 用户手动点击刷新指定服务目录占用（或全部服务当 serviceName == ""）。
+func (sg *StorageGuard) RefreshService(serviceName string) ([]ServiceStorageEntry, error) {
+	if sg.hooks.GetServices == nil {
+		return nil, fmt.Errorf("services provider unavailable")
+	}
+	services := sg.hooks.GetServices()
+	if serviceName != "" {
+		sm, ok := services[serviceName]
+		if !ok {
+			return nil, fmt.Errorf("service %q not found", serviceName)
+		}
+		entry := sg.scanAndEvaluateService(sm)
+		return []ServiceStorageEntry{entry}, nil
+	}
+	res := make([]ServiceStorageEntry, 0, len(services))
+	for _, sm := range services {
+		res = append(res, sg.scanAndEvaluateService(sm))
+	}
+	return res, nil
+}
+
+func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta) ServiceStorageEntry {
+	sg.scanMu.Lock()
+	defer sg.scanMu.Unlock()
+
+	dir := sm.ServiceDir
+	if dir == "" {
+		dir = filepath.Join(sg.baseDir, "services", sm.Name)
+	}
+
+	start := time.Now()
+	allocBytes, logicalBytes, fileCount, truncated, topSubdirs := boundedScanDir(dir)
+	// 同时统计该服务在 logDir 下的日志占用
+	if sg.logDir != "" {
+		svcLogDir := filepath.Join(sg.logDir, "services", sm.Name)
+		if lAlloc, lLogical, lFiles, _, _ := boundedScanDir(svcLogDir); lAlloc > 0 {
+			allocBytes += lAlloc
+			logicalBytes += lLogical
+			fileCount += lFiles
+			topSubdirs = append(topSubdirs, SubdirUsage{
+				Name:      "(logs)",
+				SizeBytes: lAlloc,
+				SizeMB:    float64(lAlloc) / (1024 * 1024),
+				FileCount: lFiles,
+			})
+			sort.Slice(topSubdirs, func(i, j int) bool { return topSubdirs[i].SizeBytes > topSubdirs[j].SizeBytes })
+			if len(topSubdirs) > 3 {
+				topSubdirs = topSubdirs[:3]
+			}
+		}
+	}
+
+	sg.mu.Lock()
+	quota := sm.MaxDirSizeMB
+	if quota == 0 {
+		quota = sg.cfg.DefaultServiceQuotaMB
+	}
+	action := sm.OnDiskExceeded
+	if action == "" {
+		action = "alert"
+	}
+	allocMB := float64(allocBytes) / (1024 * 1024)
+	exceeded := quota > 0 && allocMB >= float64(quota)
+	var quotaPct float64
+	if quota > 0 {
+		quotaPct = (allocMB / float64(quota)) * 100
+	}
+
+	entry := ServiceStorageEntry{
+		ServiceName:    sm.Name,
+		DirPath:        dir,
+		AllocatedBytes: allocBytes,
+		AllocatedMB:    allocMB,
+		LogicalBytes:   logicalBytes,
+		FileCount:      fileCount,
+		Truncated:      truncated,
+		QuotaMB:        quota,
+		OnDiskExceeded: action,
+		QuotaPercent:   quotaPct,
+		QuotaExceeded:  exceeded,
+		TopSubdirs:     topSubdirs,
+		LastScannedAt:  time.Now().Format(time.RFC3339),
+		ScanDurationMs: time.Since(start).Milliseconds(),
+		NeverScanned:   false,
+	}
+	sg.entries[sm.Name] = entry
+	sg.lastScanTime[sm.Name] = time.Now()
+	alreadyAlerted := sg.quotaAlerted[sm.Name]
+	if exceeded {
+		sg.quotaAlerted[sm.Name] = true
+	} else {
+		delete(sg.quotaAlerted, sm.Name)
+	}
+	sg.mu.Unlock()
+
+	sg.saveCacheToDisk()
+
+	// 超配额处理（去重告警；显式配置 stop 时自动优雅停服止血）
+	if exceeded && !alreadyAlerted {
+		topDesc := ""
+		if len(topSubdirs) > 0 {
+			topDesc = fmt.Sprintf("，最大目录: %s (%.1f MB)", topSubdirs[0].Name, topSubdirs[0].SizeMB)
+		}
+		msg := fmt.Sprintf("服务 %s 目录空间超限：已用 %.1f MB / 配额 %d MB%s", sm.Name, allocMB, quota, topDesc)
+		if action == "stop" && sg.hooks.OnStopService != nil {
+			if err := sg.hooks.OnStopService(sm.Name); err != nil {
+				slog.Warn("防爆盘自动停服失败", "service", sm.Name, "error", err)
+				msg += fmt.Sprintf("（自动停服失败: %v）", err)
+			} else {
+				msg += "（已按 on_disk_exceeded=stop 自动优雅停服止血）"
+			}
+		}
+		if sg.hooks.OnNotify != nil {
+			sg.hooks.OnNotify("warning", msg)
+		}
+		if sg.hooks.OnEvent != nil {
+			sg.hooks.OnEvent(map[string]any{
+				"category": "storage_guard",
+				"service":  sm.Name,
+				"used_mb":  allocMB,
+				"quota_mb": quota,
+				"action":   action,
+				"message":  msg,
+			})
+		}
+	}
+	return entry
+}
+
+// boundedScanDir 有界同设备物理块目录扫描器：
+// 1. 严格 st_dev 同文件系统守卫（不跨进外挂大容量影视盘）
+// 2. 不跟随软链接
+// 3. 使用 Blocks*512 真实分配块（免疫 BT 稀疏文件误报）
+// 4. 上限 100,000 文件条目或 3 秒耗时，每 2000 项微让步防 IOPS 抖动
+func boundedScanDir(root string) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage) {
+	rootInfo, err := os.Lstat(root)
+	if err != nil || !rootInfo.IsDir() {
+		return 0, 0, 0, false, []SubdirUsage{}
+	}
+	var rootDev uint64
+	if st, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
+		rootDev = uint64(st.Dev)
+	}
+
+	deadline := time.Now().Add(maxDirScanDuration)
+	subdirSizes := make(map[string]*SubdirUsage)
+	inodes := 0
+	errStop := fmt.Errorf("bounded_stop")
+
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		inodes++
+		if inodes%2000 == 0 {
+			runtime.Gosched()
+			if inodes >= maxDirScanInodes || time.Now().After(deadline) {
+				truncated = true
+				return errStop
+			}
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && rootDev != 0 && uint64(st.Dev) != rootDev {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+
+		var aBytes int64
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
+			aBytes = st.Blocks * 512
+		} else {
+			aBytes = info.Size()
+		}
+		allocBytes += aBytes
+		logicalBytes += info.Size()
+		fileCount++
+
+		if rel, rerr := filepath.Rel(root, path); rerr == nil && rel != "." {
+			topName := rel
+			if idx := indexSep(rel); idx > 0 {
+				topName = rel[:idx]
+			} else {
+				topName = "(根目录文件)"
+			}
+			su := subdirSizes[topName]
+			if su == nil {
+				su = &SubdirUsage{Name: topName}
+				subdirSizes[topName] = su
+			}
+			su.SizeBytes += aBytes
+			su.FileCount++
+		}
+		return nil
+	})
+
+	topSubdirs = make([]SubdirUsage, 0, len(subdirSizes))
+	for _, su := range subdirSizes {
+		su.SizeMB = float64(su.SizeBytes) / (1024 * 1024)
+		topSubdirs = append(topSubdirs, *su)
+	}
+	sort.Slice(topSubdirs, func(i, j int) bool { return topSubdirs[i].SizeBytes > topSubdirs[j].SizeBytes })
+	if len(topSubdirs) > 3 {
+		topSubdirs = topSubdirs[:3]
+	}
+	return allocBytes, logicalBytes, fileCount, truncated, topSubdirs
+}
+
+func indexSep(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == filepath.Separator {
+			return i
+		}
+	}
+	return -1
+}
+
+func (sg *StorageGuard) cachePath() string {
+	return filepath.Join(sg.baseDir, ".supd", "storage_cache.json")
+}
+
+func (sg *StorageGuard) loadCacheFromDisk() {
+	if sg.baseDir == "" {
+		return
+	}
+	data, err := os.ReadFile(sg.cachePath())
+	if err != nil {
+		return
+	}
+	var c persistedStorageCache
+	if err := json.Unmarshal(data, &c); err != nil || c.Services == nil {
+		return
+	}
+	for k, v := range c.Services {
+		sg.entries[k] = v
+		if t, err := time.Parse(time.RFC3339, v.LastScannedAt); err == nil {
+			sg.lastScanTime[k] = t
+		}
+	}
+}
+
+func (sg *StorageGuard) saveCacheToDisk() {
+	if sg.baseDir == "" {
+		return
+	}
+	sg.mu.Lock()
+	cp := make(map[string]ServiceStorageEntry, len(sg.entries))
+	for k, v := range sg.entries {
+		cp[k] = v
+	}
+	sg.mu.Unlock()
+
+	payload, err := json.Marshal(persistedStorageCache{
+		UpdatedAt: time.Now().Format(time.RFC3339),
+		Services:  cp,
+	})
+	if err != nil {
+		return
+	}
+	p := sg.cachePath()
+	_ = os.MkdirAll(filepath.Dir(p), 0755)
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, payload, 0644); err == nil {
+		_ = os.Rename(tmp, p)
+	}
+}

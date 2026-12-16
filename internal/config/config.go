@@ -22,8 +22,57 @@ type Settings struct {
 	ExtensionDefaultTimeoutSeconds int      `yaml:"extension_default_timeout_seconds" json:"extension_default_timeout_seconds"`
 	ExtensionHardLimitSeconds      int      `yaml:"extension_hard_limit_seconds" json:"extension_hard_limit_seconds"`
 	RunHistoryRetentionSeconds     int      `yaml:"run_history_retention_seconds" json:"run_history_retention_seconds"`
-	FileHistoryVersions            int      `yaml:"file_history_versions" json:"file_history_versions"`
-	MaxUploadSizeMB                int      `yaml:"max_upload_size_mb" json:"max_upload_size_mb"`
+	FileHistoryVersions            int                `yaml:"file_history_versions" json:"file_history_versions"`
+	MaxUploadSizeMB                int                `yaml:"max_upload_size_mb" json:"max_upload_size_mb"`
+	OrphanGuard                    OrphanGuardConfig  `yaml:"orphan_guard,omitempty" json:"orphan_guard"`
+	StorageGuard                   StorageGuardConfig `yaml:"storage_guard,omitempty" json:"storage_guard"`
+}
+
+// OrphanGuardConfig 容器孤儿进程自动识别与治理配置（规格 v1.7）
+type OrphanGuardConfig struct {
+	Mode                 string   `yaml:"mode" json:"mode"`                                     // auto | enabled | disabled
+	ScanIntervalSeconds  int      `yaml:"scan_interval_seconds" json:"scan_interval_seconds"`   // 0=自适应, 10..3600=固定秒数
+	ConfirmSeconds       int      `yaml:"confirm_seconds" json:"confirm_seconds"`               // 1..30, 默认 3
+	CleanupOnServiceStop *bool    `yaml:"cleanup_on_service_stop" json:"cleanup_on_service_stop"` // 默认 true
+	AutoAction           string   `yaml:"auto_action" json:"auto_action"`                       // observe | reap_residual | reap_all
+	GracePeriodSeconds   int      `yaml:"grace_period_seconds" json:"grace_period_seconds"`     // 5..3600, 默认 30
+	KillTimeoutSeconds   int      `yaml:"kill_timeout_seconds" json:"kill_timeout_seconds"`     // 1..60, 默认 5
+	NotifyOnAction       *bool    `yaml:"notify_on_action" json:"notify_on_action"`             // 默认 true
+	MaxMemoryMB          int      `yaml:"max_memory_mb" json:"max_memory_mb"`                   // 0=不限
+	MaxLifetimeMinutes   int      `yaml:"max_lifetime_minutes" json:"max_lifetime_minutes"`     // 0=不限
+	MaxOrphanCount       int      `yaml:"max_orphan_count" json:"max_orphan_count"`             // 0=不限
+	IgnoreCommands       []string `yaml:"ignore_commands" json:"ignore_commands"`
+}
+
+func (c *OrphanGuardConfig) EffectiveCleanupOnServiceStop() bool {
+	if c == nil || c.CleanupOnServiceStop == nil {
+		return true
+	}
+	return *c.CleanupOnServiceStop
+}
+
+func (c *OrphanGuardConfig) EffectiveNotifyOnAction() bool {
+	if c == nil || c.NotifyOnAction == nil {
+		return true
+	}
+	return *c.NotifyOnAction
+}
+
+// StorageGuardConfig 低唤醒服务目录空间统计与防爆盘配置（规格 v1.7）
+type StorageGuardConfig struct {
+	Enabled               *bool `yaml:"enabled" json:"enabled"`                                 // 默认 true
+	DiskWarnPercent       int   `yaml:"disk_warn_percent" json:"disk_warn_percent"`             // 默认 85
+	DiskCriticalPercent   int   `yaml:"disk_critical_percent" json:"disk_critical_percent"`     // 默认 95
+	WriteTriggerMB        int   `yaml:"write_trigger_mb" json:"write_trigger_mb"`               // 默认 100
+	MinRescanMinutes      int   `yaml:"min_rescan_minutes" json:"min_rescan_minutes"`           // 默认 15
+	DefaultServiceQuotaMB int   `yaml:"default_service_quota_mb" json:"default_service_quota_mb"` // 0=不限
+}
+
+func (c *StorageGuardConfig) EffectiveEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
 }
 
 // Config 全局配置

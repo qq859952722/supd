@@ -26,8 +26,11 @@ type ServiceConfig struct {
 	GID         int      `yaml:"gid"`    // UID 模式：直接指定 gid（0 表示 = uid）
 	Groups      []int    `yaml:"groups"` // UID 模式：补充组 gid 列表
 	Workdir     string   `yaml:"workdir"`
-	DependsOn   []string `yaml:"depends_on"`
-	Tags        []string `yaml:"tags"`
+	DependsOn      []string `yaml:"depends_on"`
+	Tags           []string `yaml:"tags"`
+	MaxDirSizeMB   int      `yaml:"max_dir_size_mb,omitempty"`
+	OnDiskExceeded string   `yaml:"on_disk_exceeded,omitempty"` // "" | "alert" | "stop"
+	OrphanPolicy   string   `yaml:"orphan_policy,omitempty"`    // "" | "inherit" | "ignore"
 
 	Readiness *ReadinessConfig `yaml:"readiness"`
 	Restart   *RestartConfig   `yaml:"restart"`

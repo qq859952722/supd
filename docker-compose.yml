@@ -28,8 +28,9 @@ services:
     network_mode: host          # 直接使用宿主机网络（家庭 NAS 场景，无需端口映射）
     user: "0:0"                 # 以 root 运行（dropbear 需 root 写 host key + 用户切换；非 root 时 dropbear-ssh 服务启动失败）
     cap_add:
-      - SYS_PTRACE               # 允许精确读取非 root 服务的 socket inode，用于端口探测
+      - SYS_PTRACE               # 允许精确读取非 root 服务的 socket inode、PSS 内存与 Mount NS 溯源
       - SYS_ADMIN                # 仅启用虚拟系统（systems/）或服务虚拟路径（mounts）时需要
+    shm_size: "512m"             # 避免虚拟系统内浏览器/FFmpeg/数据库触达 Docker 默认 64MB /dev/shm 上限导致 SIGBUS
     restart: unless-stopped
     volumes:
       - ./etc:/etc/supd

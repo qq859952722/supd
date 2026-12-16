@@ -48,6 +48,54 @@ func IsManagedPID(pid int) bool {
 	return ok
 }
 
+// ListManagedPIDs 返回当前受管子进程 PID 快照，供孤儿巡检器排除受管树。
+func ListManagedPIDs() map[int]struct{} {
+	managedPIDMu.RLock()
+	defer managedPIDMu.RUnlock()
+	out := make(map[int]struct{}, len(managedPIDSet))
+	for pid := range managedPIDSet {
+		out[pid] = struct{}{}
+	}
+	return out
+}
+
+// RunManagedCommand 启动并等待 exec.Cmd，期间将其 PID 注册到全局受管表，
+// 防止 PID 1 ZombieReaper 抢收以及孤儿治理器误判。
+func RunManagedCommand(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
+	RegisterManagedPID(pid)
+	defer UnregisterManagedPID(pid)
+	return cmd.Wait()
+}
+
+// readMountNSInode 读取指定 PID 的 /proc/<pid>/ns/mnt 命名空间 inode 号（失败返回 0）。
+func readMountNSInode(pid int) uint64 {
+	if pid <= 0 {
+		return 0
+	}
+	link, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/mnt", pid))
+	if err != nil {
+		return 0
+	}
+	// 格式: "mnt:[4026532199]"
+	const prefix = "mnt:["
+	if len(link) > len(prefix)+1 && link[:len(prefix)] == prefix && link[len(link)-1] == ']' {
+		var inode uint64
+		for i := len(prefix); i < len(link)-1; i++ {
+			c := link[i]
+			if c < '0' || c > '9' {
+				return 0
+			}
+			inode = inode*10 + uint64(c-'0')
+		}
+		return inode
+	}
+	return 0
+}
+
 // Process 代表一个被监督的子进程
 // REQ-F-006: fork+exec+进程组
 // REQ-F-011: 进程管理核心机制
@@ -57,14 +105,16 @@ type Process struct {
 	displayCommand []string // 隔离进程记录真实目标命令，供 pidfile 与 ReapOrphans 校验
 	pid            int
 	pgid           int
-	startTime time.Time    // 进程启动时间
-	done      chan struct{} // 进程退出信号
-	stdout    io.ReadCloser
-	stderr    io.ReadCloser
-	waitOnce  sync.Once     // 确保 Wait 只执行一次
-	exitCode  int           // 缓存退出码，供多次 Wait 调用使用
-	signaled  bool          // 缓存信号标记
-	sig       syscall.Signal // 缓存信号
+	mountNSInode   uint64        // 进程所属 Mount Namespace inode（隔离服务血缘溯源）
+	startTime      time.Time     // 进程启动时间
+	done           chan struct{} // 进程退出信号
+	stdout         io.ReadCloser
+	stderr         io.ReadCloser
+	closePipesOnce sync.Once
+	waitOnce       sync.Once      // 确保 Wait 只执行一次
+	exitCode       int            // 缓存退出码，供多次 Wait 调用使用
+	signaled       bool           // 缓存信号标记
+	sig            syscall.Signal // 缓存信号
 }
 
 // StartProcess 启动子进程
@@ -129,14 +179,15 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 	RegisterManagedPID(cmd.Process.Pid)
 
 	p := &Process{
-		name:      name,
-		cmd:       cmd,
-		pid:       cmd.Process.Pid,
-		pgid:      cmd.Process.Pid, // Setpgid=true 时 PGID == PID
-		startTime: time.Now(),
-		done:      make(chan struct{}),
-		stdout:    stdoutR,
-		stderr:    stderrR,
+		name:         name,
+		cmd:          cmd,
+		pid:          cmd.Process.Pid,
+		pgid:         cmd.Process.Pid, // Setpgid=true 时 PGID == PID
+		mountNSInode: readMountNSInode(cmd.Process.Pid),
+		startTime:    time.Now(),
+		done:         make(chan struct{}),
+		stdout:       stdoutR,
+		stderr:       stderrR,
 	}
 
 	return p, nil
@@ -228,6 +279,23 @@ func (p *Process) Command() []string {
 // Done 返回进程退出channel
 func (p *Process) Done() <-chan struct{} {
 	return p.done
+}
+
+// MountNSInode 返回进程启动时记录的 Mount Namespace inode（0 表示不可用）
+func (p *Process) MountNSInode() uint64 {
+	return p.mountNSInode
+}
+
+// ClosePipes 幂等关闭 stdout/stderr 管道读端，防止脱管孤儿继承写端导致读取协程永久阻塞。
+func (p *Process) ClosePipes() {
+	p.closePipesOnce.Do(func() {
+		if p.stdout != nil {
+			_ = p.stdout.Close()
+		}
+		if p.stderr != nil {
+			_ = p.stderr.Close()
+		}
+	})
 }
 
 // StdoutPipe 返回stdout pipe

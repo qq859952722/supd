@@ -27,6 +27,7 @@ import {
   FolderOpen,
   Settings,
   PlaySquare,
+  ShieldAlert,
   Search,
   User,
   Moon,
@@ -38,20 +39,35 @@ import { useState, useCallback, useEffect } from 'react'
 
 const queryClient = createQueryClient()
 
-function NavItem({ to, icon: Icon, label }: { to: string; icon: React.ComponentType<{ className?: string }>; label: string }) {
+function NavItem({
+  to,
+  icon: Icon,
+  label,
+  badge,
+}: {
+  to: string
+  icon: React.ComponentType<{ className?: string }>
+  label: string
+  badge?: number
+}) {
   return (
     <NavLink
       to={to}
       className={({ isActive }) =>
-        `flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+        `flex items-center gap-1.5 px-2.5 py-1.5 xl:px-3 xl:py-2 rounded-md text-xs xl:text-sm font-medium transition-colors whitespace-nowrap ${
           isActive
             ? 'bg-[var(--color-surface-hover)] text-[var(--color-brand-primary)]'
             : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)]'
         }`
       }
     >
-      <Icon className="h-4 w-4" />
+      <Icon className="h-3.5 w-3.5 xl:h-4 xl:w-4 shrink-0" />
       <span>{label}</span>
+      {badge != null && badge > 0 && (
+        <span className="ml-0.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-500">
+          {badge}
+        </span>
+      )}
     </NavLink>
   )
 }
@@ -155,6 +171,13 @@ function AppLayout() {
     queryFn: () => apiGet<{ status: string }>('/api/health', undefined, true),
     refetchInterval: 10_000,
     retry: 1,
+  })
+
+  // v0.3.0: 复用 supd-status 获取孤儿计数，用于顶栏「进程治理」实时角标
+  const { data: navSystemStatus } = useQuery({
+    queryKey: ['supd-status'],
+    queryFn: () => apiGet<{ orphan_count?: number }>('/api/system/status', undefined, true),
+    refetchInterval: 10_000,
   })
 
   // REQ-U-017: Ctrl+K打开全局搜索
@@ -285,29 +308,30 @@ function AppLayout() {
             <span className="text-sm font-semibold text-[var(--color-text-primary)]">{t.app.title}</span>
           </div>
 
-          {/* 8个Tab导航（含操作中心；v0.1.0 起 7→8） */}
-          <nav className="flex items-center gap-1 shrink-0">
+          {/* 10个Tab导航（v0.3.0 新增顶层进程治理页，1024px+ 紧凑自适应不溢出） */}
+          <nav className="flex items-center gap-0.5 xl:gap-1 shrink-0">
             <NavItem to="/" icon={LayoutDashboard} label={t.nav.dashboard} />
             <NavItem to="/services" icon={Server} label={t.nav.services} />
             <NavItem to="/extensions" icon={Puzzle} label={t.nav.extensions} />
             <NavItem to="/systems" icon={HardDrive} label={t.nav.systems} />
             <NavItem to="/cron" icon={Clock} label={t.nav.schedules} />
             <NavItem to="/operations" icon={PlaySquare} label={t.nav.operations} />
+            <NavItem to="/orphans" icon={ShieldAlert} label={t.nav.orphans} badge={navSystemStatus?.orphan_count} />
             <NavItem to="/events" icon={Radio} label={t.nav.events} />
             <NavItem to="/files" icon={FolderOpen} label={t.nav.files} />
             <NavItem to="/settings" icon={Settings} label={t.nav.settings} />
           </nav>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {/* 全局搜索按钮 */}
+        <div className="flex items-center gap-1.5 xl:gap-2 shrink-0">
+          {/* 全局搜索按钮（小屏折叠文案为紧凑 ⌘K） */}
           <button
             onClick={() => setSearchOpen(!searchOpen)}
-            className="flex items-center gap-2 rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-secondary)] px-3 py-1.5 text-sm text-[var(--color-text-tertiary)] hover:border-[var(--color-border-focus)] transition-colors"
+            className="flex items-center gap-1.5 rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-secondary)] px-2.5 py-1.5 text-xs xl:text-sm text-[var(--color-text-tertiary)] hover:border-[var(--color-border-focus)] transition-colors"
           >
             <Search className="h-3.5 w-3.5" />
-            <span>{t.search.placeholder}</span>
-            <kbd className="ml-4 rounded border border-[var(--color-border-primary)] px-1.5 py-0.5 text-xs">⌘K</kbd>
+            <span className="hidden xl:inline">{t.search.placeholder}</span>
+            <kbd className="xl:ml-2 rounded border border-[var(--color-border-primary)] px-1 py-0.5 text-[10px]">⌘K</kbd>
           </button>
 
           {/* 铃铛红点（节点 09-3）：位于全局搜索与用户菜单之间 */}

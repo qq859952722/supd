@@ -18,6 +18,7 @@ const SettingsPage = lazy(() => import('@/pages/Settings'))
 const OperationsPage = lazy(() => import('@/pages/Operations'))
 const NotificationsPage = lazy(() => import('@/pages/Notifications'))
 const SystemsPage = lazy(() => import('@/pages/Systems'))
+const OrphansPage = lazy(() => import('@/pages/Orphans'))
 
 // 懒加载页面兜底
 function PageLoading() {
@@ -62,6 +63,10 @@ export const router = createBrowserRouter([
       {
         path: 'operations',
         element: <Suspense fallback={<PageLoading />}><OperationsPage /></Suspense>,
+      },
+      {
+        path: 'orphans',
+        element: <Suspense fallback={<PageLoading />}><OrphansPage /></Suspense>,
       },
       {
         path: 'notifications',

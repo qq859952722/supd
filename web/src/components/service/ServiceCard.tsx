@@ -43,10 +43,12 @@ interface ServiceCardProps {
   tags?: string[]
   cpu_percent?: number
   memory_mb?: number
+  dir_allocated_mb?: number
+  dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
 }
 
-export function ServiceCard({ name, status, uptime, restart_count, icon, tags, cpu_percent, memory_mb, ports }: ServiceCardProps) {
+export function ServiceCard({ name, status, uptime, restart_count, icon, tags, cpu_percent, memory_mb, dir_allocated_mb, dir_quota_exceeded, ports }: ServiceCardProps) {
   const [showHistory, setShowHistory] = useState(false)
   const isRunning = status === 'up' || status === 'ready' || status === 'starting'
   const isStopped = status === 'pending' || status === 'down' || status === 'failed'
@@ -67,11 +69,16 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
             </Link>
             <Badge variant={stateVariantMap[status]}>{t.status[status]}</Badge>
           </div>
-          <div className="mt-3 flex items-center gap-4 text-xs text-[var(--color-text-tertiary)]">
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--color-text-tertiary)]">
             <span>{t.service.uptime}: {formatUptime(uptime)}</span>
             <span>{t.service.restarts}: {restart_count}</span>
             {cpu_percent != null && <span>CPU: {cpu_percent.toFixed(1)}%</span>}
             {memory_mb != null && <span>内存: {memory_mb.toFixed(1)}MB</span>}
+            {dir_allocated_mb != null && dir_allocated_mb > 0 && (
+              <span className={dir_quota_exceeded ? 'text-red-500 font-medium' : ''}>
+                空间: {dir_allocated_mb >= 1024 ? `${(dir_allocated_mb / 1024).toFixed(2)}GB` : `${dir_allocated_mb.toFixed(1)}MB`}
+              </span>
+            )}
           </div>
           {/* 端口展示：最多3个，HTTP优先，前端浏览器探测判定 */}
           {displayPorts.length > 0 && (

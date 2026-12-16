@@ -36,11 +36,13 @@ type SettingsResponse struct {
 	ExtensionDefaultTimeoutSeconds int      `json:"extension_default_timeout_seconds"`
 	ExtensionHardLimitSeconds      int      `json:"extension_hard_limit_seconds"`
 	RunHistoryRetentionSeconds     int      `json:"run_history_retention_seconds"`
-	FileHistoryVersions            int      `json:"file_history_versions"`
-	MaxUploadSizeMB                int      `json:"max_upload_size_mb"`
-	EnvFiles                       []string               `json:"env_files,omitempty"`
-	ExtensionDirs                  []string               `json:"extension_dirs,omitempty"`
-	Defaults                       *config.DefaultRestart `json:"defaults,omitempty"`
+	FileHistoryVersions            int                       `json:"file_history_versions"`
+	MaxUploadSizeMB                int                       `json:"max_upload_size_mb"`
+	OrphanGuard                    config.OrphanGuardConfig  `json:"orphan_guard"`
+	StorageGuard                   config.StorageGuardConfig `json:"storage_guard"`
+	EnvFiles                       []string                  `json:"env_files,omitempty"`
+	ExtensionDirs                  []string                  `json:"extension_dirs,omitempty"`
+	Defaults                       *config.DefaultRestart    `json:"defaults,omitempty"`
 }
 
 // SettingsUpdateRequest PUT /api/settings 的请求体
@@ -82,7 +84,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		RunHistoryRetentionSeconds:     settings.RunHistoryRetentionSeconds,
 		FileHistoryVersions:            settings.FileHistoryVersions,
 		MaxUploadSizeMB:                settings.MaxUploadSizeMB,
-		EnvFiles:      s.settingsProvider.GetEnvFiles(),
+		OrphanGuard:                    settings.OrphanGuard,
+		StorageGuard:                   settings.StorageGuard,
+		EnvFiles:                       s.settingsProvider.GetEnvFiles(),
 		ExtensionDirs: s.settingsProvider.GetExtensionDirs(),
 		Defaults:      nil,
 	}
@@ -115,6 +119,14 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err := s.settingsProvider.UpdateSettings(&req.Settings); err != nil {
 		respondError(w, errors.ErrInternal, err.Error())
 		return
+	}
+	if updated := s.settingsProvider.GetSettings(); updated != nil {
+		if s.orphanGuard != nil {
+			s.orphanGuard.UpdateConfig(updated.OrphanGuard)
+		}
+		if s.storageGuard != nil {
+			s.storageGuard.UpdateConfig(updated.StorageGuard)
+		}
 	}
 
 

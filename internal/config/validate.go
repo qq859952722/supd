@@ -66,6 +66,56 @@ func ValidateConfig(cfg *Config) error {
 		return fmt.Errorf("settings.max_upload_size_mb: must be positive, got %d", s.MaxUploadSizeMB)
 	}
 
+	// orphan_guard 校验
+	og := &s.OrphanGuard
+	validOrphanModes := map[string]bool{"auto": true, "enabled": true, "disabled": true}
+	if !validOrphanModes[og.Mode] {
+		return fmt.Errorf("settings.orphan_guard.mode: invalid value %q, must be one of: auto, enabled, disabled", og.Mode)
+	}
+	if og.ScanIntervalSeconds < 0 || (og.ScanIntervalSeconds > 0 && (og.ScanIntervalSeconds < 10 || og.ScanIntervalSeconds > 3600)) {
+		return fmt.Errorf("settings.orphan_guard.scan_interval_seconds: must be 0 (adaptive) or between 10 and 3600, got %d", og.ScanIntervalSeconds)
+	}
+	if og.ConfirmSeconds < 1 || og.ConfirmSeconds > 30 {
+		return fmt.Errorf("settings.orphan_guard.confirm_seconds: must be between 1 and 30, got %d", og.ConfirmSeconds)
+	}
+	validAutoActions := map[string]bool{"observe": true, "reap_residual": true, "reap_all": true}
+	if !validAutoActions[og.AutoAction] {
+		return fmt.Errorf("settings.orphan_guard.auto_action: invalid value %q, must be one of: observe, reap_residual, reap_all", og.AutoAction)
+	}
+	if og.GracePeriodSeconds < 5 || og.GracePeriodSeconds > 3600 {
+		return fmt.Errorf("settings.orphan_guard.grace_period_seconds: must be between 5 and 3600, got %d", og.GracePeriodSeconds)
+	}
+	if og.KillTimeoutSeconds < 1 || og.KillTimeoutSeconds > 60 {
+		return fmt.Errorf("settings.orphan_guard.kill_timeout_seconds: must be between 1 and 60, got %d", og.KillTimeoutSeconds)
+	}
+	if og.MaxMemoryMB < 0 {
+		return fmt.Errorf("settings.orphan_guard.max_memory_mb: must be non-negative, got %d", og.MaxMemoryMB)
+	}
+	if og.MaxLifetimeMinutes < 0 {
+		return fmt.Errorf("settings.orphan_guard.max_lifetime_minutes: must be non-negative, got %d", og.MaxLifetimeMinutes)
+	}
+	if og.MaxOrphanCount < 0 {
+		return fmt.Errorf("settings.orphan_guard.max_orphan_count: must be non-negative, got %d", og.MaxOrphanCount)
+	}
+
+	// storage_guard 校验
+	sg := &s.StorageGuard
+	if sg.DiskWarnPercent < 50 || sg.DiskWarnPercent > 98 {
+		return fmt.Errorf("settings.storage_guard.disk_warn_percent: must be between 50 and 98, got %d", sg.DiskWarnPercent)
+	}
+	if sg.DiskCriticalPercent <= sg.DiskWarnPercent || sg.DiskCriticalPercent > 99 {
+		return fmt.Errorf("settings.storage_guard.disk_critical_percent (%d) must be greater than disk_warn_percent (%d) and <= 99", sg.DiskCriticalPercent, sg.DiskWarnPercent)
+	}
+	if sg.WriteTriggerMB < 10 || sg.WriteTriggerMB > 102400 {
+		return fmt.Errorf("settings.storage_guard.write_trigger_mb: must be between 10 and 102400, got %d", sg.WriteTriggerMB)
+	}
+	if sg.MinRescanMinutes < 1 || sg.MinRescanMinutes > 1440 {
+		return fmt.Errorf("settings.storage_guard.min_rescan_minutes: must be between 1 and 1440, got %d", sg.MinRescanMinutes)
+	}
+	if sg.DefaultServiceQuotaMB < 0 {
+		return fmt.Errorf("settings.storage_guard.default_service_quota_mb: must be non-negative, got %d", sg.DefaultServiceQuotaMB)
+	}
+
 	// restart policy 校验
 	d := &cfg.Defaults.Restart
 	validPolicies := map[string]bool{"always": true, "on-failure": true, "never": true}

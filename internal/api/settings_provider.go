@@ -26,6 +26,9 @@ func (p *ConfigSettingsProvider) GetSettings() *config.Settings {
 	if p.Config.Settings.LocalNetworks != nil {
 		cp.LocalNetworks = append([]string(nil), p.Config.Settings.LocalNetworks...)
 	}
+	if p.Config.Settings.OrphanGuard.IgnoreCommands != nil {
+		cp.OrphanGuard.IgnoreCommands = append([]string(nil), p.Config.Settings.OrphanGuard.IgnoreCommands...)
+	}
 	return &cp
 }
 
@@ -49,7 +52,7 @@ func (p *ConfigSettingsProvider) UpdateSettings(settings *config.Settings) error
 	if err := config.ValidateConfig(&candidate); err != nil {
 		return fmt.Errorf("invalid settings: %w", err)
 	}
-	p.Config.Settings = next
+	p.Config.Settings = candidate.Settings
 	return p.writeConfigFileLocked()
 }
 

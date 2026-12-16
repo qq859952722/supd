@@ -36,9 +36,11 @@ type VirtualSystemItem struct {
 	OSName              string            `json:"os_name,omitempty"`
 	ReadOnly            bool              `json:"readonly"`
 	InheritHostNetFiles bool              `json:"inherit_host_net_files"`
+	TmpfsSizeMB         int               `json:"tmpfs_size_mb"`
 	Env                 map[string]string `json:"env"`
 	Mounts              []string          `json:"mounts"`
 	BoundServices       []string          `json:"bound_services"`
+	OrphanCount         int               `json:"orphan_count,omitempty"`
 	DiskUsageBytes      int64             `json:"disk_usage_bytes"`
 	ParseError          string            `json:"parse_error,omitempty"`
 }
@@ -48,6 +50,7 @@ type UpdateVirtualSystemRequest struct {
 	Description         string            `json:"description"`
 	ReadOnly            bool              `json:"readonly"`
 	InheritHostNetFiles *bool             `json:"inherit_host_net_files,omitempty"`
+	TmpfsSizeMB         int               `json:"tmpfs_size_mb,omitempty"`
 	Env                 map[string]string `json:"env"`
 	Mounts              []string          `json:"mounts"`
 }
@@ -77,6 +80,10 @@ type CoreVirtualSystemProvider struct {
 	// G-06-001 修复：磁盘占用缓存（60s TTL），避免持 RLock 遍历 rootfs/
 	sizeMu    sync.Mutex
 	sizeCache map[string]cachedDirSize
+
+	// v0.3.0 孤儿治理联动：删除虚拟系统前清扫残留孤儿 + 卡片透出关联孤儿数
+	OnBeforeSystemDelete func(systemName string)
+	GetOrphanCounts      func() map[string]int
 }
 
 type cachedDirSize struct {
@@ -143,16 +150,21 @@ func (p *CoreVirtualSystemProvider) buildItem(se *watch.SystemEntry, boundServic
 		OSID:                osID,
 		OSName:              osName,
 		InheritHostNetFiles: true,
+		TmpfsSizeMB:         512,
 		Env:                 map[string]string{},
 		Mounts:              []string{},
 		BoundServices:       boundServices,
 		DiskUsageBytes:      p.getCachedDirSize(se.Name, se.RootFSPath),
 		ParseError:          se.ParseError,
 	}
+	if p.GetOrphanCounts != nil {
+		item.OrphanCount = p.GetOrphanCounts()[se.Name]
+	}
 	if se.Config != nil {
 		item.Description = se.Config.Description
 		item.ReadOnly = se.Config.ReadOnly
 		item.InheritHostNetFiles = se.Config.EffectiveInheritHostNetFiles()
+		item.TmpfsSizeMB = se.Config.EffectiveTmpfsSizeMB()
 		if se.Config.Env != nil {
 			item.Env = se.Config.Env
 		}
@@ -220,6 +232,7 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 		Description:         req.Description,
 		ReadOnly:            req.ReadOnly,
 		InheritHostNetFiles: req.InheritHostNetFiles,
+		TmpfsSizeMB:         req.TmpfsSizeMB,
 		Env:                 req.Env,
 		Mounts:              req.Mounts,
 	}
@@ -457,6 +470,9 @@ func (p *CoreVirtualSystemProvider) DeleteSystem(name string, force bool) error 
 	}
 	p.mu.Unlock()
 
+	if p.OnBeforeSystemDelete != nil {
+		p.OnBeforeSystemDelete(name)
+	}
 	if err := os.RemoveAll(sysDir); err != nil {
 		return errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("remove virtual system %q: %v", name, err))
 	}

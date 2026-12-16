@@ -6,23 +6,34 @@ import (
 
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
+	"github.com/supdorg/supd/internal/guard"
 )
 
 // REQ-F-001~003: 系统状态端点
 
 // SystemStatus 系统状态响应
 type SystemStatus struct {
-	StartTime   string        `json:"start_time"`
-	Version     string        `json:"version"`
-	Uptime      int64         `json:"uptime_seconds"`
-	HTTPListen  string        `json:"http_listen"`
-	AuthMode    string        `json:"auth_mode"`
-	WorkDir     string        `json:"work_dir"`
-	CPU         float64       `json:"cpu_percent"`
-	MemoryMB    float64       `json:"memory_mb"`
-	DiskTotalMB float64       `json:"disk_total_mb"`
-	DiskUsedMB  float64       `json:"disk_used_mb"`
-	Watcher     WatcherStatus `json:"watcher"`
+	StartTime           string        `json:"start_time"`
+	Version             string        `json:"version"`
+	Uptime              int64         `json:"uptime_seconds"`
+	HTTPListen          string        `json:"http_listen"`
+	AuthMode            string        `json:"auth_mode"`
+	WorkDir             string        `json:"work_dir"`
+	CPU                 float64       `json:"cpu_percent"`
+	MemoryMB            float64       `json:"memory_mb"`
+	DiskTotalMB         float64       `json:"disk_total_mb"`
+	DiskUsedMB          float64       `json:"disk_used_mb"`
+	HostMemTotalMB      float64       `json:"host_mem_total_mb,omitempty"`
+	HostMemUsedMB       float64       `json:"host_mem_used_mb,omitempty"`
+	ContainerMemLimitMB float64       `json:"container_mem_limit_mb,omitempty"`
+	ContainerMemUsedMB  float64       `json:"container_mem_used_mb,omitempty"`
+	InContainer         bool          `json:"in_container"`
+	OrphanGuardActive   bool          `json:"orphan_guard_active"`
+	OrphanCount         int           `json:"orphan_count"`
+	OrphanMemMB         float64       `json:"orphan_mem_mb,omitempty"`
+	ShmSizeMB           int64         `json:"shm_size_mb,omitempty"`
+	ShmLowWarning       bool          `json:"shm_low_warning,omitempty"`
+	Watcher             WatcherStatus `json:"watcher"`
 }
 
 type WatcherStatus struct {
@@ -145,6 +156,28 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		DiskUsedMB:  status.DiskUsedMB,
 		// 填充 watcher 运行期状态（与 diagnostic 保持一致）。
 		Watcher: watcherStatus(s.watchProvider),
+	}
+	if s.orphanGuard != nil {
+		ov := s.orphanGuard.GetOverview(false)
+		resp.InContainer = ov.Env.InContainer
+		resp.OrphanGuardActive = ov.Active
+		resp.OrphanCount = ov.Summary.ResidualCount + ov.Summary.EscapedCount + ov.Summary.UnattributedCnt
+		resp.OrphanMemMB = ov.Summary.TotalMemoryMB
+		resp.HostMemTotalMB = ov.Env.HostMemTotalMB
+		resp.HostMemUsedMB = ov.Env.HostMemUsedMB
+		resp.ContainerMemLimitMB = ov.Env.ContainerMemLimitMB
+		resp.ContainerMemUsedMB = ov.Env.ContainerMemUsedMB
+		resp.ShmSizeMB = ov.Env.ShmSizeMB
+		resp.ShmLowWarning = ov.Env.ShmLowWarning
+	} else {
+		env := guard.DetectRuntimeEnv()
+		resp.InContainer = env.InContainer
+		resp.HostMemTotalMB = env.HostMemTotalMB
+		resp.HostMemUsedMB = env.HostMemUsedMB
+		resp.ContainerMemLimitMB = env.ContainerMemLimitMB
+		resp.ContainerMemUsedMB = env.ContainerMemUsedMB
+		resp.ShmSizeMB = env.ShmSizeMB
+		resp.ShmLowWarning = env.ShmLowWarning
 	}
 
 	respondJSON(w, http.StatusOK, resp)

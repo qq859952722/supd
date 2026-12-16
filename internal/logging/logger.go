@@ -18,11 +18,14 @@ import (
 // REQ-F-010: per-service logger goroutine
 // N-G-01 修复：接入 RotatingLogWriter，使 logging.max_size_mb / max_files 配置生效
 type ServiceLogger struct {
-	name    string
-	baseDir string             // e.g. /var/log/supd/services/<svc>/
-	writer  *RotatingLogWriter // 接入轮转，替代裸 LogWriter
-	done    chan struct{}
-	wg      sync.WaitGroup
+	name         string
+	baseDir      string             // e.g. /var/log/supd/services/<svc>/
+	writer       *RotatingLogWriter // 接入轮转，替代裸 LogWriter
+	done         chan struct{}
+	wg           sync.WaitGroup
+	pipeMu       sync.Mutex
+	stdoutCloser io.Closer
+	stderrCloser io.Closer
 
 	// notifySink 通知接收点（预留接线点，由节点 08 替换为真实路由；本节点为测试 Sink）。
 	notifySink notification.NotifySink
@@ -67,6 +70,15 @@ func NewServiceLogger(name string, baseDir string, maxSizeMB, maxFiles int) (*Se
 // REQ-F-010: logger goroutine 从 pipe 读端读取行，写入 current 文件
 // 设计稿 §六.4：stdout/stderr 分流，仅 stdout 解析 ::notify:: 协议。
 func (l *ServiceLogger) Start(stdout, stderr io.Reader) {
+	l.pipeMu.Lock()
+	if c, ok := stdout.(io.Closer); ok {
+		l.stdoutCloser = c
+	}
+	if c, ok := stderr.(io.Closer); ok {
+		l.stderrCloser = c
+	}
+	l.pipeMu.Unlock()
+
 	if stdout != nil {
 		l.wg.Add(1)
 		go l.readStdout(stdout)
@@ -98,8 +110,18 @@ func (l *ServiceLogger) Wait() {
 	<-l.done
 }
 
-// Close 关闭logger
+// Close 关闭logger并释放管道读端（防止脱管孤儿持有写端导致 logger 协程泄漏）
 func (l *ServiceLogger) Close() error {
+	l.pipeMu.Lock()
+	sc, ec := l.stdoutCloser, l.stderrCloser
+	l.stdoutCloser, l.stderrCloser = nil, nil
+	l.pipeMu.Unlock()
+	if sc != nil {
+		_ = sc.Close()
+	}
+	if ec != nil {
+		_ = ec.Close()
+	}
 	return l.writer.Close()
 }
 

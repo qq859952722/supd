@@ -30,6 +30,7 @@ type ShutdownCoordinator struct {
 	waitExtensions       func(time.Duration) int
 	stopHTTP             func(context.Context) error
 	stopWatcher          func()
+	sweepOrphans         func(context.Context)
 	acquireLifecycleLock func(string) func()
 }
 
@@ -80,6 +81,10 @@ func (sc *ShutdownCoordinator) SetHTTPStopper(stop func(context.Context) error) 
 
 func (sc *ShutdownCoordinator) SetWatcherStopper(stop func()) {
 	sc.stopWatcher = stop
+}
+
+func (sc *ShutdownCoordinator) SetOrphanSweeper(sweep func(context.Context)) {
+	sc.sweepOrphans = sweep
 }
 
 func (sc *ShutdownCoordinator) SetLifecycleLockAcquirer(acquire func(string) func()) {
@@ -181,9 +186,12 @@ func (sc *ShutdownCoordinator) executeShutdown(ctx context.Context) error {
 		}
 	}
 
-	// Step 6: 停止 watcher 并退出。
+	// Step 6: 停止 watcher，并在容器模式下清扫残留孤儿进程后退出。
 	if sc.stopWatcher != nil {
 		sc.stopWatcher()
+	}
+	if sc.sweepOrphans != nil {
+		sc.sweepOrphans(ctx)
 	}
 	return nil
 }

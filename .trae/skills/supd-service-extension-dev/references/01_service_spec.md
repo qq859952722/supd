@@ -401,3 +401,16 @@ pending → starting → up → ready → stopping → down
 - [ ] `user`（User 模式）与 `uid`（UID 模式）不能同时指定（互斥校验）
 - [ ] UID 模式下 `uid` > 0、`gid` >= 0（0=等于 uid）、`groups` 元素均 > 0（防负数回绕）
 - [ ] `package.default` ∈ `{include, exclude}`（若设置）
+
+
+---
+
+## v0.3.0 增量字段与进程/空间治理契约
+
+- `service.yaml` 新增可选字段（均支持热重载立即生效）：
+  - `max_dir_size_mb`：服务目录真实物理块（`Blocks*512`）空间配额（MB，0=继承全局或不限）
+  - `on_disk_exceeded`：超配额动作，`alert`（默认，发通知并列出 Top 3 占盘子目录）或 `stop`（优雅停服防爆盘）
+  - `orphan_policy`：`inherit`（默认遵循全局 `orphan_guard`）或 `ignore`（豁免运行期脱管辅助进程）
+- `system.yaml` 新增可选字段：
+  - `tmpfs_size_mb`：虚拟系统隔离 `/tmp` tmpfs 内存上限（MB，默认 `512`，防写 `/tmp` 引发物理内存 OOM）
+- 服务进程默认自动注入只读血缘变量 `SUPD_ORIGIN=service:<name>`（启用虚拟系统时附带 `SUPD_VIRTUAL_SYSTEM=<sys>`），扩展进程自动覆盖为 `SUPD_ORIGIN=extension:<name>`。

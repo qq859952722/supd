@@ -58,6 +58,8 @@ import {
   ToggleRight,
   ToggleLeft,
   Settings2,
+  RefreshCw,
+  FolderOpen,
 } from 'lucide-react'
 
 // 类型定义
@@ -77,6 +79,9 @@ interface ServiceConfigDetail {
   workdir?: string
   depends_on?: string[]
   tags?: string[]
+  max_dir_size_mb?: number
+  on_disk_exceeded?: 'alert' | 'stop' | ''
+  orphan_policy?: 'inherit' | 'ignore' | ''
 }
 
 interface ServiceDetailData {
@@ -105,11 +110,25 @@ interface HistoryEntry {
 interface ServiceResourceInfo {
   cpu_percent: number
   memory_mb: number
+  memory_rss_mb?: number
+  memory_metric?: string
   memory_percent: number
   process_count: number
+  thread_count?: number
+  zombie_count?: number
   fd_count: number
+  nofile_limit?: number
+  deleted_open_mb?: number
+  deleted_open_files?: string[]
+  escaped_orphan_count?: number
+  escaped_orphan_mem_mb?: number
   disk_total_mb?: number
   disk_used_mb?: number
+  dir_allocated_mb?: number
+  dir_quota_mb?: number
+  dir_quota_exceeded?: boolean
+  dir_top_subdirs?: Array<{ name: string; size_bytes: number; size_mb: number; file_count: number }>
+  dir_last_scanned_at?: string
   ports?: PortInfo[]
 }
 
@@ -259,12 +278,22 @@ export function ServiceDetail() {
     refetchInterval: 2_000, // REQ-2.9.11: 短轮询 2s
   })
 
-  // REQ-I-006: 服务资源占用（CPU/内存/磁盘分区）
+  // REQ-I-006: 服务资源占用（CPU/内存/目录空间/磁盘分区，停止状态也展示目录空间）
   const { data: resources } = useQuery({
     queryKey: ['service-resources', serviceName],
     queryFn: () => apiGet<ServiceResourceInfo>(`/api/services/${encodeURIComponent(serviceName)}/resources`),
-    refetchInterval: 5_000,
-    enabled: !!serviceName && !!service?.pid,
+    refetchInterval: service?.pid ? 5_000 : 30_000,
+    enabled: !!serviceName,
+  })
+
+  const refreshServiceDirMutation = useMutation({
+    mutationFn: () => apiPost('/api/system/storage/refresh', { service: serviceName }, true),
+    onSuccess: () => {
+      toast.success(`已刷新 ${serviceName} 目录空间占用`)
+      queryClient.invalidateQueries({ queryKey: ['service-resources', serviceName] })
+      queryClient.invalidateQueries({ queryKey: ['services-list'] })
+    },
+    onError: (err: unknown) => toast.error(getErrorMessage(err, '刷新目录空间失败')),
   })
 
   // 获取原始 YAML 配置文件内容
@@ -893,50 +922,122 @@ export function ServiceDetail() {
                       <div className="space-y-1">
                         <div className="flex items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
                           <MemoryStick className="h-3.5 w-3.5 text-[var(--color-text-success)]" />
-                          <span>内存 (RSS)</span>
+                          <span>内存 ({(resources.memory_metric || 'pss').toUpperCase()})</span>
                         </div>
                         <div className="text-lg font-semibold text-[var(--color-text-primary)]">
                           {formatMB(resources.memory_mb)}
                         </div>
                         <div className="text-xs text-[var(--color-text-tertiary)]">
-                          {resources.memory_percent.toFixed(1)}% 系统内存
+                          {resources.memory_percent.toFixed(1)}% 内存
+                          {resources.memory_rss_mb ? ` · RSS ${formatMB(resources.memory_rss_mb)}` : ''}
                         </div>
                       </div>
                     </div>
-                    {/* 磁盘分区占用 */}
-                    {resources.disk_total_mb != null && resources.disk_used_mb != null && (
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
-                          <HardDrive className="h-3.5 w-3.5 text-[var(--color-accent-warning)]" />
-                          <span>工作目录所在分区</span>
-                        </div>
-                        <div className="flex items-baseline justify-between">
-                          <span className="text-lg font-semibold text-[var(--color-text-primary)]">
-                            {((resources.disk_used_mb / resources.disk_total_mb) * 100).toFixed(1)}%
-                          </span>
-                          <span className="text-xs text-[var(--color-text-tertiary)]">
-                            {formatMB(resources.disk_used_mb)} / {formatMB(resources.disk_total_mb)}
-                          </span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-[var(--color-surface-tertiary)]">
-                          <div
-                            className="h-1.5 rounded-full bg-[var(--color-accent-warning)] transition-all duration-300"
-                            style={{ width: `${Math.min((resources.disk_used_mb / resources.disk_total_mb) * 100, 100)}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                    {/* 进程数 / FD 数 */}
-                    <div className="flex gap-6 border-t border-[var(--color-border-secondary)] pt-3 text-xs">
+                    {/* 进程数 / 线程 / FD / 僵尸 / 已删文件句柄 */}
+                    <div className="flex flex-wrap gap-x-5 gap-y-2 border-t border-[var(--color-border-secondary)] pt-3 text-xs">
                       <div>
                         <span className="text-[var(--color-text-tertiary)]">进程数：</span>
                         <span className="font-medium text-[var(--color-text-primary)]">{resources.process_count}</span>
+                        {resources.thread_count ? (
+                          <span className="ml-1 text-[var(--color-text-tertiary)]">({resources.thread_count} 线程)</span>
+                        ) : null}
                       </div>
                       <div>
                         <span className="text-[var(--color-text-tertiary)]">文件描述符：</span>
-                        <span className="font-medium text-[var(--color-text-primary)]">{resources.fd_count}</span>
+                        <span className={`font-medium ${resources.nofile_limit && resources.fd_count / resources.nofile_limit > 0.8 ? 'text-amber-500' : 'text-[var(--color-text-primary)]'}`}>
+                          {resources.fd_count}{resources.nofile_limit ? ` / ${resources.nofile_limit}` : ''}
+                        </span>
                       </div>
+                      {(resources.zombie_count ?? 0) > 0 && (
+                        <div className="text-amber-500">僵尸进程：{resources.zombie_count}</div>
+                      )}
+                      {(resources.escaped_orphan_count ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('process')}
+                          className="text-amber-500 hover:underline"
+                        >
+                          脱离进程组孤儿：{resources.escaped_orphan_count}
+                        </button>
+                      )}
                     </div>
+                    {(resources.deleted_open_mb ?? 0) > 0 && (
+                      <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-300">
+                        ⚠ 检测到进程持有已删除但未释放的文件句柄 <strong>{formatMB(resources.deleted_open_mb!)}</strong>，重启服务可立即释放磁盘空间。
+                      </div>
+                    )}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+            {/* 服务自身目录空间与防爆盘（低唤醒缓存，手动刷新才读盘） */}
+            <Card>
+              <CardHeader>
+                <div className="flex items-center justify-between">
+                  <CardTitle className="flex items-center gap-2">
+                    <HardDrive className="h-4 w-4 text-[var(--color-accent-warning)]" />
+                    目录空间与防爆盘
+                  </CardTitle>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => refreshServiceDirMutation.mutate()}
+                    disabled={refreshServiceDirMutation.isPending}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshServiceDirMutation.isPending ? 'animate-spin' : ''}`} />
+                    刷新空间
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="flex items-baseline justify-between">
+                  <div>
+                    <div className={`text-xl font-semibold ${resources?.dir_quota_exceeded ? 'text-red-500' : 'text-[var(--color-text-primary)]'}`}>
+                      {resources?.dir_last_scanned_at ? formatMB(resources.dir_allocated_mb ?? 0) : '未统计'}
+                    </div>
+                    <div className="text-xs text-[var(--color-text-tertiary)] mt-0.5">
+                      {resources?.dir_last_scanned_at
+                        ? `真实物理占盘 · 更新于 ${new Date(resources.dir_last_scanned_at).toLocaleString('zh-CN')}`
+                        : '零盘唤醒模式：写入超阈值或点击刷新后统计'}
+                    </div>
+                  </div>
+                  {resources?.dir_quota_mb ? (
+                    <Badge variant={resources.dir_quota_exceeded ? 'danger' : 'secondary'}>
+                      配额 {formatMB(resources.dir_quota_mb)}
+                    </Badge>
+                  ) : null}
+                </div>
+                {resources?.dir_quota_mb ? (
+                  <div className="h-1.5 w-full rounded-full bg-[var(--color-surface-tertiary)] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${resources.dir_quota_exceeded ? 'bg-red-500' : 'bg-[var(--color-brand-primary)]'}`}
+                      style={{ width: `${Math.min(((resources.dir_allocated_mb ?? 0) / resources.dir_quota_mb) * 100, 100)}%` }}
+                    />
+                  </div>
+                ) : null}
+                {(resources?.dir_top_subdirs ?? []).length > 0 && (
+                  <div className="space-y-1.5 border-t border-[var(--color-border-secondary)] pt-2.5">
+                    <div className="text-xs text-[var(--color-text-tertiary)]">占盘 Top 子目录（点击前往文件页清理）</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {resources!.dir_top_subdirs!.map((sub) => (
+                        <button
+                          key={sub.name}
+                          type="button"
+                          onClick={() => navigate(`/files?path=${encodeURIComponent(`services/${serviceName}`)}`)}
+                          className="inline-flex items-center gap-1 rounded bg-[var(--color-surface-tertiary)] px-2 py-1 text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-brand-primary)]"
+                        >
+                          <FolderOpen className="h-3 w-3" />
+                          <span>{sub.name}</span>
+                          <span className="font-mono text-[var(--color-text-primary)]">{formatMB(sub.size_mb)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {resources?.disk_total_mb != null && resources?.disk_used_mb != null && (
+                  <div className="flex items-center justify-between border-t border-[var(--color-border-secondary)] pt-2.5 text-xs text-[var(--color-text-tertiary)]">
+                    <span>所在分区已用 {((resources.disk_used_mb / resources.disk_total_mb) * 100).toFixed(1)}%</span>
+                    <span className="font-mono">{formatMB(resources.disk_used_mb)} / {formatMB(resources.disk_total_mb)}</span>
                   </div>
                 )}
               </CardContent>
