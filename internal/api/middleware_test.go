@@ -178,7 +178,7 @@ func TestIsLocalIP(t *testing.T) {
 		{"10.0.0.1", true},
 		{"192.168.1.1", true},
 		{"172.16.0.1", true},
-		{"::1", true},
+		{"::1", false}, // D-02-3: 不再硬编码豁免 loopback，networks 未含 ::1/128 时应返回 false
 		{"1.2.3.4", false},
 		{"8.8.8.8", false},
 	}

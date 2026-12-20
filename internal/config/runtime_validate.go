@@ -114,12 +114,20 @@ func detectAliasCycles(registry *RuntimeRegistry) {
 		visited := map[string]bool{alias: true}
 		cur := entry
 		for {
+			// A-12-2 修复：裸名指向自身（如 python3: python3）表示经由 PATH 查找，属于合法配置而非别名自环
+			if cur.Path == cur.Alias && !filepath.IsAbs(cur.Path) {
+				break
+			}
 			next, ok := registry.entries[cur.Path]
 			if !ok {
 				break // Path 不指向任何已知别名，非循环
 			}
 			// 跳过 builtin 作为下一跳（避免 builtin 路径被误识别为别名）
 			if next.Source == RuntimeSourceBuiltin {
+				break
+			}
+			// 若下一跳本身是裸名 PATH 查找（如 node -> python3 -> python3），链尾不是环
+			if next.Path == next.Alias && !filepath.IsAbs(next.Path) {
 				break
 			}
 			if visited[cur.Path] {

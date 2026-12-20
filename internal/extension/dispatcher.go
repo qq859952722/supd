@@ -63,6 +63,16 @@ type Dispatcher struct {
 	globalEnvFiles   []string            // config.yaml env_files；相对路径基于 baseDir
 }
 
+// SetHardLimitSeconds 并发安全更新扩展硬超时上限（K-04-1 热重载立即生效）。
+func (d *Dispatcher) SetHardLimitSeconds(sec int) {
+	if sec <= 0 {
+		return
+	}
+	d.mu.Lock()
+	d.hardLimitSeconds = sec
+	d.mu.Unlock()
+}
+
 // NewDispatcher 创建触发调度器
 // REQ-F-022: 初始化调度器
 func NewDispatcher(executor *Executor, baseDir, logDir string, hardLimitSeconds int) *Dispatcher {
@@ -606,7 +616,10 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 	}
 
 	result, err := tracker.Apply(ctx, runID, func(childCtx context.Context) (*RunResult, error) {
-		return d.executor.Execute(childCtx, meta, tc, mergedEnvSlice, d.hardLimitSeconds, progressCb)
+		d.mu.RLock()
+		hardLimit := d.hardLimitSeconds
+		d.mu.RUnlock()
+		return d.executor.Execute(childCtx, meta, tc, mergedEnvSlice, hardLimit, progressCb)
 	})
 
 	// F2-001 修复：tracker.Apply 在 serialize 队列满等失败路径返回的 RunResult 仅含

@@ -53,6 +53,7 @@ func runTokenGenerate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("生成 Token 失败: %w", err)
 	}
 	infof("生成的 Token: %s", token)
+	infof("提示: 本命令仅生成不自动写回；请将该值写入 config.yaml 的 settings.auth_token（热重载自动生效，或执行 supd reload）。")
 	return nil
 }
 

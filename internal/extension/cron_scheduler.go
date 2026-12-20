@@ -73,9 +73,10 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := cronJobKey(serviceName, extName, actionID)
+	// A-05-2 修复：同一 (service, ext, action) 可配置多条不同 schedule，key 纳入 schedule 维度避免互相覆盖
+	key := cronJobKey(serviceName, extName, actionID) + "@" + schedule
 
-	// 如果已有同 key 的任务，记录告警并先移除旧任务（A-05-02）
+	// 仅在同一 schedule 重复注册时替换旧任务
 	if entryID, ok := s.entries[key]; ok {
 		slog.Warn("duplicate cron schedule for same extension action, replacing previous entry",
 			"service", serviceName, "extension", extName, "action", actionID, "schedule", schedule)
@@ -195,12 +196,14 @@ func (s *CronScheduler) RemoveJobForService(serviceName, extName, actionID strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := cronJobKey(serviceName, extName, actionID)
-	if entryID, ok := s.entries[key]; ok {
-		s.cron.Remove(entryID)
-		delete(s.entries, key)
-		delete(s.retryConfigs, key)
-		slog.Info("cron job removed", "service", serviceName, "extension", extName, "action", actionID)
+	prefix := cronJobKey(serviceName, extName, actionID) + "@"
+	for k, entryID := range s.entries {
+		if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
+			s.cron.Remove(entryID)
+			delete(s.entries, k)
+			delete(s.retryConfigs, k)
+			slog.Info("cron job removed", "service", serviceName, "extension", extName, "action", actionID)
+		}
 	}
 }
 
@@ -254,9 +257,13 @@ func (s *CronScheduler) HasJobForService(serviceName, extName, actionID string) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := cronJobKey(serviceName, extName, actionID)
-	_, ok := s.entries[key]
-	return ok
+	prefix := cronJobKey(serviceName, extName, actionID) + "@"
+	for k := range s.entries {
+		if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
+			return true
+		}
+	}
+	return false
 }
 
 // JobCount 返回当前注册的 cron 任务数量
@@ -277,16 +284,22 @@ func (s *CronScheduler) GetNextRunForService(serviceName, extName, actionID stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := cronJobKey(serviceName, extName, actionID)
-	entryID, ok := s.entries[key]
-	if !ok {
-		return time.Time{}, false
-	}
-
-	for _, entry := range s.cron.Entries() {
-		if entry.ID == entryID {
-			return entry.Next, true
+	prefix := cronJobKey(serviceName, extName, actionID) + "@"
+	var earliest time.Time
+	found := false
+	allEntries := s.cron.Entries()
+	for k, entryID := range s.entries {
+		if len(k) < len(prefix) || k[:len(prefix)] != prefix {
+			continue
+		}
+		for _, entry := range allEntries {
+			if entry.ID == entryID {
+				if !found || entry.Next.Before(earliest) {
+					earliest = entry.Next
+					found = true
+				}
+			}
 		}
 	}
-	return time.Time{}, false
+	return earliest, found
 }

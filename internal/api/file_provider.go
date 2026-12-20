@@ -23,6 +23,16 @@ type OsFileProvider struct {
 	MaxVersions int
 }
 
+// SetConfig 实现 configUpdater 接口，热重载时同步更新 FileHistoryVersions（K-04-1 修复）。
+func (p *OsFileProvider) SetConfig(cfg *config.Config) {
+	if p == nil || cfg == nil {
+		return
+	}
+	if cfg.Settings.FileHistoryVersions > 0 {
+		p.MaxVersions = cfg.Settings.FileHistoryVersions
+	}
+}
+
 func (p *OsFileProvider) FileTree(basePath string) ([]FileTreeNode, error) {
 	var rootPath string
 	if basePath == "" {
@@ -229,26 +239,36 @@ func (p *OsFileProvider) RollbackFile(path string, version int) error {
 		return fmt.Errorf("history version %d read failed: %w", version, err)
 	}
 
+	// D-04-2 修复：回滚前校验历史内容合法性，防止把损坏的 YAML 写回线上配置
+	if validationErrors, vErr := p.ValidateFile(path, data); vErr == nil && len(validationErrors) > 0 {
+		return errors.NewServiceError(errors.ErrInvalidRequest,
+			fmt.Sprintf("history version %d failed validation: %s", version, validationErrors[0].Message))
+	}
+
 	return p.atomicWrite(path, data)
 }
 
-// extractYAMLErrorLine 从 yaml 错误信息中提取行号（如 "yaml: line 5: ..."），供 C-03-1 结构化位置返回。
+// extractYAMLErrorLine 从 yaml 错误信息中提取行号（兼容 "yaml: line 5: ..." 与 go-yaml v4 "at L5.C4"），供 C-03-1 结构化位置返回。
 func extractYAMLErrorLine(msg string) int {
-	idx := strings.Index(msg, "line ")
-	if idx < 0 {
-		return 0
+	for _, prefix := range []string{"line ", "at L"} {
+		idx := strings.Index(msg, prefix)
+		if idx < 0 {
+			continue
+		}
+		rest := msg[idx+len(prefix):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			continue
+		}
+		var line int
+		if _, err := fmt.Sscanf(rest[:end], "%d", &line); err == nil && line > 0 {
+			return line
+		}
 	}
-	rest := msg[idx+5:]
-	end := 0
-	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
-		end++
-	}
-	if end == 0 {
-		return 0
-	}
-	var line int
-	_, _ = fmt.Sscanf(rest[:end], "%d", &line)
-	return line
+	return 0
 }
 
 func (p *OsFileProvider) ValidateFile(path string, content []byte) ([]ValidationError, error) {

@@ -156,10 +156,13 @@ func (b *Bootstrap) Run(ctx context.Context) (*BootstrapResult, error) {
 	// REQ-F-033: log/slog + 文件输出
 	// P-03-1/O-03-1/O-03-2 修复：slog 默认 handler 同时写入 supd.log 和 stderr，并应用 log_level
 	logLevel := ""
+	logMaxSizeMB, logMaxFiles := 0, 0
 	if cfg != nil {
 		logLevel = cfg.Settings.LogLevel
+		logMaxSizeMB = cfg.Settings.LogMaxSizeMB
+		logMaxFiles = cfg.Settings.LogMaxFiles
 	}
-	if err := logging.InitSupdLoggerWithLevel(b.cfg.LogDir, logLevel); err != nil {
+	if err := logging.InitSupdLoggerWithRotation(b.cfg.LogDir, logLevel, logMaxSizeMB, logMaxFiles); err != nil {
 		return nil, fmt.Errorf("step 2 init supd logger: %w", err)
 	}
 	logStartupConfigurationHints(b.cfg.BaseDir)
@@ -189,6 +192,9 @@ func (b *Bootstrap) Run(ctx context.Context) (*BootstrapResult, error) {
 	depGraph := NewDependencyGraph()
 	result.DepGraph = depGraph
 	for name, svc := range result.Discovery.Services {
+		if svc == nil || svc.Config == nil {
+			continue
+		}
 		depGraph.AddService(name, svc.Config.DependsOn)
 	}
 	if cycle := depGraph.DetectCycle(); len(cycle) > 0 {
@@ -221,8 +227,11 @@ func (b *Bootstrap) Run(ctx context.Context) (*BootstrapResult, error) {
 	// 下次 supd 启动时 ReapOrphans 通过 PID 文件识别并清理孤儿进程
 	result.ProcessMgr.SetPIDFileDir(b.cfg.BaseDir)
 
-	// 为所有已发现的服务创建状态机
+	// 为所有已发现的有效服务创建状态机（配置损坏的条目 Config==nil 仅保留于 Discovery 供 API 暴露 config_errors）
 	for name, svcEntry := range result.Discovery.Services {
+		if svcEntry == nil || svcEntry.Config == nil {
+			continue
+		}
 		sm := NewStateMachine()
 		sm.SetName(name)
 		if b.cfg.EventPublisher != nil {
@@ -276,12 +285,8 @@ func (b *Bootstrap) startAutostartServices(ctx context.Context) error {
 	}
 
 	// 构建循环依赖服务集合
+	// G-05-1 修复：迭代检测并剔除全部独立循环与自引用，避免多环场景下仅剔除首环导致其余无关服务全部无法启动
 	cycleServices := make(map[string]bool)
-	if cycle := result.DepGraph.DetectCycle(); len(cycle) > 0 {
-		for _, name := range cycle {
-			cycleServices[name] = true
-		}
-	}
 	if selfRef := result.DepGraph.DetectSelfReference(); len(selfRef) > 0 {
 		for _, name := range selfRef {
 			cycleServices[name] = true
@@ -303,40 +308,59 @@ func (b *Bootstrap) startAutostartServices(ctx context.Context) error {
 	}
 
 	// 尝试拓扑排序
-	layers, _ := result.DepGraph.TopologicalSort()
+	layers, firstCycle := result.DepGraph.TopologicalSort()
+	for _, name := range firstCycle {
+		cycleServices[name] = true
+	}
 
-	// 如果存在循环依赖，TopologicalSort 返回 nil layers
-	// 需要创建去除循环服务的干净图重新排序
-	if layers == nil {
+	// 如果存在循环依赖，迭代剔除所有环成员直至剩余子图无环
+	for layers == nil {
 		cleanGraph := NewDependencyGraph()
+		remaining := 0
 		for name, svc := range result.Discovery.Services {
-			if cycleServices[name] || configErrServices[name] || missingDepServices[name] {
+			if cycleServices[name] || configErrServices[name] || missingDepServices[name] || svc.Config == nil {
 				continue
 			}
-			// 过滤掉对循环服务的依赖
+			// 过滤掉对循环/异常服务的依赖（若依赖处于循环中，则该下游自身也无法满足依赖，保持 pending）
+			dependsOnBlocked := false
 			var deps []string
 			for _, dep := range svc.Config.DependsOn {
-				if !cycleServices[dep] && !configErrServices[dep] {
-					deps = append(deps, dep)
+				if cycleServices[dep] || configErrServices[dep] || missingDepServices[dep] {
+					dependsOnBlocked = true
+					break
 				}
+				deps = append(deps, dep)
+			}
+			if dependsOnBlocked {
+				continue
 			}
 			cleanGraph.AddService(name, deps)
+			remaining++
+		}
+		if remaining == 0 {
+			layers = nil
+			break
 		}
 		var newCycle []string
 		layers, newCycle = cleanGraph.TopologicalSort()
-		if len(newCycle) > 0 || layers == nil {
-			// 仍然存在循环，无法启动任何服务
-			slog.Warn("unresolvable dependency cycle, no services started")
+		if layers != nil {
+			break
+		}
+		if len(newCycle) == 0 {
+			slog.Warn("unresolvable dependency cycle, no remaining services started")
 			return nil
+		}
+		for _, name := range newCycle {
+			cycleServices[name] = true
 		}
 	}
 
 	// 按层启动服务
 	for _, layer := range layers {
-		// 筛选本层中 autostart=true 且无配置错误的服务
+		// 筛选本层中 autostart=true、无配置错误且上游依赖均已就绪的服务
 		var autostartSvcs []string
 		for _, name := range layer {
-			if configErrServices[name] || missingDepServices[name] {
+			if configErrServices[name] || missingDepServices[name] || cycleServices[name] {
 				continue
 			}
 			svcEntry, ok := result.Discovery.Services[name]
@@ -345,6 +369,32 @@ func (b *Bootstrap) startAutostartServices(ctx context.Context) error {
 			}
 			// REQ-F-034: autostart=false 的服务保持 down，不启动
 			if !isAutostart(svcEntry.Config) {
+				continue
+			}
+			// G-05-3 修复：校验所有 depends_on 依赖是否到达可依赖终态（有 readiness 须 ready，无 readiness 须 up）
+			// 若上游依赖启动失败（failed/down/pending），跳过本服务使其保持 pending 等待依赖恢复
+			depsOK := true
+			for _, dep := range svcEntry.Config.DependsOn {
+				depEntry, exists := result.Discovery.Services[dep]
+				depSM, hasSM := result.StateMachines[dep]
+				if !exists || !hasSM || depEntry.Config == nil {
+					depsOK = false
+					break
+				}
+				depState := depSM.Current()
+				if depEntry.Config.Readiness != nil {
+					if depState != StateReady {
+						depsOK = false
+						break
+					}
+				} else if depState != StateUp {
+					depsOK = false
+					break
+				}
+			}
+			if !depsOK {
+				slog.Warn("skipping service start because upstream dependency is not ready",
+					"service", name, "depends_on", svcEntry.Config.DependsOn)
 				continue
 			}
 			autostartSvcs = append(autostartSvcs, name)
@@ -473,13 +523,14 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 		}
 	}
 
-	// C-04-1 修复：若启动过程中已收到中断信号，立即自清理而不进入注册/监督流程
+	// C-04-1 / A-13-1 修复：若启动过程中已收到中断信号，立即自清理并有界 Wait 回收僵尸与 managedPIDSet
 	if b.aborted.Load() || ctx.Err() != nil {
 		if preChecker != nil {
 			preChecker.Close()
 		}
 		_ = proc.KillProcessGroup()
 		DrainProcessPipes(proc)
+		reapDetachedProcess(proc, 2*time.Second)
 		return nil, nil, nil, nil, context.Canceled
 	}
 
@@ -492,24 +543,29 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 
 	// 创建并启动服务日志器
 	// REQ-F-010: per-service logger goroutine
-	// N-G-01 修复：传入 logging.max_size_mb / max_files 配置，使日志轮转生效
+	// K-01-3 修复：尊重 service.yaml logging.enabled: false（禁用落盘日志时仅排水管道防阻塞）
 	var svcLogger *logging.ServiceLogger
-	logBaseDir := filepath.Join(b.cfg.LogDir, "services")
-	maxSizeMB, maxFiles := 0, 0
-	if cfg := svcEntry.Config.Logging; cfg != nil {
-		maxSizeMB, maxFiles = cfg.MaxSizeMB, cfg.MaxFiles
-	}
-	svcLogger, err = logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
-	if err != nil {
-		slog.Error("create service logger failed",
-			"service", name, "error", err)
-		// C-04-3 修复：logger 创建失败时启动轻量排水协程，防止子进程写满 64KB 管道缓冲阻塞
+	logEnabled := svcEntry.Config.Logging == nil || svcEntry.Config.Logging.Enabled == nil || *svcEntry.Config.Logging.Enabled
+	if !logEnabled {
 		DrainProcessPipes(proc)
 	} else {
-		svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
-		b.loggersMu.Lock()
-		result.Loggers[name] = svcLogger
-		b.loggersMu.Unlock()
+		logBaseDir := filepath.Join(b.cfg.LogDir, "services")
+		maxSizeMB, maxFiles := 0, 0
+		if cfg := svcEntry.Config.Logging; cfg != nil {
+			maxSizeMB, maxFiles = cfg.MaxSizeMB, cfg.MaxFiles
+		}
+		svcLogger, err = logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
+		if err != nil {
+			slog.Error("create service logger failed",
+				"service", name, "error", err)
+			// C-04-3 修复：logger 创建失败时启动轻量排水协程，防止子进程写满 64KB 管道缓冲阻塞
+			DrainProcessPipes(proc)
+		} else {
+			svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
+			b.loggersMu.Lock()
+			result.Loggers[name] = svcLogger
+			b.loggersMu.Unlock()
+		}
 	}
 
 	// REQ-F-008: 创建并立即注册重启策略引擎
@@ -679,8 +735,12 @@ func (b *Bootstrap) Cleanup() {
 	//    ctx 已取消 → doBackoff 返回 false → goroutine 不重启、直接退出。
 	if result.ProcessMgr != nil {
 		for _, name := range result.ProcessMgr.List() {
+			proc, _ := result.ProcessMgr.Get(name)
 			if err := result.ProcessMgr.KillProcessGroup(name); err != nil {
 				slog.Warn("cleanup: kill process group failed", "service", name, "error", err)
+			}
+			if proc != nil {
+				reapDetachedProcess(proc, 2*time.Second)
 			}
 			// Unregister 同时删除 PID 文件，避免下次启动 ReapOrphans 误杀已退出的服务。
 			result.ProcessMgr.Unregister(name)
@@ -884,5 +944,24 @@ func (b *Bootstrap) rebuildLogger(name string, newProc *Process, maxSizeMB, maxF
 	} else {
 		newLogger.Start(newProc.StdoutPipe(), newProc.StderrPipe())
 		b.result.Loggers[name] = newLogger
+	}
+}
+
+// reapDetachedProcess 在 abort/Cleanup 路径中有界等待已杀进程退出，回收僵尸并注销 managedPIDSet（A-13-1 修复）。
+func reapDetachedProcess(proc *Process, timeout time.Duration) {
+	if proc == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		proc.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		slog.Warn("reapDetachedProcess timed out waiting for process exit",
+			"pid", proc.PID(), "timeout", timeout)
+		UnregisterManagedPID(proc.PID())
 	}
 }

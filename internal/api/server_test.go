@@ -46,11 +46,9 @@ func TestRouteCount(t *testing.T) {
 		t.Fatalf("Walk error: %v", err)
 	}
 
-	// 期望 65 个 API 端点 + 1 个 health = 66
-	// 加上可能的静态文件路由 /* (GET)
-	// 我们只关心 /api 下的路由
-	if routeCount < 66 {
-		t.Errorf("expected at least 66 routes, got %d", routeCount)
+	// D-01-2 修复：v1.7 规格共 104 个活跃 API 端点，收紧断言防路由误删
+	if routeCount < 104 {
+		t.Errorf("expected at least 104 routes, got %d", routeCount)
 	}
 }
 

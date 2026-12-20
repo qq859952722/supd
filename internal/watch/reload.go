@@ -372,10 +372,18 @@ func (rm *ReloadManager) ReloadGlobalEnv(envPath string) *ReloadResult {
 
 // GetAllPendingChanges 获取所有待生效变更
 // REQ-F-027: 用于 WebUI 展示所有待生效变更
+// RACE-1 修复：加读锁并深拷贝 Changes slice，避免与热重载并发读写
 func (rm *ReloadManager) GetAllPendingChanges() []PendingChange {
-	var all []PendingChange
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	all := make([]PendingChange, 0, len(rm.pendingChanges))
 	for _, pc := range rm.pendingChanges {
-		all = append(all, *pc)
+		cp := *pc
+		if len(pc.Changes) > 0 {
+			cp.Changes = make([]ClassifiedChange, len(pc.Changes))
+			copy(cp.Changes, pc.Changes)
+		}
+		all = append(all, cp)
 	}
 	return all
 }
@@ -387,6 +395,8 @@ func (rm *ReloadManager) HasPendingChanges(serviceName string) bool {
 	if key == "" {
 		key = "global"
 	}
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
 	_, ok := rm.pendingChanges[key]
 	return ok
 }
@@ -443,18 +453,72 @@ func PreserveOldConfigOnError(oldResult, newResult *DiscoveryResult) []string {
 		return nil
 	}
 	var preserved []string
+	// 1. 服务配置损坏时回填旧 ServiceEntry（并保留新 ParseError 供前端展示）
 	for name, oldSvc := range oldResult.Services {
-		if _, exists := newResult.Services[name]; exists {
+		newSvc, exists := newResult.Services[name]
+		if exists && newSvc.Config != nil {
 			continue
 		}
 		// 仅在配置加载失败（语法错误等，错误路径为 configPath）时保留
 		// 服务目录被删除（无错误记录）或 service.yaml 缺失（错误路径为 svcDir）不保留
 		if hasDiscoveryError(newResult.Errors, oldSvc.ConfigPath) {
-			newResult.Services[name] = oldSvc
+			cp := *oldSvc
+			if exists && newSvc.ParseError != "" {
+				cp.ParseError = newSvc.ParseError
+			} else {
+				cp.ParseError = findDiscoveryError(newResult.Errors, oldSvc.ConfigPath)
+			}
+			newResult.Services[name] = &cp
 			preserved = append(preserved, name)
 		}
 	}
+	// 2. INV-6-1 修复：全局扩展 meta.yaml 损坏时回填旧 Meta（保留 ParseError 以便前端告警）
+	for name, oldExt := range oldResult.GlobalExts {
+		if oldExt == nil || oldExt.Meta == nil {
+			continue
+		}
+		newExt, exists := newResult.GlobalExts[name]
+		if exists && newExt.Meta == nil && newExt.ParseError != "" {
+			newExt.Meta = oldExt.Meta
+		}
+	}
+	// 3. INV-6-1 修复：服务级扩展 meta.yaml 损坏时回填旧 Meta
+	for svcName, oldSvc := range oldResult.Services {
+		newSvc, ok := newResult.Services[svcName]
+		if !ok || newSvc == nil || oldSvc == nil {
+			continue
+		}
+		for extName, oldExt := range oldSvc.Extensions {
+			if oldExt == nil || oldExt.Meta == nil {
+				continue
+			}
+			if newExt, exists := newSvc.Extensions[extName]; exists && newExt.Meta == nil && newExt.ParseError != "" {
+				newExt.Meta = oldExt.Meta
+			}
+		}
+	}
+	// 4. INV-6-2 修复：虚拟系统 system.yaml 损坏时回填旧 SystemConfig（保留 ParseError）
+	oldSystems := oldResult.SystemsSnapshot()
+	newSystems := newResult.SystemsSnapshot()
+	for name, oldSys := range oldSystems {
+		if oldSys == nil || oldSys.Config == nil {
+			continue
+		}
+		if newSys, exists := newSystems[name]; exists && newSys.Config == nil && newSys.ParseError != "" {
+			newSys.Config = oldSys.Config
+		}
+	}
 	return preserved
+}
+
+// findDiscoveryError 返回指定路径对应的首条错误消息
+func findDiscoveryError(errs []DiscoveryError, path string) string {
+	for _, e := range errs {
+		if e.Path == path {
+			return e.Message
+		}
+	}
+	return ""
 }
 
 // hasDiscoveryError 检查错误列表中是否包含指定路径的错误

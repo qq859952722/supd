@@ -16,6 +16,7 @@ import (
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
+	"github.com/supdorg/supd/internal/extension"
 	"github.com/supdorg/supd/internal/guard"
 	"github.com/supdorg/supd/internal/watch"
 )
@@ -249,6 +250,52 @@ func (s *Server) UpdateConfig(cfg *config.Config) {
 	if s.storageGuard != nil {
 		s.storageGuard.UpdateConfig(cfg.Settings.StorageGuard)
 	}
+}
+
+// currentConfig 并发安全地读取当前全局配置指针（RACE-2 修复）。
+func (s *Server) currentConfig() *config.Config {
+	s.httpServerMu.RLock()
+	cfg := s.config
+	s.httpServerMu.RUnlock()
+	return cfg
+}
+
+// maxUploadBytes 返回当前生效的上传大小上限（字节）。
+// D-06-1 修复：优先读取动态 settingsProvider，其次回退当前全局配置，最后回退默认 100MB。
+func (s *Server) maxUploadBytes() int64 {
+	if s.settingsProvider != nil {
+		if settings := s.settingsProvider.GetSettings(); settings != nil && settings.MaxUploadSizeMB > 0 {
+			return int64(settings.MaxUploadSizeMB) * 1024 * 1024
+		}
+	}
+	if cfg := s.currentConfig(); cfg != nil && cfg.Settings.MaxUploadSizeMB > 0 {
+		return int64(cfg.Settings.MaxUploadSizeMB) * 1024 * 1024
+	}
+	return int64(MaxUploadSize)
+}
+
+// isExtensionRunning 检查指定扩展（按全局/服务作用域）当前是否存在 running 或 pending 任务（D-07-2 修复）。
+func (s *Server) isExtensionRunning(name, service string) bool {
+	if s.taskProvider == nil {
+		return false
+	}
+	runs := s.taskProvider.ListRuns(extension.RunFilter{
+		ExtensionName: name,
+		ServiceName:   service,
+	})
+	for _, run := range runs {
+		if run == nil {
+			continue
+		}
+		// service == "" 时仅匹配全局扩展任务，避免同名服务扩展阻塞全局扩展删除
+		if service == "" && run.ServiceName != "" {
+			continue
+		}
+		if run.State == extension.TaskRunning || run.State == extension.TaskPending {
+			return true
+		}
+	}
+	return false
 }
 
 // SetVirtualSystemProvider 注入虚拟系统管理 Provider。

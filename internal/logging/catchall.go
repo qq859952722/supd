@@ -16,19 +16,24 @@ import (
 // REQ-C-003: 文件写互斥为唯一允许的 mutex
 type CatchAllLogger struct {
 	mu     sync.Mutex
-	writer *LogWriter
+	writer *RotatingLogWriter
 	stderr io.Writer
 }
 
-// NewCatchAllLogger 创建 CatchAllLogger，写到 path 和 stderr
+// NewCatchAllLogger 创建 CatchAllLogger，写到 path 和 stderr（G-01-2 修复：使用 RotatingLogWriter 支持轮转与磁盘满缓冲）
 // REQ-F-010: supd 自身日志写入文件同时写 stderr
 func NewCatchAllLogger(path string) (*CatchAllLogger, error) {
+	return NewCatchAllLoggerWithRotation(path, 0, 0)
+}
+
+// NewCatchAllLoggerWithRotation 创建带轮转参数的 CatchAllLogger（G-01-2 修复）
+func NewCatchAllLoggerWithRotation(path string, maxSizeMB, maxFiles int) (*CatchAllLogger, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
 
-	writer, err := NewLogWriter(path)
+	writer, err := NewRotatingLogWriter(path, maxSizeMB, maxFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -72,60 +77,58 @@ func (c *CatchAllLogger) Path() string {
 	return c.writer.Path()
 }
 
-// supdLogger 全局 supd 自身日志器
-// REQ-F-010: supd 自身日志写入 /var/log/supd/supd.log
-var supdLogger *CatchAllLogger
+// supdLogger 全局 supd 自身日志器与动态日志级别变量（K-04-1 热重载立即生效）
+var (
+	supdLogger   *CatchAllLogger
+	supdLogLevel = new(slog.LevelVar)
+)
+
+func parseSlogLevel(logLevel string) slog.Level {
+	switch logLevel {
+	case "debug":
+		return slog.LevelDebug
+	case "info", "":
+		return slog.LevelInfo
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// SetSupdLogLevel 动态更新全局 slog 日志级别（K-04-1 热重载立即生效）。
+func SetSupdLogLevel(logLevel string) {
+	supdLogLevel.Set(parseSlogLevel(logLevel))
+}
 
 // InitSupdLogger 初始化 supd 自身日志
 // REQ-F-010: supd 自身日志写入 logDir/supd.log，同时写 stderr
 // P-03-1/O-03-1/O-03-2 修复：同时配置 slog 默认 handler，使所有 slog 调用都写入 supd.log
-// logLevel: debug/info/warn/error，空字符串默认 info
 func InitSupdLogger(logDir string) error {
+	return InitSupdLoggerWithRotation(logDir, "info", 0, 0)
+}
+
+// InitSupdLoggerWithLevel 初始化 supd 自身日志并应用 log_level 配置
+func InitSupdLoggerWithLevel(logDir, logLevel string) error {
+	return InitSupdLoggerWithRotation(logDir, logLevel, 0, 0)
+}
+
+// InitSupdLoggerWithRotation 初始化 supd 自身日志并应用 log_level 及轮转参数（G-01-2 修复）
+func InitSupdLoggerWithRotation(logDir, logLevel string, maxSizeMB, maxFiles int) error {
 	path := filepath.Join(logDir, "supd.log")
-	logger, err := NewCatchAllLogger(path)
+	logger, err := NewCatchAllLoggerWithRotation(path, maxSizeMB, maxFiles)
 	if err != nil {
 		return err
 	}
 	supdLogger = logger
+	supdLogLevel.Set(parseSlogLevel(logLevel))
 
-	// P-03-1/O-03-1 修复：配置 slog 默认 handler，使所有 slog.Info/Warn/Error 调用
-	// 都同时写入 supd.log 文件和 stderr，而非仅写 stderr
 	handler := slog.NewTextHandler(logger, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
+		Level: supdLogLevel,
 	})
 	slog.SetDefault(slog.New(handler))
-
-	return nil
-}
-
-// InitSupdLoggerWithLevel 初始化 supd 自身日志并应用 log_level 配置
-// O-03-2 修复：应用 config.Settings.LogLevel 到 slog，使 debug 日志可按需开启
-func InitSupdLoggerWithLevel(logDir, logLevel string) error {
-	if err := InitSupdLogger(logDir); err != nil {
-		return err
-	}
-
-	// O-03-2: 应用 log_level 配置
-	if supdLogger != nil {
-		var level slog.Level
-		switch logLevel {
-		case "debug":
-			level = slog.LevelDebug
-		case "info", "":
-			level = slog.LevelInfo
-		case "warn", "warning":
-			level = slog.LevelWarn
-		case "error":
-			level = slog.LevelError
-		default:
-			level = slog.LevelInfo
-		}
-		handler := slog.NewTextHandler(supdLogger, &slog.HandlerOptions{
-			Level: level,
-		})
-		slog.SetDefault(slog.New(handler))
-	}
-
 	return nil
 }
 

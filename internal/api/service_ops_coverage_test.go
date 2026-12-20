@@ -217,8 +217,9 @@ func TestSignalService(t *testing.T) {
 // TestStartStopAllServices 覆盖 handleStartAllServices / handleStopAllServices。
 func TestStartStopAllServices(t *testing.T) {
 	states := map[string]ServiceStateInfo{
-		"a": {Name: "a", State: core.ServiceState("pending")},
-		"b": {Name: "b", State: core.ServiceState("pending")},
+		"a":        {Name: "a", State: core.ServiceState("pending"), Enabled: true},
+		"b":        {Name: "b", State: core.ServiceState("pending"), Enabled: true},
+		"disabled": {Name: "disabled", State: core.ServiceState("down"), Enabled: false},
 	}
 	server := newServiceOpsServer(t, states, &fakeServiceOperator{})
 

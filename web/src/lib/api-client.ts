@@ -66,11 +66,6 @@ export class ApiException extends Error {
   }
 }
 
-/** 通用API响应结构 */
-export interface ApiResponse<T> {
-  data: T
-}
-
 function getToken(): string | null {
   return useAuthStore.getState().token
 }
@@ -336,10 +331,6 @@ export interface RunOperationResult {
 /** 操作中心（§十二.5.3）：卡片 / 详情 / 触发 / 执行历史。 */
 export async function getOperations(): Promise<OperationCard[]> {
   return apiGet<OperationCard[]>('/api/operations')
-}
-
-export async function getOperation(id: string): Promise<OperationDetail> {
-  return apiGet<OperationDetail>(`/api/operations/${encodeURIComponent(id)}`)
 }
 
 export async function runOperation(

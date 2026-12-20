@@ -61,8 +61,9 @@ func TestDoValidate_MissingSettings(t *testing.T) {
 	}
 
 	result := doValidate(path)
-	if !result.Valid {
-		t.Errorf("缺少 settings 应通过校验（仅警告），errors=%v", result.Errors)
+	// K-06-1: 与 supd run 对齐，缺少 settings 时默认 auth_mode=local_skip 缺少 auth_token，应报校验失败并保留 settings 警告
+	if result.Valid {
+		t.Errorf("缺少 settings（无 auth_token）应校验失败与 supd run 对齐")
 	}
 	found := false
 	for _, w := range result.Warnings {
@@ -135,6 +136,7 @@ func TestDoValidate_EmptyHTTPListen(t *testing.T) {
 	tmpDir := t.TempDir()
 	path := filepath.Join(tmpDir, "empty_listen.yaml")
 	content := `settings:
+  auth_mode: none
   http_listen: ""
 `
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {

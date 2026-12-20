@@ -39,14 +39,13 @@ type CoreServiceOperator struct {
 	loggersMu sync.Mutex
 	// notifySink 服务 stdout ::notify:: 接收点（节点 08：API 启动的服务通知入落库路由）。
 	notifySink notification.NotifySink
-	// stateMachinesMu 保护 StateMachines map 的并发访问
-	// N-04-001 修复：热重载并发安全
+	// stateMachinesMu 保护 StateMachines/RestartEngines map 的并发访问；若注入 SharedMu 则优先使用共享锁（EX-2 修复）
 	stateMachinesMu sync.RWMutex
+	SharedMu        *sync.RWMutex
 	// 事件发布器（发布 service_died/service_exited 等事件）
 	EventPublisher core.EventPublisher
-	// 重启引擎 map（与 CoreStateProvider 共享同一实例）
-	RestartEngines   map[string]*core.RestartEngine
-	restartEnginesMu sync.Mutex
+	// 重启引擎 map（与 CoreStateProvider 共享同一实例，由 smMu() 统一保护）
+	RestartEngines map[string]*core.RestartEngine
 	// 服务 supervisor 的 cancel context（用于停止退避等待中的服务）
 	cancelFuncs           map[string]context.CancelFunc
 	cancelFuncsMu         sync.Mutex
@@ -61,6 +60,13 @@ type CoreServiceOperator struct {
 // 日志器时应用到每个服务日志器；nil 时服务通知不落库（行为同节点 03 测试 Sink）。
 func (o *CoreServiceOperator) SetNotifySink(sink notification.NotifySink) {
 	o.notifySink = sink
+}
+
+func (o *CoreServiceOperator) smMu() *sync.RWMutex {
+	if o.SharedMu != nil {
+		return o.SharedMu
+	}
+	return &o.stateMachinesMu
 }
 
 // SetCancelFuncs 设置从 Bootstrap 传递的 cancel context map
@@ -81,8 +87,8 @@ func (o *CoreServiceOperator) SetCancelFuncs(cancelFuncs map[string]context.Canc
 // （有 readiness 的依赖须 ready，无 readiness 的依赖须 up）。
 // 作为 DependencyCoordinator 的 canStart 回调使用。
 func (o *CoreServiceOperator) CanAutoRecover(name string) bool {
-	o.stateMachinesMu.RLock()
-	defer o.stateMachinesMu.RUnlock()
+	o.smMu().RLock()
+	defer o.smMu().RUnlock()
 	svc, ok := o.Discovery.Services[name]
 	if !ok || svc.Config == nil || !isServiceAutostart(svc.Config) {
 		return false
@@ -120,8 +126,8 @@ func (o *CoreServiceOperator) SetDiscovery(d *watch.DiscoveryResult) {
 	if o == nil || d == nil {
 		return
 	}
-	o.stateMachinesMu.Lock()
-	defer o.stateMachinesMu.Unlock()
+	o.smMu().Lock()
+	defer o.smMu().Unlock()
 	o.Discovery = d
 }
 
@@ -133,8 +139,8 @@ func (o *CoreServiceOperator) UpdateRestartEngines(cfg *config.Config, discovery
 	if o == nil || cfg == nil || discovery == nil {
 		return
 	}
-	o.restartEnginesMu.Lock()
-	defer o.restartEnginesMu.Unlock()
+	o.smMu().Lock()
+	defer o.smMu().Unlock()
 	for name, engine := range o.RestartEngines {
 		svcEntry, ok := discovery.Services[name]
 		if !ok {
@@ -151,14 +157,14 @@ func (o *CoreServiceOperator) SetConfig(cfg *config.Config) {
 	if o == nil || cfg == nil {
 		return
 	}
-	o.stateMachinesMu.Lock()
+	o.smMu().Lock()
 	o.Config = cfg
-	o.stateMachinesMu.Unlock()
+	o.smMu().Unlock()
 }
 
 func (o *CoreServiceOperator) snapshotConfigAndDiscovery() (*config.Config, *watch.DiscoveryResult) {
-	o.stateMachinesMu.RLock()
-	defer o.stateMachinesMu.RUnlock()
+	o.smMu().RLock()
+	defer o.smMu().RUnlock()
 	return o.Config, o.Discovery
 }
 
@@ -173,17 +179,17 @@ func (o *CoreServiceOperator) StartService(name string) error {
 // startServiceLocked 已持有生命周期锁的内部启动实现。
 // RestartService 在同一把锁内依次调用 stopServiceLocked + startServiceLocked，避免重入死锁。
 func (o *CoreServiceOperator) startServiceLocked(name string) error {
-	o.stateMachinesMu.RLock()
+	o.smMu().RLock()
 	disc := o.Discovery
 	cfg := o.Config
 	svcEntry, ok := disc.Services[name]
 	if !ok {
-		o.stateMachinesMu.RUnlock()
+		o.smMu().RUnlock()
 		return fmt.Errorf("service %s not found", name)
 	}
 
 	sm, ok := o.StateMachines[name]
-	o.stateMachinesMu.RUnlock()
+	o.smMu().RUnlock()
 	if !ok {
 		return fmt.Errorf("state machine for %s not found", name)
 	}
@@ -278,41 +284,46 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	o.ProcessMgr.Register(name, proc)
 
 	// REQ-F-010: 创建并启动服务日志器，捕获进程 stdout/stderr
-	// N-G-01 修复：传入 logging.max_size_mb / max_files 配置，使日志轮转生效
-	logBaseDir := filepath.Join(o.LogDir, "services")
-	maxSizeMB, maxFiles := 0, 0
-	if cfg := svcConfig.Logging; cfg != nil {
-		maxSizeMB, maxFiles = cfg.MaxSizeMB, cfg.MaxFiles
-	}
-	svcLogger, loggerErr := logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
-	if loggerErr != nil {
-		slog.Error("create service logger failed", "service", name, "error", loggerErr)
+	// K-01-3 修复：尊重 service.yaml logging.enabled: false（禁用落盘日志时仅排水管道）
+	logEnabled := svcConfig.Logging == nil || svcConfig.Logging.Enabled == nil || *svcConfig.Logging.Enabled
+	if !logEnabled {
 		core.DrainProcessPipes(proc)
 	} else {
-		svcLogger.SetNotifySink(o.notifySink)
-		svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
-		o.loggersMu.Lock()
-		// 关闭旧 logger（重启场景）
-		if old, ok := o.loggers[name]; ok {
-			old.Close()
+		logBaseDir := filepath.Join(o.LogDir, "services")
+		maxSizeMB, maxFiles := 0, 0
+		if cfg := svcConfig.Logging; cfg != nil {
+			maxSizeMB, maxFiles = cfg.MaxSizeMB, cfg.MaxFiles
 		}
-		if o.loggers == nil {
-			o.loggers = make(map[string]*logging.ServiceLogger)
+		svcLogger, loggerErr := logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
+		if loggerErr != nil {
+			slog.Error("create service logger failed", "service", name, "error", loggerErr)
+			core.DrainProcessPipes(proc)
+		} else {
+			svcLogger.SetNotifySink(o.notifySink)
+			svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
+			o.loggersMu.Lock()
+			// 关闭旧 logger（重启场景）
+			if old, ok := o.loggers[name]; ok {
+				old.Close()
+			}
+			if o.loggers == nil {
+				o.loggers = make(map[string]*logging.ServiceLogger)
+			}
+			o.loggers[name] = svcLogger
+			o.loggersMu.Unlock()
 		}
-		o.loggers[name] = svcLogger
-		o.loggersMu.Unlock()
 	}
 
 	engine := core.BuildRestartEngine(cfg, svcConfig)
 	if svcConfig.Readiness == nil {
 		engine.RecordStart()
 	}
-	o.restartEnginesMu.Lock()
+	o.smMu().Lock()
 	if o.RestartEngines == nil {
 		o.RestartEngines = make(map[string]*core.RestartEngine)
 	}
 	o.RestartEngines[name] = engine
-	o.restartEnginesMu.Unlock()
+	o.smMu().Unlock()
 
 	// A-EX-001 修复：提前创建并注册 svcCtx，确保 readiness 检查与 supervisor 共享取消上下文，停止服务时可及时中止就绪探测
 	svcCtx, svcCancel := context.WithCancel(context.Background())
@@ -341,6 +352,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 				if kerr := proc.KillProcessGroup(); kerr != nil {
 					slog.Warn("KillProcessGroup failed after readiness checker creation error", "service", name, "error", kerr)
 				}
+				core.UnregisterManagedPID(proc.PID())
 				o.ProcessMgr.Unregister(name)
 				o.closeLogger(name)
 				return fmt.Errorf("readiness checker for %s: %w", name, cerr)
@@ -618,9 +630,9 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 
 		// 如果服务仍在 starting 状态（supervisor 还没来得及处理 ctx.Done），
 		// 直接执行状态转换
-		o.stateMachinesMu.RLock()
+		o.smMu().RLock()
 		sm, hasSM := o.StateMachines[name]
-		o.stateMachinesMu.RUnlock()
+		o.smMu().RUnlock()
 		if hasSM && sm.Current() == core.StateStarting {
 			sm.Transition(core.EventStopRequested) // starting → stopping
 			sm.Transition(core.EventBackoffAbort)  // stopping → down
@@ -637,7 +649,7 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 	}
 	o.cancelFuncsMu.Unlock()
 
-	o.stateMachinesMu.RLock()
+	o.smMu().RLock()
 	sm, hasSM := o.StateMachines[name]
 	if hasSM {
 		sm.Transition(core.EventStopRequested)
@@ -652,21 +664,21 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 			stopCfg.TimeoutSeconds = svcEntry.Config.Stop.TimeoutSeconds
 		}
 	}
-	o.stateMachinesMu.RUnlock()
+	o.smMu().RUnlock()
 
 	// REQ-D-004: service_lifecycle:pre_stop — 服务停止前触发
-	var runPreStop func() error
+	var runPreStop func(context.Context) error
 	if o.ServiceLifecycleTrigger != nil {
 		svcName := name
 		svcPID := proc.PID()
 		trigger := o.ServiceLifecycleTrigger
-		runPreStop = func() error {
-			trigger.OnPreStop(context.Background(), svcName, svcPID)
+		runPreStop = func(preCtx context.Context) error {
+			trigger.OnPreStop(preCtx, svcName, svcPID)
 			return nil
 		}
 	}
 
-	stopResult, err := core.StopService(context.Background(), proc, stopCfg, runPreStop)
+	stopResult, err := core.StopServiceWithPreStopCtx(context.Background(), proc, stopCfg, runPreStop)
 	o.ProcessMgr.Unregister(name)
 	o.closeLogger(name)
 
@@ -691,12 +703,27 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 }
 
 // closeLogger 关闭并清理服务日志器（进程退出后调用）
+// A-14-1 修复：复刻 executor.drainPipesWithTimeout 范式，先给予 250ms 缓冲排水期，
+// 若脱管孤儿继承了管道写端导致永远无 EOF，则主动关闭管道读端并有界等待，防止持生命周期锁永久挂起。
 func (o *CoreServiceOperator) closeLogger(name string) {
 	o.loggersMu.Lock()
 	if logger, ok := o.loggers[name]; ok {
 		delete(o.loggers, name)
 		o.loggersMu.Unlock()
-		logger.Wait() // 等待 goroutine 退出（进程已退出，EOF 触发，不会阻塞）
+		select {
+		case <-logger.Done():
+		case <-time.After(250 * time.Millisecond):
+			slog.Warn("service logger drain timed out, forcing pipe close", "service", name)
+			if err := logger.Close(); err != nil {
+				slog.Warn("close service logger failed", "service", name, "error", err)
+			}
+			select {
+			case <-logger.Done():
+			case <-time.After(500 * time.Millisecond):
+				slog.Warn("service logger goroutine did not exit after pipe close", "service", name)
+			}
+			return
+		}
 		// C-01-001 修复：记录 Close 错误（如磁盘满导致 Flush 失败，便于运维感知日志丢失）
 		if err := logger.Close(); err != nil {
 			slog.Warn("close service logger failed", "service", name, "error", err)
@@ -762,9 +789,9 @@ func (o *CoreServiceOperator) ForceStopService(name string) error {
 		}
 		o.cancelFuncsMu.Unlock()
 
-		o.stateMachinesMu.RLock()
+		o.smMu().RLock()
 		sm, hasSM := o.StateMachines[name]
-		o.stateMachinesMu.RUnlock()
+		o.smMu().RUnlock()
 		if hasSM && sm.Current() == core.StateStarting {
 			sm.Transition(core.EventStopRequested)
 			sm.Transition(core.EventBackoffAbort)
@@ -780,12 +807,12 @@ func (o *CoreServiceOperator) ForceStopService(name string) error {
 	}
 	o.cancelFuncsMu.Unlock()
 
-	o.stateMachinesMu.RLock()
+	o.smMu().RLock()
 	sm, hasSM := o.StateMachines[name]
 	if hasSM {
 		sm.Transition(core.EventStopRequested)
 	}
-	o.stateMachinesMu.RUnlock()
+	o.smMu().RUnlock()
 
 	// 向进程组发送 SIGKILL（A-07-1：记录非 ESRCH 错误并对等待加有界超时，防 D 状态挂死生命周期锁）
 	if err := proc.KillProcessGroup(); err != nil && !stderrors.Is(err, syscall.ESRCH) {
@@ -829,9 +856,9 @@ func (o *CoreServiceOperator) ClearFailedState(name string) error {
 	unlock := o.LifecycleLocks.Lock(name)
 	defer unlock()
 
-	o.stateMachinesMu.RLock()
+	o.smMu().RLock()
 	sm, ok := o.StateMachines[name]
-	o.stateMachinesMu.RUnlock()
+	o.smMu().RUnlock()
 	if !ok {
 		return fmt.Errorf("state machine for %s not found", name)
 	}

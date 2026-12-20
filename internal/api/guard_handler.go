@@ -88,9 +88,17 @@ func (s *Server) handleIgnoreOrphan(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInvalidRequest, "pid is required for temporary ignore")
 		return
 	}
-	if !req.Temporary && strings.TrimSpace(req.Command) == "" {
-		respondError(w, errors.ErrInvalidRequest, "command is required for persistent whitelist")
-		return
+	if !req.Temporary {
+		cmd := strings.TrimSpace(req.Command)
+		if cmd == "" {
+			respondError(w, errors.ErrInvalidRequest, "command is required for persistent whitelist")
+			return
+		}
+		// A-14-2 修复：禁止通配符/路径分隔符/空白，防止 "*" 绕过全部孤儿治理与资源熔断
+		if strings.ContainsAny(cmd, "*?[]/\\ \t") {
+			respondError(w, errors.ErrInvalidRequest, "command must be an exact process name without wildcards or path separators")
+			return
+		}
 	}
 	if err := s.orphanGuard.IgnoreOrphan(req.PID, req.StartTimeTicks, req.Command, req.Temporary); err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())

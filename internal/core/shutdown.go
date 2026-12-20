@@ -91,6 +91,16 @@ func (sc *ShutdownCoordinator) SetLifecycleLockAcquirer(acquire func(string) fun
 	sc.acquireLifecycleLock = acquire
 }
 
+// SetGraceSeconds 并发安全更新关机总超时预算（K-04-1 热重载立即生效）。
+func (sc *ShutdownCoordinator) SetGraceSeconds(sec int) {
+	if sec <= 0 {
+		return
+	}
+	sc.mu.Lock()
+	sc.graceSeconds = sec
+	sc.mu.Unlock()
+}
+
 // UpdateServices 在运行期热重载或新增服务后同步更新依赖图、状态机与停止配置（R-01-001 修复）。
 func (sc *ShutdownCoordinator) UpdateServices(dg *DependencyGraph, sms map[string]*StateMachine, stopCfgs map[string]StopConfig) {
 	sc.mu.Lock()
@@ -117,8 +127,11 @@ func (sc *ShutdownCoordinator) GracefulShutdown(ctx context.Context) error {
 
 	// REQ-F-047: 如果ctx没有deadline，创建shutdown_grace_seconds的context
 	if _, ok := ctx.Deadline(); !ok {
+		sc.mu.Lock()
+		grace := sc.graceSeconds
+		sc.mu.Unlock()
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(sc.graceSeconds)*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(grace)*time.Second)
 		defer cancel()
 	}
 
@@ -154,14 +167,23 @@ func (sc *ShutdownCoordinator) executeShutdown(ctx context.Context) error {
 	if sc.markDraining != nil {
 		sc.markDraining()
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if sc.stopCron != nil {
 		sc.stopCron(ctx)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	// Step 3: 按依赖反序停止所有运行中的服务
 	// REQ-F-032: 每个服务执行完整停止流程，含pre_stop扩展，受各自的stop.timeout_seconds约束
 	if err := sc.stopServicesInOrder(ctx); err != nil {
 		slog.Warn("shutdown: error stopping services", "error", err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	// Step 4: 等待运行中扩展任务结束（最多30秒，且不超过全局剩余预算）。

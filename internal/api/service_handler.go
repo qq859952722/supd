@@ -13,6 +13,7 @@ import (
 	"go.yaml.in/yaml/v4"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/core"
 	"github.com/supdorg/supd/internal/errors"
 )
 
@@ -73,6 +74,8 @@ type ServiceSummary struct {
 	DirQuotaMB         int        `json:"dir_quota_mb,omitempty"`
 	DirQuotaExceeded   bool       `json:"dir_quota_exceeded,omitempty"`
 	Ports              []PortInfo `json:"ports,omitempty"` // 服务监听端口（含 HTTP 判定）
+	ConfigErrors       []string   `json:"config_errors,omitempty"`
+	Warnings           []string   `json:"warnings,omitempty"`
 }
 
 // ServiceDetail GET /api/services/{name} 响应
@@ -85,6 +88,8 @@ type ServiceDetail struct {
 	RestartCount   int                  `json:"restart_count"`
 	Config         *ServiceConfigDetail `json:"config"`
 	ConfigPath     string               `json:"config_path,omitempty"`
+	ConfigErrors   []string             `json:"config_errors,omitempty"`
+	Warnings       []string             `json:"warnings,omitempty"`
 	PendingChanges []string             `json:"pending_changes,omitempty"`
 	CPUPercent     float64              `json:"cpu_percent"`
 	MemoryMB       float64              `json:"memory_mb"`
@@ -93,58 +98,61 @@ type ServiceDetail struct {
 
 // ServiceConfigDetail 服务配置详情（用于API响应）
 type ServiceConfigDetail struct {
-	Name               string   `json:"name"`
-	Version            string   `json:"version"`
-	Description        string   `json:"description"`
-	Icon               string   `json:"icon"`
-	Autostart          *bool    `json:"autostart"`
-	Command            []string `json:"command"`
-	Runtime            string   `json:"runtime"`
-	System             string   `json:"system,omitempty"`
-	ReadOnlyHostSystem bool     `json:"readonly_host_system,omitempty"`
-	Mounts             []string `json:"mounts,omitempty"`
-	User               string   `json:"user"`
-	Group              string   `json:"group"`
-	UID                int      `json:"uid,omitempty"`
-	GID                int      `json:"gid,omitempty"`
-	Groups             []int    `json:"groups,omitempty"`
-	Workdir            string   `json:"workdir"`
-	DependsOn          []string `json:"depends_on"`
-	Tags               []string `json:"tags"`
-	MaxDirSizeMB       int      `json:"max_dir_size_mb,omitempty"`
-	OnDiskExceeded     string   `json:"on_disk_exceeded,omitempty"`
-	OrphanPolicy       string   `json:"orphan_policy,omitempty"`
+	Name               string                `json:"name"`
+	Version            string                `json:"version"`
+	Description        string                `json:"description"`
+	Icon               string                `json:"icon"`
+	Autostart          *bool                 `json:"autostart"`
+	Command            []string              `json:"command"`
+	Runtime            string                `json:"runtime"`
+	System             string                `json:"system,omitempty"`
+	ReadOnlyHostSystem bool                  `json:"readonly_host_system,omitempty"`
+	Mounts             []string              `json:"mounts,omitempty"`
+	User               string                `json:"user"`
+	Group              string                `json:"group"`
+	UID                int                   `json:"uid,omitempty"`
+	GID                int                   `json:"gid,omitempty"`
+	Groups             []int                 `json:"groups,omitempty"`
+	Workdir            string                `json:"workdir"`
+	DependsOn          []string              `json:"depends_on"`
+	Tags               []string              `json:"tags"`
+	MaxDirSizeMB       int                   `json:"max_dir_size_mb,omitempty"`
+	OnDiskExceeded     string                `json:"on_disk_exceeded,omitempty"`
+	OrphanPolicy       string                `json:"orphan_policy,omitempty"`
+	Signals            *config.SignalsConfig `json:"signals,omitempty"`
+	Package            *config.PackageConfig `json:"package,omitempty"`
 }
 
 // CreateServiceRequest POST /api/services 请求体
 type CreateServiceRequest struct {
-	Name               string             `json:"name"`
-	Version            string             `json:"version,omitempty"`
-	Description        string             `json:"description,omitempty"`
-	Icon               string             `json:"icon,omitempty"`
-	Autostart          *bool              `json:"autostart,omitempty"`
-	Command            config.CommandArgs `json:"command"`
-	Runtime            string             `json:"runtime,omitempty"`
-	System             string             `json:"system,omitempty"`
-	ReadOnlyHostSystem bool               `json:"readonly_host_system,omitempty"`
-	Mounts             []string           `json:"mounts,omitempty"`
-	User               string             `json:"user,omitempty"`
-	Group              string             `json:"group,omitempty"`
-	UID                *int               `json:"uid,omitempty"`
-	GID                *int               `json:"gid,omitempty"`
-	Groups             []int              `json:"groups,omitempty"`
-	Workdir            string             `json:"workdir,omitempty"`
-	DependsOn          []string           `json:"depends_on,omitempty"`
-	Tags               []string           `json:"tags,omitempty"`
-	MaxDirSizeMB       int                `json:"max_dir_size_mb,omitempty"`
-	OnDiskExceeded     string             `json:"on_disk_exceeded,omitempty"`
-	OrphanPolicy       string             `json:"orphan_policy,omitempty"`
+	Name               string                `json:"name"`
+	Version            string                `json:"version,omitempty"`
+	Description        string                `json:"description,omitempty"`
+	Icon               string                `json:"icon,omitempty"`
+	Autostart          *bool                 `json:"autostart,omitempty"`
+	Command            config.CommandArgs    `json:"command"`
+	Runtime            string                `json:"runtime,omitempty"`
+	System             string                `json:"system,omitempty"`
+	ReadOnlyHostSystem bool                  `json:"readonly_host_system,omitempty"`
+	Mounts             []string              `json:"mounts,omitempty"`
+	User               string                `json:"user,omitempty"`
+	Group              string                `json:"group,omitempty"`
+	UID                *int                  `json:"uid,omitempty"`
+	GID                *int                  `json:"gid,omitempty"`
+	Groups             []int                 `json:"groups,omitempty"`
+	Workdir            string                `json:"workdir,omitempty"`
+	DependsOn          []string              `json:"depends_on,omitempty"`
+	Tags               []string              `json:"tags,omitempty"`
+	MaxDirSizeMB       int                   `json:"max_dir_size_mb,omitempty"`
+	OnDiskExceeded     string                `json:"on_disk_exceeded,omitempty"`
+	OrphanPolicy       string                `json:"orphan_policy,omitempty"`
 	// E-09-002/F-01-001 修复：补充完整配置块（与 service.yaml 字段一致）
-	Readiness *ReadinessRequest `json:"readiness,omitempty"`
-	Restart   *RestartRequest   `json:"restart,omitempty"`
-	Stop      *StopRequest      `json:"stop,omitempty"`
-	Logging   *LoggingRequest   `json:"logging,omitempty"`
-	Signals   *SignalsRequest   `json:"signals,omitempty"`
+	Readiness *ReadinessRequest     `json:"readiness,omitempty"`
+	Restart   *RestartRequest       `json:"restart,omitempty"`
+	Stop      *StopRequest          `json:"stop,omitempty"`
+	Logging   *LoggingRequest       `json:"logging,omitempty"`
+	Signals   *SignalsRequest       `json:"signals,omitempty"`
+	Package   *config.PackageConfig `json:"package,omitempty"`
 }
 
 // ReadinessRequest 对应 service.yaml 的 readiness 配置
@@ -334,6 +342,39 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 			MaxDirSizeMB:       info.Config.MaxDirSizeMB,
 			OnDiskExceeded:     info.Config.OnDiskExceeded,
 			OrphanPolicy:       info.Config.OrphanPolicy,
+			Signals:            info.Config.Signals,
+			Package:            info.Config.Package,
+		}
+	}
+	if len(info.ConfigErrors) > 0 {
+		detail.ConfigErrors = info.ConfigErrors
+	}
+	// G-05-2 修复：计算并暴露循环依赖/自引用/缺失依赖诊断警告，供 WebUI 展示（规格 §2.1.2）
+	if info.Config != nil && len(info.Config.DependsOn) > 0 {
+		allStates := s.stateProvider.ListServiceStates()
+		dg := core.NewDependencyGraph()
+		known := make(map[string]bool, len(allStates))
+		for svcName, st := range allStates {
+			known[svcName] = true
+			if st.Config != nil {
+				dg.AddService(svcName, st.Config.DependsOn)
+			}
+		}
+		for _, selfRef := range dg.DetectSelfReference() {
+			if selfRef == name {
+				detail.Warnings = append(detail.Warnings, fmt.Sprintf("服务 %s 存在自引用依赖", name))
+			}
+		}
+		if cycle := dg.DetectCycle(); len(cycle) > 0 {
+			for _, c := range cycle {
+				if c == name {
+					detail.Warnings = append(detail.Warnings, fmt.Sprintf("检测到循环依赖：%s", strings.Join(cycle, " -> ")))
+					break
+				}
+			}
+		}
+		if missing := dg.MissingDependencies(known); len(missing[name]) > 0 {
+			detail.Warnings = append(detail.Warnings, fmt.Sprintf("依赖的服务不存在：%s", strings.Join(missing[name], ", ")))
 		}
 	}
 
@@ -528,7 +569,11 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 确保 name 一致
+	// F-07-4 修复：若 body 中显式指定了不同的 name，拒绝而不是静默覆写
+	if req.Name != "" && req.Name != name {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("body name %q does not match path parameter %q", req.Name, name))
+		return
+	}
 	req.Name = name
 
 	// 生成 service.yaml 文件路径
@@ -540,6 +585,13 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	configPath := filepath.Join(svcDir, "service.yaml")
+
+	// F-07-2 修复：若请求未显式传 package，保留磁盘原 service.yaml 中的 package 块，防止结构化更新抹除导出规则
+	if req.Package == nil {
+		if existingCfg, loadErr := config.LoadService(configPath); loadErr == nil && existingCfg.Package != nil {
+			req.Package = existingCfg.Package
+		}
+	}
 
 	if err := validateServiceIsolationRequest(req); err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())
@@ -717,6 +769,9 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 	}
 	if req.OrphanPolicy != "" {
 		cfg["orphan_policy"] = req.OrphanPolicy
+	}
+	if req.Package != nil {
+		cfg["package"] = req.Package
 	}
 	// E-09-002/F-01-001 修复：补充完整配置块
 	if req.Readiness != nil {

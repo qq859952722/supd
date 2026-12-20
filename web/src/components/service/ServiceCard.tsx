@@ -56,7 +56,7 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
             {cpu_percent != null && <span>CPU: {cpu_percent.toFixed(1)}%</span>}
             {memory_mb != null && <span>内存: {memory_mb.toFixed(1)}MB</span>}
             {dir_allocated_mb != null && dir_allocated_mb > 0 && (
-              <span className={dir_quota_exceeded ? 'text-red-500 font-medium' : ''}>
+              <span className={dir_quota_exceeded ? 'text-[var(--color-text-error)] font-medium' : ''}>
                 空间: {dir_allocated_mb >= 1024 ? `${(dir_allocated_mb / 1024).toFixed(2)}GB` : `${dir_allocated_mb.toFixed(1)}MB`}
               </span>
             )}

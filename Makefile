@@ -6,7 +6,7 @@ VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "
 BUILD_TIME := $(shell date -u +%Y%m%d)
 LDFLAGS    := -ldflags "-X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME)"
 
-.PHONY: all build dev test vet lint clean web cover
+.PHONY: all build dev test test-race vet lint clean web cover cover-web
 
 ## 生产构建：先编译前端，再 go build 嵌入
 all: web build
@@ -22,6 +22,10 @@ dev:
 ## 测试
 test:
 	go test ./...
+
+## 竞态测试
+test-race:
+	go test -race -count=1 ./...
 
 ## 静态检查
 vet:

@@ -547,9 +547,9 @@ export default function CronTasksPage() {
         </Button>
       </div>
 
-      {/* F-05-002 修复：明确标注 cron 调度使用的时区（规格 §2.4/§2.8.1 强制 Asia/Shanghai） */}
+      {/* F-05-002 / F-05-1 修复：明确标注 cron 调度使用 Asia/Shanghai（日志时间戳随进程 TZ 环境变量） */}
       <div className="rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-tertiary)] px-3 py-1.5 text-xs text-[var(--color-text-secondary)]">
-        ⏰ Cron 调度时区：<span className="font-mono font-medium text-[var(--color-text-primary)]">Asia/Shanghai</span>（服务器时区）
+        ⏰ Cron 调度时区：<span className="font-mono font-medium text-[var(--color-text-primary)]">Asia/Shanghai</span>（规格固定；日志时间戳随容器 TZ 环境变量）
         <span className="ml-2 text-[var(--color-text-tertiary)]">下次执行时间显示为浏览器本地时区（{localTz}）</span>
       </div>
 

@@ -62,6 +62,20 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// D-03-2 修复：解析 limit 参数（默认 500，上限 1000）
+	limit := 500
+	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
+		parsedLimit, err := strconv.Atoi(limitStr)
+		if err != nil || parsedLimit <= 0 {
+			respondError(w, errors.ErrInvalidRequest, "invalid limit parameter")
+			return
+		}
+		if parsedLimit > 1000 {
+			parsedLimit = 1000
+		}
+		limit = parsedLimit
+	}
+
 	// 获取日志
 	lines, newPos, err := s.logProvider.GetServiceLogs(name, sincePos)
 	if err != nil {
@@ -69,14 +83,21 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// REQ-I-006 / spec L1251: 长轮询 — wait=true 且无新数据时挂起最多 30 秒
-	// spec L1690: 长轮询 30s 硬编码，不可配置
-	// spec L1146: 不引入 ETag/If-Modified-Since 等机制
-	wait := r.URL.Query().Get("wait") == "true"
-	if wait && len(lines) == 0 && newPos == sincePos {
+	// REQ-I-006 / D-03-2 修复：长轮询支持整数秒 wait=1..60（兼容历史 wait=true 等价 30s）
+	waitSeconds := 0
+	waitParam := strings.TrimSpace(r.URL.Query().Get("wait"))
+	if waitParam == "true" {
+		waitSeconds = 30
+	} else if waitParam != "" && waitParam != "false" && waitParam != "0" {
+		sec, err := strconv.Atoi(waitParam)
+		if err != nil || sec < 1 || sec > 60 {
+			respondError(w, errors.ErrInvalidRequest, "invalid wait parameter: must be 'true' or integer 1..60")
+			return
+		}
+		waitSeconds = sec
+	}
+	if waitSeconds > 0 && len(lines) == 0 && newPos == sincePos {
 		// D-03-001 修复：日志长轮询端点必须受 LongPollLimiter 限制（规格 §1.2 全局50/单客户端5）
-		// 原 LongPollLimiter.Middleware 仅应用于 /api/events，未覆盖日志长轮询端点，
-		// 存在资源耗尽风险（恶意客户端可通过日志长轮询绕过限制耗尽连接池）。
 		clientKey := extractClientIP(r).String()
 		if !s.longPollLimiter.Acquire(clientKey) {
 			respondError(w, errors.ErrServiceBusy, "too many concurrent long-poll requests")
@@ -84,7 +105,7 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.longPollLimiter.Release(clientKey)
 
-		const longPollTimeout = 30 * time.Second // spec L1690
+		longPollTimeout := time.Duration(waitSeconds) * time.Second
 		const pollInterval = 200 * time.Millisecond
 		deadline := time.Now().Add(longPollTimeout)
 		for time.Now().Before(deadline) {
@@ -104,6 +125,10 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+	}
+
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
 	}
 
 	// 构造响应

@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // MaxShebangLineLen shebang 首行最大长度（应用层契约，测试固定）。
@@ -49,6 +51,11 @@ func ClassifyRuntimeFile(path string) error {
 	}
 	if info.Mode().Perm()&0111 == 0 {
 		return fmt.Errorf("runtime file %q is not executable", path)
+	}
+	// A-12-1 修复：显式排除共享库命名（*.so / *.so.*），避免带 PT_INTERP 与 +x 位的 libc.so.6 被误判为可执行运行时
+	base := filepath.Base(path)
+	if strings.HasSuffix(base, ".so") || strings.Contains(base, ".so.") {
+		return fmt.Errorf("runtime file %q looks like a shared library", base)
 	}
 
 	f, err := os.Open(path)

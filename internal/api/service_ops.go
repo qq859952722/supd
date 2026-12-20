@@ -5,7 +5,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -49,6 +48,28 @@ func (s *Server) handleStartService(w http.ResponseWriter, r *http.Request) {
 		if _, exists := s.stateProvider.GetServiceState(name); !exists {
 			respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
 			return
+		}
+		// D-07-4 / C-02-2 修复：手动启动前检测循环依赖/自引用，命中返回 422 DEPENDENCY_CYCLE（对齐规格 §2.1.2 / §5.4）
+		allStates := s.stateProvider.ListServiceStates()
+		dg := core.NewDependencyGraph()
+		for svcName, st := range allStates {
+			if st.Config != nil {
+				dg.AddService(svcName, st.Config.DependsOn)
+			}
+		}
+		for _, selfRef := range dg.DetectSelfReference() {
+			if selfRef == name {
+				respondError(w, errors.ErrDependencyCycle, fmt.Sprintf("service %s has self-referencing dependency", name))
+				return
+			}
+		}
+		if cycle := dg.DetectCycle(); len(cycle) > 0 {
+			for _, c := range cycle {
+				if c == name {
+					respondError(w, errors.ErrDependencyCycle, fmt.Sprintf("service %s is part of a dependency cycle: %s", name, strings.Join(cycle, " -> ")))
+					return
+				}
+			}
 		}
 	}
 
@@ -99,6 +120,11 @@ func (s *Server) handleStopService(w http.ResponseWriter, r *http.Request) {
 		info, exists := s.stateProvider.GetServiceState(name)
 		if !exists {
 			respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
+			return
+		}
+		// F-07-3 修复：stopping 态按幂等返回 202，避免误报"服务未运行"
+		if info.State == core.StateStopping {
+			respondJSON(w, http.StatusAccepted, map[string]string{"status": "stopping"})
 			return
 		}
 		// N-02-002 修复：停止未运行的服务时返回400而非500
@@ -267,14 +293,15 @@ func parseSignal(name string) (syscall.Signal, error) {
 			if n < 1 || n > 64 {
 				return 0, fmt.Errorf("signal number out of range (1..64): %d", n)
 			}
-			s := syscall.Signal(n)
-			switch s {
-			case syscall.SIGKILL, syscall.SIGSTOP, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGCONT, syscall.SIGCHLD:
-				return 0, fmt.Errorf("reserved signal not allowed: %d", n)
-			}
-			return s, nil
+			sig = syscall.Signal(n)
+		} else {
+			return 0, fmt.Errorf("unknown signal: %s", name)
 		}
-		return 0, fmt.Errorf("unknown signal: %s", name)
+	}
+	// H-07-1 修复：名称分支与数字分支统一禁用保留/冻结信号（STOP/KILL/TSTP/TTIN/TTOU/CONT/CHLD）
+	switch sig {
+	case syscall.SIGKILL, syscall.SIGSTOP, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGCONT, syscall.SIGCHLD:
+		return 0, fmt.Errorf("reserved signal not allowed: %s", name)
 	}
 	return sig, nil
 }
@@ -292,8 +319,13 @@ func (s *Server) handleStartAllServices(w http.ResponseWriter, r *http.Request) 
 	}
 
 	states := s.stateProvider.ListServiceStates()
-	started, failed := 0, 0
-	for name := range states {
+	started, failed, skipped := 0, 0, 0
+	for name, info := range states {
+		// 对齐规格 §2.13.2「启动所有应启动的服务」：跳过 autostart: false 的服务，避免误拉起按需/调试服务
+		if !info.Enabled {
+			skipped++
+			continue
+		}
 		if err := s.serviceOperator.StartService(name); err != nil {
 			failed++
 		} else {
@@ -304,6 +336,7 @@ func (s *Server) handleStartAllServices(w http.ResponseWriter, r *http.Request) 
 	respondJSON(w, http.StatusAccepted, map[string]int{
 		"started": started,
 		"failed":  failed,
+		"skipped": skipped,
 	})
 }
 
@@ -475,7 +508,8 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	if err := os.WriteFile(configPath, []byte(req.Content), 0644); err != nil {
+	// D-07-1 修复：使用原子写入（临时文件 + rename）避免写入中断损坏线上 service.yaml
+	if err := atomicWriteFile(configPath, []byte(req.Content), 0644); err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to write config: %v", err))
 		return
 	}
@@ -535,7 +569,8 @@ func (s *Server) handleSaveServiceEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.WriteFile(envPath, data, 0644); err != nil {
+	// D-07-1 修复：使用原子写入避免写入中断损坏线上 env.yaml
+	if err := atomicWriteFile(envPath, data, 0644); err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to write env file: %v", err))
 		return
 	}

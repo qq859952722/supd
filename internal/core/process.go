@@ -15,6 +15,9 @@ import (
 var (
 	managedPIDMu   sync.RWMutex
 	managedPIDSet  = make(map[int]struct{})
+	// managedSpawnMu 在 cmd.Start() + RegisterManagedPID 期间持读锁，
+	// IsManagedPID（由 ZombieReaper 调用）持写锁屏障，彻底消除刚启动子进程被抢收的窄竞态窗口（A-13-3 修复）。
+	managedSpawnMu sync.RWMutex
 )
 
 // RegisterManagedPID 注册由 supd 内部通过 exec.Cmd.Wait 管理的子进程 PID。
@@ -42,9 +45,12 @@ func IsManagedPID(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
+	// A-13-3 修复：等待所有进行中的 cmd.Start()+RegisterManagedPID 临界区完成，防止 ZombieReaper 抢收
+	managedSpawnMu.Lock()
 	managedPIDMu.RLock()
 	_, ok := managedPIDSet[pid]
 	managedPIDMu.RUnlock()
+	managedSpawnMu.Unlock()
 	return ok
 }
 
@@ -166,17 +172,20 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 
-	// 启动进程
+	// 启动进程（A-13-3 修复：与 RegisterManagedPID 纳入同一读锁区间，阻止 ZombieReaper 抢收）
+	managedSpawnMu.RLock()
 	if err := cmd.Start(); err != nil {
+		managedSpawnMu.RUnlock()
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
 		return nil, fmt.Errorf("process %s: start failed: %w", name, err)
 	}
+	RegisterManagedPID(cmd.Process.Pid)
+	managedSpawnMu.RUnlock()
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
-	RegisterManagedPID(cmd.Process.Pid)
 
 	p := &Process{
 		name:         name,

@@ -13,7 +13,25 @@ type TaskHistory struct {
 	runs          map[string]*RunResult // key=runID
 	retentionDays int                   // REQ-F-020: 默认7天
 	maxLogSize    int64                 // REQ-F-024: 扩展运行日志上限10MB硬编码
+	onEvict       func(*RunResult)      // A-10-3 修复：淘汰超期记录时同步清理对应日志文件
 	mu            sync.RWMutex
+}
+
+// SetOnEvict 设置超期任务淘汰回调（用于清理磁盘日志文件，A-10-3）。
+func (h *TaskHistory) SetOnEvict(fn func(*RunResult)) {
+	h.mu.Lock()
+	h.onEvict = fn
+	h.mu.Unlock()
+}
+
+// SetRetentionDays 动态更新任务历史保留天数（K-04-1 热重载立即生效）。
+func (h *TaskHistory) SetRetentionDays(days int) {
+	if days <= 0 {
+		days = DefaultTaskRetentionDays
+	}
+	h.mu.Lock()
+	h.retentionDays = days
+	h.mu.Unlock()
 }
 
 // NewTaskHistory 创建任务历史存储
@@ -154,10 +172,22 @@ func (h *TaskHistory) CountByState(state TaskState) int {
 // 必须在持有写锁时调用
 func (h *TaskHistory) lazyCleanupLocked() {
 	cutoff := time.Now().AddDate(0, 0, -h.retentionDays)
+	var evicted []*RunResult
 	for id, r := range h.runs {
 		if r.StartedAt.Before(cutoff) {
 			delete(h.runs, id)
+			if h.onEvict != nil {
+				evicted = append(evicted, r)
+			}
 		}
+	}
+	if h.onEvict != nil && len(evicted) > 0 {
+		cb := h.onEvict
+		go func() {
+			for _, r := range evicted {
+				cb(r)
+			}
+		}()
 	}
 }
 

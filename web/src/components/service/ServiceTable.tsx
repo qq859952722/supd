@@ -328,7 +328,7 @@ function ServiceTableRow({ svc, onHistory, onNavigate }: { svc: ServiceTableItem
         <div className="flex items-center gap-1.5">
           {svc.dir_allocated_mb != null && svc.dir_allocated_mb > 0 ? (
             <span
-              className={`font-mono ${svc.dir_quota_exceeded ? 'text-red-500 font-semibold' : 'text-[var(--color-text-secondary)]'}`}
+              className={`font-mono ${svc.dir_quota_exceeded ? 'text-[var(--color-text-error)] font-semibold' : 'text-[var(--color-text-secondary)]'}`}
               title={svc.dir_quota_mb ? `配额 ${formatDirMB(svc.dir_quota_mb)}` : '真实物理占盘 (Blocks*512)'}
             >
               {formatDirMB(svc.dir_allocated_mb)}

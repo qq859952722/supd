@@ -81,6 +81,14 @@ func (e *RestartEngine) BackoffDuration() time.Duration {
 	}
 	calculated := float64(e.backoffMs) * math.Pow(float64(e.multiplier), float64(e.retries-1))
 	ms := math.Min(calculated, float64(e.maxBackoffMs))
+	// A-02-3 修复：防止极端 max_backoff_ms 或指数溢出导致负数/无界 time.Duration
+	const maxSafeBackoffMs = float64(24 * time.Hour / time.Millisecond)
+	if math.IsNaN(ms) || math.IsInf(ms, 0) || ms > maxSafeBackoffMs {
+		ms = maxSafeBackoffMs
+	}
+	if ms < 0 {
+		ms = 0
+	}
 	return time.Duration(ms) * time.Millisecond
 }
 
@@ -134,6 +142,8 @@ func (e *RestartEngine) ResetIfNeeded() {
 	}
 	if time.Since(e.lastStartTime) >= time.Duration(e.resetAfterSeconds)*time.Second {
 		e.retries = 0
+		// A-02-1 修复：重置计数时同步清空 lastStartTime，防止曾 ready 过的服务后续反复崩溃时每次都重置导致 max_retries 永不生效
+		e.lastStartTime = time.Time{}
 	}
 }
 

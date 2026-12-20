@@ -59,6 +59,9 @@ func init() {
 
 func runOrphansList(cmd *cobra.Command, args []string) error {
 	client := getAPIClient()
+	if err := client.CheckSupdRunning(); err != nil {
+		return err
+	}
 	path := "/api/system/orphans"
 	if orphansRefresh {
 		path += "?refresh=true"
@@ -114,6 +117,9 @@ func runOrphansKill(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("无效 PID: %s", args[0])
 	}
 	client := getAPIClient()
+	if err := client.CheckSupdRunning(); err != nil {
+		return err
+	}
 	body := map[string]any{
 		"targets": []map[string]any{{"pid": pid}},
 		"force":   orphansForce,
@@ -135,6 +141,9 @@ func runOrphansClean(cmd *cobra.Command, args []string) error {
 		scope = "all"
 	}
 	client := getAPIClient()
+	if err := client.CheckSupdRunning(); err != nil {
+		return err
+	}
 	body := map[string]any{
 		"scope": scope,
 		"force": orphansForce,

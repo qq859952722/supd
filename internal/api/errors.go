@@ -50,12 +50,11 @@ func respondJSON(w http.ResponseWriter, status int, data any) {
 	}
 }
 
-// decodeJSONBody 解析请求体 JSON。
+// decodeJSONBody 解析请求体 JSON（X-11 修复：默认限制单次解码上限 1MB 防大包 DoS）。
 // N-01-001 修复：空 body 时返回友好错误消息（避免向用户暴露 "EOF"）。
-// 调用方应在调用前自行设置 MaxBytesReader 限制请求体大小。
-// 返回的错误消息可直接作为用户可见的错误响应。
 func decodeJSONBody(r *http.Request, dst any) error {
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	limited := io.LimitReader(r.Body, MaxConfigSize+1)
+	if err := json.NewDecoder(limited).Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return errors.New("请求体不能为空")
 		}

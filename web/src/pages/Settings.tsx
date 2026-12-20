@@ -641,6 +641,7 @@ export default function SettingsPage() {
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-xs text-[var(--color-text-tertiary)]">扩展加载路径列表，supd 会从这些目录扫描扩展。例如：/etc/supd/extensions, ./ext</p>
+              <p className="text-xs text-[var(--color-text-warning)]">⚠ 修改 extension_dirs 后需重启 supd 生效</p>
               {(formState.extension_dirs ?? []).map((dir, idx) => (
                 <div key={idx} className="flex items-center gap-2">
                   <Input

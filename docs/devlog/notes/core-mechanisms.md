@@ -55,7 +55,7 @@
 - 服务级扩展未指定 `run_as` → 继承服务的 `user`
 - 全局扩展未指定 `run_as` → 继承 supd 启动用户
 - 用户不存在 → 报错拒绝启动（详细错误消息含原因和解决方法）
-- `run_as` 只接受 `root` 或具体用户名；`service`/`none` 是无效值；空值=继承
+- `run_as` 支持 `root`、`service`（等价空值/继承服务身份，全局扩展回退 supd 用户）或具体用户名；`none` 是无效值；空值=继承
 - **语义差异**：服务（严格）非 root 切换其他用户→拒绝；扩展（宽松）→警告+以当前用户运行
 - **全局扩展 service_lifecycle 触发**：`TriggerContext.ServiceUser` 始终为空（不继承服务 user），即使被服务生命周期触发
 - `internal/identity` 是共享叶子包（core 和 extension 都可 import，避免循环依赖）

@@ -147,4 +147,3 @@ func TestRunSetupLifecycleRuntimes(t *testing.T) {
 	}
 	_ = logDir
 }
-

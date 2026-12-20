@@ -180,8 +180,11 @@ func TestDiscoverServices_InvalidServiceYAML(t *testing.T) {
 	d := NewDiscovery(dir, filepath.Join(dir, "log"))
 	result := d.Scan()
 
-	if len(result.Services) != 0 {
-		t.Errorf("expected 0 services, got %d", len(result.Services))
+	// N-04-1: 配置损坏的服务应保留在 Services 中（Config == nil 且 ParseError 非空），供 API/WebUI 展示
+	if len(result.Services) != 1 {
+		t.Errorf("expected 1 broken service entry, got %d", len(result.Services))
+	} else if broken, ok := result.Services["broken"]; !ok || broken.Config != nil || broken.ParseError == "" {
+		t.Errorf("expected broken service entry with Config=nil and ParseError!=empty, got %+v", broken)
 	}
 	if len(result.Errors) == 0 {
 		t.Error("expected at least one error for invalid service.yaml")
@@ -968,12 +971,15 @@ func TestScan_PartialFailure(t *testing.T) {
 	d := NewDiscovery(dir, filepath.Join(dir, "log"))
 	result := d.Scan()
 
-	// 只有 good 服务成功
-	if len(result.Services) != 1 {
-		t.Errorf("expected 1 service, got %d", len(result.Services))
+	// N-04-1: good 服务正常（Config != nil），broken 服务保留错误条目（Config == nil, ParseError != ""）
+	if len(result.Services) != 2 {
+		t.Errorf("expected 2 service entries (1 valid + 1 broken), got %d", len(result.Services))
 	}
-	if _, ok := result.Services["good"]; !ok {
-		t.Error("service 'good' not found")
+	if good, ok := result.Services["good"]; !ok || good.Config == nil {
+		t.Error("service 'good' not found or Config is nil")
+	}
+	if broken, ok := result.Services["broken"]; !ok || broken.Config != nil || broken.ParseError == "" {
+		t.Errorf("expected broken service entry with ParseError, got %+v", broken)
 	}
 
 	// 全局扩展不受影响

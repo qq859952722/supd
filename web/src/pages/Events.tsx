@@ -62,16 +62,14 @@ export default function EventsPage() {
         const controller = new AbortController()
         abortRef.current = controller
         try {
+          // G-03-1 修复：后端 /api/events 不解析 types 参数，移除死参数并将 limit 提至 200（与 EventRingBuffer 容量对齐），避免客户端过滤被稀释
           const params: Record<string, string | number | boolean | undefined> = {
             wait: isFirst ? 0 : 30,
-            limit: 50,
+            limit: 200,
           }
           isFirst = false
           if (sinceRef.current) {
             params.since = sinceRef.current
-          }
-          if (selectedTypes.size > 0 && selectedTypes.size < 14) {
-            params.types = Array.from(selectedTypes).join(',')
           }
 
           const resp = await apiLongPoll<ApiEventsResponse>(

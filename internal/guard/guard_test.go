@@ -51,9 +51,10 @@ func TestMatchesIgnoreCommand(t *testing.T) {
 		want     bool
 	}{
 		{"dbus-daemon", "/usr/bin/dbus-daemon --system", []string{"dbus-daemon"}, true},
-		{"gpg-agent", "/usr/bin/gpg-agent --daemon", []string{"gpg-*"}, true},
+		{"gpg-agent", "/usr/bin/gpg-agent --daemon", []string{"gpg-agent"}, true},
+		{"gpg-agent", "/usr/bin/gpg-agent --daemon", []string{"gpg-*"}, false}, // A-14-2: 禁止通配符
 		{"python3", "/usr/bin/python3 worker.py", []string{"dbus-daemon"}, false},
-		{"ffmpeg", "/usr/bin/ffmpeg -i a.mp4", []string{"ff*"}, true},
+		{"ffmpeg", "/usr/bin/ffmpeg -i a.mp4", []string{"*"}, false}, // A-14-2: 禁止 "*" 全量豁免
 	}
 	for _, tc := range cases {
 		if got := matchesIgnoreCommand(tc.comm, tc.cmdline, tc.patterns); got != tc.want {

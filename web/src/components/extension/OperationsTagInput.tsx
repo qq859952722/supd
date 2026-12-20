@@ -1,5 +1,5 @@
 // operations 操作 ID 标签输入（全局扩展注册操作 / 服务扩展响应绑定共用）。
-// 规格约束（v1.6 §2.2.3）：元素匹配 ^[a-z][a-z0-9-]*$；同一扩展内展平后重复即配置错误。
+// 规格约束（§2.2.3）：元素匹配 ^[a-z][a-z0-9-]*$；同一扩展内展平后重复即配置错误。
 
 import { useState } from 'react'
 import { Plus, X } from 'lucide-react'

@@ -244,6 +244,25 @@ export default function OrphansPage() {
               清理已停残留 ({summary?.residual_count})
             </Button>
           )}
+          {/* E-10-1 修复：提供 scope:"all" 危险清理入口（带显式二次确认弹窗） */}
+          {(summary?.total_trees ?? 0) > (summary?.residual_count ?? 0) && (
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() =>
+                setConfirmKill({
+                  title: `危险操作：确认清理全部 ${summary?.total_trees ?? 0} 个孤儿进程树（含运行中脱管）？`,
+                  detail: '此操作会一并终止仍关联运行中服务的脱管子进程与未归因孤儿（已豁免项除外），请谨慎确认。',
+                  danger: true,
+                  payload: { scope: 'all', force: false },
+                })
+              }
+              disabled={killMutation.isPending}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              清理全部 ({summary?.total_trees})
+            </Button>
+          )}
           <Button variant="default" size="sm" onClick={() => navigate('/settings#orphan')}>
             <Settings className="h-3.5 w-3.5" />
             治理策略

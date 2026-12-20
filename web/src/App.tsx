@@ -12,6 +12,7 @@ import { BottomDrawer } from '@/components/BottomDrawer'
 import { GlobalSearch } from '@/components/GlobalSearch'
 import { NotificationBell } from '@/components/NotificationBell'
 import { useAuthStore } from '@/stores/auth'
+import { useEditorStore } from '@/stores/editor'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { TaskToastProvider } from '@/components/ui/TaskToast'
@@ -112,18 +113,32 @@ function AppLayout() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
-  // S-07: 接入真实数据源 — 服务列表用于全局搜索（E-02-001 修复：后台轮询全部传 silent=true 避免断网 toast 风暴）
+  // E-04-1 修复：存在未保存编辑器标签时在刷新/关闭页签前提示确认
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasDirty = useEditorStore.getState().tabs.some((tab) => tab.isDirty)
+      if (hasDirty) {
+        e.preventDefault()
+      }
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [])
+
+  // S-07 / E-EX-1 修复：全局搜索数据源仅在搜索面板打开时拉取，避免非相关页面后台无谓轮询
   const { data: servicesData } = useQuery({
     queryKey: ['services-list'],
     queryFn: () => apiGet<{ services: Array<{ name: string; status: string }> }>('/api/services', undefined, true),
     refetchInterval: 10_000,
+    enabled: searchOpen,
   })
 
-  // S-07: 接入真实数据源 — 扩展列表用于全局搜索
+  // S-07 / E-EX-1 修复：扩展列表仅在全局搜索打开时拉取
   const { data: extensionsData } = useQuery({
     queryKey: ['extensions-list'],
     queryFn: () => apiGet<Array<{ name: string; description?: string; service?: string }>>('/api/extensions', undefined, true),
     refetchInterval: 10_000,
+    enabled: searchOpen,
   })
 
   // E-07-001: 文件树用于全局搜索（§2.9.7 要求搜索文件名）
@@ -367,17 +382,18 @@ function AppLayout() {
       )}
 
       {/* 主内容区（底部预留安全距离 pb-20 防止被底部悬浮状态栏遮挡） */}
-      <main className="flex-1 overflow-auto bg-[var(--color-bg-primary)] p-4 pb-20">
-        <RouteAwareErrorBoundary>
+      {/* E-02-1 修复：将 BottomDrawer 与 GlobalSearch 一并纳入错误边界保护 */}
+      <RouteAwareErrorBoundary>
+        <main className="flex-1 overflow-auto bg-[var(--color-bg-primary)] p-4 pb-20">
           <Outlet />
-        </RouteAwareErrorBoundary>
-      </main>
+        </main>
 
-      {/* REQ-U-016: 底部浮窗 — 运行中任务 */}
-      <BottomDrawer tasks={runningTasks} onCancelTask={handleCancelTask} />
+        {/* REQ-U-016: 底部浮窗 — 运行中任务 */}
+        <BottomDrawer tasks={runningTasks} onCancelTask={handleCancelTask} />
 
-      {/* REQ-U-017: 全局搜索面板 */}
-      <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} onSearch={handleSearch} onSelect={handleSelectSearch} />
+        {/* REQ-U-017: 全局搜索面板 */}
+        <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} onSearch={handleSearch} onSelect={handleSelectSearch} />
+      </RouteAwareErrorBoundary>
 
       {/* Toast通知 — REQ-2.9.12: 屏幕右下角（Sonner 默认） */}
       <Toaster

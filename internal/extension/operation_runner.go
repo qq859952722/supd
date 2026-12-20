@@ -428,8 +428,16 @@ func (r *OperationRunner) RecoverInterruptedExecutions(ctx context.Context) erro
 		return err
 	}
 	for _, e := range unfinished {
-		if err := r.store.InterruptExecution(ctx, e.ID, time.Now().UnixMilli()); err != nil {
+		now := time.Now().UnixMilli()
+		if err := r.store.InterruptExecution(ctx, e.ID, now); err != nil {
 			r.logger.Warn("mark interrupted execution failed", "execution_id", e.ID, "error", err)
+			continue
+		}
+		// A-10-1 修复：同步关闭对应 Topic 的 closed_at，使其可进入 30 天保留清理周期且不再接收迟到通知
+		if e.TopicID != "" {
+			if err := r.store.CloseTopic(ctx, e.TopicID, now); err != nil {
+				r.logger.Warn("close interrupted execution topic failed", "execution_id", e.ID, "topic_id", e.TopicID, "error", err)
+			}
 		}
 	}
 	return nil

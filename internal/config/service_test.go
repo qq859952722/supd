@@ -399,7 +399,8 @@ readiness:
 }
 
 func TestValidateReadinessFdNotifyMissingFd(t *testing.T) {
-	yaml := `
+	// A-13-4 修复：fd_notify 省略 fd 时默认 3（合法），显式指定 fd < 3（如 2）必须报错
+	okYAML := `
 name: app
 version: "1.0.0"
 command:
@@ -407,9 +408,21 @@ command:
 readiness:
   type: fd_notify
 `
-	_, err := loadServiceFromYAML(t, yaml)
-	if err == nil {
-		t.Error("expected error for fd_notify without fd")
+	if _, err := loadServiceFromYAML(t, okYAML); err != nil {
+		t.Errorf("expected fd_notify without fd (default 3) to be valid, got: %v", err)
+	}
+
+	badYAML := `
+name: app
+version: "1.0.0"
+command:
+  - /usr/bin/app
+readiness:
+  type: fd_notify
+  fd: 2
+`
+	if _, err := loadServiceFromYAML(t, badYAML); err == nil {
+		t.Error("expected error for fd_notify with fd < 3")
 	}
 }
 

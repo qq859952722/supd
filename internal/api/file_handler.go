@@ -145,7 +145,7 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 // REQ-P-001: 写操作需ValidateWritePath
 // REQ-2.12.6: 上传大小限制100MB
 func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadSize) // O-05-002: 使用常量
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxUploadBytes()) // D-06-1: 统一读取配置上传上限
 
 	if s.fileProvider == nil || s.pathValidator == nil {
 		respondError(w, errors.ErrInternal, "file provider or path validator not configured")
@@ -223,7 +223,7 @@ func isReloadableConfigFile(path string) bool {
 // REQ-2.12.6: 上传大小限制100MB
 // 支持 is_dir=true 创建目录
 func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadSize) // O-05-002: 使用常量
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxUploadBytes()) // D-06-1: 统一读取配置上传上限
 
 	if s.fileProvider == nil || s.pathValidator == nil {
 		respondError(w, errors.ErrInternal, "file provider or path validator not configured")
@@ -258,7 +258,26 @@ func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		if err := s.fileProvider.CreateFile(validatedPath, []byte(req.Content)); err != nil {
+		content := []byte(req.Content)
+		// D-04-1 修复：新建配置文件与 PUT 保持对称校验，拒绝非法 YAML/配置落盘
+		if len(content) > 0 {
+			validationErrors, err := s.fileProvider.ValidateFile(validatedPath, content)
+			if err != nil {
+				respondError(w, errors.ErrInternal, fmt.Sprintf("validate failed: %v", err))
+				return
+			}
+			if len(validationErrors) > 0 {
+				respondJSON(w, http.StatusUnprocessableEntity, FileWriteResponse{
+					Saved:           false,
+					ReloadState:     "skipped",
+					RequiresRestart: "unknown",
+					Warnings:        []string{},
+					Errors:          validationErrors,
+				})
+				return
+			}
+		}
+		if err := s.fileProvider.CreateFile(validatedPath, content); err != nil {
 			respondError(w, errors.ErrFilePermission, err.Error())
 			return
 		}
@@ -415,8 +434,8 @@ func (s *Server) handleValidateFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// D-04-002 修复：限制请求体大小为 MaxUploadSize（100MB），防止超大 content 导致 OOM
-	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadSize)
+	// D-04-002 / D-06-1 修复：按配置上限限制请求体大小，防止超大 content 导致 OOM
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxUploadBytes())
 
 	path := r.URL.Query().Get("path")
 
@@ -493,8 +512,9 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 限制上传大小
-	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadSize)
+	// 限制上传大小（D-06-1 修复：读取动态配置上限）
+	maxBytes := s.maxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
 	// 目标目录
 	targetDir := r.URL.Query().Get("path")
@@ -522,6 +542,10 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		}
 		respondError(w, errors.ErrInvalidRequest, "invalid multipart upload request")
 		return
+	}
+	// D-06-3 修复：chi RequestID 中间件会浅拷贝 r，导致标准库 finishRequest 无法清理 MultipartForm 临时文件
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	file, header, err := r.FormFile("file")
@@ -580,9 +604,9 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInternal, "failed to write uploaded file")
 		return
 	}
-	if written > int64(MaxUploadSize) {
+	if written > maxBytes {
 		os.Remove(tmpPath)
-		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("uploaded file size %d exceeds limit %d", written, MaxUploadSize))
+		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("uploaded file size %d exceeds limit %d", written, maxBytes))
 		return
 	}
 

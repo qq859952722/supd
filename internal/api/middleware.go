@@ -118,14 +118,11 @@ func requireToken(w http.ResponseWriter, r *http.Request, authToken string) bool
 }
 
 // isLocalIP 检查 IP 是否在本地网段内。
-// REQ-P-003: 检查 IP 是否在 local_networks 配置的网段内
+// REQ-P-003 / D-02-3 修复：严格按 local_networks 配置判定，不再硬编码豁免 loopback，
+// 防止本机反向代理将外网流量经 127.0.0.1 转发时绕过认证（默认 local_networks 已含 127.0.0.0/8 与 ::1/128）。
 func isLocalIP(ip net.IP, networks []*net.IPNet) bool {
 	if ip == nil {
 		return false
-	}
-	// loopback（IPv4 127.0.0.0/8 与 IPv6 ::1）始终视为本地
-	if ip.IsLoopback() {
-		return true
 	}
 	for _, network := range networks {
 		if network.Contains(ip) {

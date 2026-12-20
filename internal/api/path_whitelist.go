@@ -106,19 +106,20 @@ func (v *PathValidator) safeResolve(absPath string) (string, error) {
 			}
 			resolved = filepath.Clean(resolved)
 			if v.tierOf(resolved) == tierForbidden {
+				// H-03-3 修复：不回显宿主机绝对路径，防止服务端目录结构泄露
 				return "", errors.NewServiceError(errors.ErrFileAccessDenied,
-					fmt.Sprintf("symlink resolves outside allowed paths: %s -> %s", absPath, resolved))
+					"symlink resolves outside allowed paths")
 			}
 			return resolved, nil
 		}
 		if !os.IsNotExist(err) {
 			return "", errors.NewServiceError(errors.ErrFileAccessDenied,
-				fmt.Sprintf("cannot resolve path: %s: %v", absPath, err))
+				"cannot resolve path")
 		}
 		parent := filepath.Dir(probe)
 		if parent == probe {
 			return "", errors.NewServiceError(errors.ErrFileAccessDenied,
-				fmt.Sprintf("cannot resolve path ancestry: %s", absPath))
+				"cannot resolve path ancestry")
 		}
 		tail = append(tail, filepath.Base(probe))
 		probe = parent

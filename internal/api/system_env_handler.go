@@ -317,7 +317,7 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("marshal cloned system.yaml: %v", err))
 	}
 	cfgPath := filepath.Join(dstDir, "system.yaml")
-	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+	if err := atomicWriteFile(cfgPath, data, 0644); err != nil {
 		_ = os.RemoveAll(dstDir)
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write cloned system.yaml: %v", err))
 	}
@@ -419,7 +419,7 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("marshal system.yaml: %v", err))
 	}
 	cfgPath := filepath.Join(sysDir, "system.yaml")
-	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
+	if err := atomicWriteFile(cfgPath, data, 0644); err != nil {
 		_ = os.RemoveAll(sysDir)
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write system.yaml: %v", err))
 	}

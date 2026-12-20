@@ -223,6 +223,12 @@ func (w *Watcher) handleNewDir(path string) {
 		}
 		if d.IsDir() && w.shouldWatchDir(p) {
 			if err := w.addWatch(p); err != nil {
+				// A-08-4 修复：瞬时目录创建后随即被删（ENOENT）不应永久禁用 watcher，
+				// 仅在 fd/inotify 资源耗尽等致命错误时才 disable（规格 §2.14.6）
+				if os.IsNotExist(err) {
+					slog.Debug("ignore transient vanished dir during watch add", "path", p, "err", err)
+					return nil
+				}
 				w.disable(err.Error())
 				return err
 			}
@@ -296,7 +302,13 @@ func (w *Watcher) walkAndWatch() error {
 }
 
 func (w *Watcher) walkRoot(root string, shouldWatch func(string) bool) error {
-	if err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	// A-08-1 修复：root 为符号链接时 filepath.WalkDir 的根节点 d.IsDir() 为 false 会导致 0 个 watch 注册；
+	// 先 EvalSymlinks 解析根路径，确保符号链接工作目录热重载正常生效。
+	walkTarget := root
+	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != "" {
+		walkTarget = resolved
+	}
+	if err := filepath.WalkDir(walkTarget, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			slog.Warn("walk config dir entry error", "path", path, "err", err)
 			return nil
@@ -304,10 +316,17 @@ func (w *Watcher) walkRoot(root string, shouldWatch func(string) bool) error {
 		if !d.IsDir() {
 			return nil
 		}
-		if path != root && shouldSkipDir(root, path) {
+		// 若 walkTarget 与 root 不同，将相对路径映射回原 root 供 shouldSkipDir/shouldWatch 判定
+		logicalPath := path
+		if walkTarget != root {
+			if rel, relErr := filepath.Rel(walkTarget, path); relErr == nil {
+				logicalPath = filepath.Join(root, rel)
+			}
+		}
+		if logicalPath != root && shouldSkipDir(root, logicalPath) {
 			return filepath.SkipDir
 		}
-		if shouldWatch(path) {
+		if shouldWatch(logicalPath) {
 			if err := w.addWatch(path); err != nil {
 				return err
 			}
@@ -346,7 +365,7 @@ func shouldSkipDir(baseDir, path string) bool {
 		}
 	}
 	switch base {
-	case "data", "bin", "logs", "history", "cache", "tmp", "temp", "run":
+	case "data", "bin", "logs", "history", "cache", "tmp", "temp", "run", "script_tmp":
 		return true
 	}
 	return false

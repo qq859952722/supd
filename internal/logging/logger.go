@@ -110,6 +110,11 @@ func (l *ServiceLogger) Wait() {
 	<-l.done
 }
 
+// Done 返回 logger 退出通知 channel，供调用方做有界等待（A-14-1）
+func (l *ServiceLogger) Done() <-chan struct{} {
+	return l.done
+}
+
 // Close 关闭logger并释放管道读端（防止脱管孤儿持有写端导致 logger 协程泄漏）
 func (l *ServiceLogger) Close() error {
 	l.pipeMu.Lock()

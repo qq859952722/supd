@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +19,18 @@ import (
 // APIClient HTTP API 客户端，用于 CLI 与运行中的 supd 通信。
 // REQ-F-039: CLI 命令通过 HTTP API 与 supd 通信
 type APIClient struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
+	baseURL      string
+	token        string
+	httpClient   *http.Client
+	extraHeaders map[string]string
+}
+
+// SetHeader 设置附加请求头（如 CLI 触发来源头 X-Supd-Trigger-Source）。
+func (c *APIClient) SetHeader(k, v string) {
+	if c.extraHeaders == nil {
+		c.extraHeaders = make(map[string]string)
+	}
+	c.extraHeaders[k] = v
 }
 
 // NewAPIClient 创建 API 客户端。
@@ -36,7 +46,12 @@ func NewAPIClient(baseURL, token string) *APIClient {
 
 // Get 发送 GET 请求。
 func (c *APIClient) Get(path string) (*http.Response, error) {
-	req, err := http.NewRequest("GET", c.baseURL+path, nil)
+	return c.GetWithContext(context.Background(), path)
+}
+
+// GetWithContext 发送带 context 取消控制的 GET 请求（EX-3 修复：支持 Ctrl-C 立即中止长轮询）。
+func (c *APIClient) GetWithContext(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -165,6 +180,9 @@ func (c *APIClient) PutJSON(path string, body any, result any) error {
 func (c *APIClient) setAuth(req *http.Request) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	for k, v := range c.extraHeaders {
+		req.Header.Set(k, v)
 	}
 }
 

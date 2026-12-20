@@ -83,6 +83,10 @@ interface ServiceConfigDetail {
   max_dir_size_mb?: number
   on_disk_exceeded?: 'alert' | 'stop' | ''
   orphan_policy?: 'inherit' | 'ignore' | ''
+  signals?: {
+    reload?: string
+    custom?: Array<{ name: string; signal: string; description?: string }>
+  }
 }
 
 interface ServiceDetailData {
@@ -93,6 +97,8 @@ interface ServiceDetailData {
   restart_count: number
   config?: ServiceConfigDetail
   config_path?: string
+  config_errors?: string[]
+  warnings?: string[]
   pending_changes?: string[]
   cpu_percent?: number
   memory_mb?: number
@@ -252,18 +258,18 @@ export function ServiceDetail() {
   const [envDrawerAction, setEnvDrawerAction] = useState<string | undefined>(undefined)
   const [envDrawerPath, setEnvDrawerPath] = useState<string | undefined>(undefined)
 
-  // E-01-002 修复：区分加载态与错误态，避免404时永远显示 skeleton
+  // REQ-I-006 / G-03-2 修复：服务详情与资源轮询对齐规格 10s（操作后由 invalidateQueries 即时刷新）
   const { data: service, isLoading, isError } = useQuery({
     queryKey: ['service-detail', serviceName],
     queryFn: () => apiGet<ServiceDetailData>(`/api/services/${encodeURIComponent(serviceName)}`, undefined, true),
-    refetchInterval: 2_000, // REQ-2.9.11: 短轮询 2s
+    refetchInterval: 10_000,
   })
 
   // REQ-I-006: 服务资源占用（CPU/内存/目录空间/磁盘分区，停止状态也展示目录空间）
   const { data: resources } = useQuery({
     queryKey: ['service-resources', serviceName],
     queryFn: () => apiGet<ServiceResourceInfo>(`/api/services/${encodeURIComponent(serviceName)}/resources`, undefined, true),
-    refetchInterval: service?.pid ? 5_000 : 30_000,
+    refetchInterval: service?.pid ? 10_000 : 30_000,
     enabled: !!serviceName,
   })
 
@@ -1094,6 +1100,30 @@ export function ServiceDetail() {
                 </CardContent>
               </Card>
             )}
+            {service.config_errors && service.config_errors.length > 0 && (
+              <Card>
+                <CardHeader><CardTitle className="text-[var(--color-text-error)]">配置错误</CardTitle></CardHeader>
+                <CardContent>
+                  <ul className="space-y-1">
+                    {service.config_errors.map((errMsg, idx) => (
+                      <li key={idx} className="text-sm text-[var(--color-text-error)] font-mono break-all">{errMsg}</li>
+                    ))}
+                  </ul>
+                </CardContent>
+              </Card>
+            )}
+            {service.warnings && service.warnings.length > 0 && (
+              <Card>
+                <CardHeader><CardTitle className="text-[var(--color-text-warning)]">依赖与配置警告</CardTitle></CardHeader>
+                <CardContent>
+                  <ul className="space-y-1">
+                    {service.warnings.map((warnMsg, idx) => (
+                      <li key={idx} className="text-sm text-[var(--color-text-warning)]">{warnMsg}</li>
+                    ))}
+                  </ul>
+                </CardContent>
+              </Card>
+            )}
             {service.pending_changes && service.pending_changes.length > 0 && (
               <Card>
                 <CardHeader><CardTitle>待生效变更</CardTitle></CardHeader>
@@ -1533,11 +1563,41 @@ export function ServiceDetail() {
             <DialogHeader>
               <DialogTitle>{t.service.sendSignal}</DialogTitle>
             </DialogHeader>
-            <div className="py-4">
+            <div className="space-y-3 py-4">
+              {/* E-03-2 修复：展示 service.yaml 中配置的 signals 快捷按钮（reload / custom） */}
+              {(service.config?.signals?.reload || (service.config?.signals?.custom && service.config.signals.custom.length > 0)) && (
+                <div className="space-y-1.5">
+                  <div className="text-xs text-[var(--color-text-tertiary)]">已配置快捷信号</div>
+                  <div className="flex flex-wrap gap-2">
+                    {service.config?.signals?.reload && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        disabled={signalMutation.isPending}
+                        onClick={() => signalMutation.mutate(service.config!.signals!.reload!)}
+                      >
+                        Reload ({service.config.signals.reload})
+                      </Button>
+                    )}
+                    {service.config?.signals?.custom?.map((sig) => (
+                      <Button
+                        key={`${sig.name}-${sig.signal}`}
+                        variant="default"
+                        size="sm"
+                        title={sig.description || sig.signal}
+                        disabled={signalMutation.isPending}
+                        onClick={() => signalMutation.mutate(sig.signal)}
+                      >
+                        {sig.name} ({sig.signal})
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <Input
                 value={signalInput}
                 onChange={(e) => setSignalInput(e.target.value)}
-                placeholder="信号名称 (如 SIGTERM)"
+                placeholder="信号名称 (如 HUP, USR1, TERM)"
               />
             </div>
             <DialogFooter>

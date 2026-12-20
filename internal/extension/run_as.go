@@ -39,7 +39,11 @@ func GetCurrentUser() (uid uint32, gid uint32, groups []uint32, err error) {
 //   - isServiceLevel: 是否为服务级扩展
 func ResolveRunAs(extSpec identity.CredentialSpec, serviceSpec identity.CredentialSpec, isServiceLevel bool) (uid uint32, gid uint32, groups []uint32, warn string, err error) {
 	// 确定最终使用的 spec
+	// K-02-2 修复：规格 §2.2.3 声明 run_as: service 表示继承所属服务身份（全局扩展回退 supd 启动用户）
 	spec := extSpec
+	if !spec.IsUIDMode() && spec.User == "service" {
+		spec = identity.CredentialSpec{}
+	}
 	if spec.IsEmpty() {
 		if isServiceLevel {
 			// 服务级扩展：默认继承服务的身份配置

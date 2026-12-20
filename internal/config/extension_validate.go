@@ -340,10 +340,24 @@ func validateActionRef(field, actionID string, actionIDs map[string]bool) error 
 }
 
 // validateCronExpression 校验 cron 表达式格式
-// K-02-001 修复：使用 robfig/cron 的 ParseStandard 提前校验，避免错误延迟到运行时
-// 标准 5 段 cron：分 时 日 月 周
+// K-02-001 / A-05-3 修复：严格校验标准 5 段 cron（分 时 日 月 周），
+// 拒绝 TZ=/CRON_TZ= 时区前缀（守住统一 Asia/Shanghai 约束）及 @every/@daily 等非标准描述符。
 func validateCronExpression(expr string) error {
-	if _, err := cron.ParseStandard(expr); err != nil {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return fmt.Errorf("cron expression must not be empty")
+	}
+	if strings.HasPrefix(trimmed, "@") {
+		return fmt.Errorf("invalid cron expression %q: descriptors (@daily/@every etc.) are not allowed; use standard 5-field cron", expr)
+	}
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "TZ=") || strings.HasPrefix(upper, "CRON_TZ=") {
+		return fmt.Errorf("invalid cron expression %q: TZ=/CRON_TZ= prefix is not allowed", expr)
+	}
+	if len(strings.Fields(trimmed)) != 5 {
+		return fmt.Errorf("invalid cron expression %q: expected exactly 5 fields (minute hour dom month dow)", expr)
+	}
+	if _, err := cron.ParseStandard(trimmed); err != nil {
 		return fmt.Errorf("invalid cron expression %q: %w", expr, err)
 	}
 	return nil

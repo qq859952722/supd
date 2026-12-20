@@ -251,6 +251,19 @@ func classifyServiceChange(filePath string, old, new_ *config.ServiceConfig) []C
 	if !packageEqual(old.Package, new_.Package) {
 		immediateFields = append(immediateFields, "package")
 	}
+	// A-06-2 修复：补齐元数据字段变更可见性
+	if old.Version != new_.Version {
+		immediateFields = append(immediateFields, "version")
+	}
+	if old.Description != new_.Description {
+		immediateFields = append(immediateFields, "description")
+	}
+	if old.Icon != new_.Icon {
+		immediateFields = append(immediateFields, "icon")
+	}
+	if !boolPtrEqual(old.Autostart, new_.Autostart) {
+		immediateFields = append(immediateFields, "autostart")
+	}
 	if len(immediateFields) > 0 {
 		changes = append(changes, ClassifiedChange{
 			File:     filePath,
@@ -294,6 +307,13 @@ func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) [
 	}
 	if !boolPtrEqual(old.Enabled, new_.Enabled) {
 		immediateFields = append(immediateFields, "enabled")
+	}
+	// A-06-2 修复：补齐扩展元数据变更可见性
+	if old.Version != new_.Version {
+		immediateFields = append(immediateFields, "version")
+	}
+	if old.Description != new_.Description {
+		immediateFields = append(immediateFields, "description")
 	}
 	if len(immediateFields) > 0 {
 		changes = append(changes, ClassifiedChange{
@@ -667,8 +687,22 @@ func triggerSchedulesEqual(a, b []config.TriggerSchedule) bool {
 		if a[i].Cron != b[i].Cron || a[i].Action != b[i].Action {
 			return false
 		}
+		// A-06-4 修复：补齐 RetryOnFailure 比较
+		if !retryOnFailureEqual(a[i].RetryOnFailure, b[i].RetryOnFailure) {
+			return false
+		}
 	}
 	return true
+}
+
+func retryOnFailureEqual(a, b *config.RetryOnFailureConfig) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.MaxRetries == b.MaxRetries && a.IntervalMinutes == b.IntervalMinutes
 }
 
 // triggerServiceLifecyclesEqual 比较两个 TriggerServiceLifecycle 切片是否相等

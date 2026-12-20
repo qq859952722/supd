@@ -1,6 +1,7 @@
 package core
 
 import (
+	"log/slog"
 	"sync"
 	"sync/atomic"
 )
@@ -179,6 +180,13 @@ func (sm *StateMachine) Transition(event StateEvent) (ServiceState, bool) {
 	case sm.reqCh <- smRequest{kind: reqTransition, event: event, result: result}:
 		select {
 		case r := <-result:
+			if !r.ok {
+				// A-01-2 修复：记录被拒绝的非法状态转移，避免调用方忽略返回值时问题被完全掩盖
+				sm.metaMu.RLock()
+				svcName := sm.name
+				sm.metaMu.RUnlock()
+				slog.Debug("ignored invalid state transition", "service", svcName, "current", r.newState, "event", event)
+			}
 			return r.newState, r.ok
 		case <-sm.done:
 			return sm.Current(), false

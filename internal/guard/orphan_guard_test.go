@@ -1,0 +1,134 @@
+package guard
+
+import (
+	"testing"
+	"time"
+
+	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/core"
+)
+
+func TestMatchesIgnoreCommand_StrictExact(t *testing.T) {
+	if matchesIgnoreCommand("sleep", "/bin/sleep 300", []string{"*"}) {
+		t.Fatal("wildcard '*' must not match any command (A-14-2)")
+	}
+	if matchesIgnoreCommand("sleep", "/bin/sleep 300", []string{"slee?"}) {
+		t.Fatal("wildcard '?' must not match")
+	}
+	if matchesIgnoreCommand("sleep", "/bin/sleep 300", []string{"/bin/sleep"}) {
+		t.Fatal("path separator in ignore_commands must not match")
+	}
+	if !matchesIgnoreCommand("sleep", "/bin/sleep 300", []string{"sleep"}) {
+		t.Fatal("exact command basename must match")
+	}
+	if matchesIgnoreCommand("other", "/usr/bin/other", []string{"sleep"}) {
+		t.Fatal("unrelated command must not match")
+	}
+}
+
+func TestOrphanPolicyIgnore_CoversResidualStopped(t *testing.T) {
+	snap := NewProcessSnapshotEngine()
+	cfg := config.OrphanGuardConfig{
+		Mode:               "enabled",
+		ConfirmSeconds:     1,
+		AutoAction:         "reap_residual",
+		GracePeriodSeconds: 5,
+		KillTimeoutSeconds: 2,
+	}
+	g := NewOrphanGuard(t.TempDir(), cfg, snap, OrphanGuardHooks{})
+	now := time.Now()
+	raw := &RawSnapshot{
+		TakenAt: now,
+		Procs: map[int]*RawProc{
+			99999: {PID: 99999, PPID: 1, Comm: "worker", StartTimeTicks: 12345},
+		},
+		Children: map[int][]int{},
+	}
+	services := map[string]ServiceMeta{
+		"ignored-svc": {Name: "ignored-svc", State: core.StateDown, OrphanPolicy: "ignore"},
+		"normal-svc":  {Name: "normal-svc", State: core.StateDown, OrphanPolicy: "inherit"},
+	}
+
+	g.mu.Lock()
+	g.attrCache[ProcKey{PID: 99999, StartTimeTicks: 12345}] = attrCacheEntry{
+		originKind:    "service",
+		originService: "ignored-svc",
+		source:        "env",
+	}
+	treeIgnored := g.buildOrphanTreeLocked(raw, raw.Procs[99999], services, now, now.Add(-10*time.Second))
+	g.attrCache[ProcKey{PID: 99999, StartTimeTicks: 12345}] = attrCacheEntry{
+		originKind:    "service",
+		originService: "normal-svc",
+		source:        "env",
+	}
+	treeNormal := g.buildOrphanTreeLocked(raw, raw.Procs[99999], services, now, now.Add(-10*time.Second))
+	g.mu.Unlock()
+
+	if !treeIgnored.Ignored || treeIgnored.IgnoreReason != "service_policy" {
+		t.Fatalf("expected residual_stopped tree from orphan_policy=ignore service to be ignored, got ignored=%v reason=%q",
+			treeIgnored.Ignored, treeIgnored.IgnoreReason)
+	}
+	if treeIgnored.AutoReapInSeconds != nil {
+		t.Fatalf("ignored tree must not schedule auto reap, got %v", *treeIgnored.AutoReapInSeconds)
+	}
+	if treeNormal.Ignored {
+		t.Fatal("normal service residual_stopped tree should not be ignored")
+	}
+}
+
+func TestCalcCPUPercent_PreservesValueWithinShortDelta(t *testing.T) {
+	e := NewProcessSnapshotEngine()
+	e.clkTck = 100
+	key := ProcKey{PID: 42, StartTimeTicks: 100}
+	t0 := time.Now()
+	if pct := e.calcCPUPercent(key, 100, t0); pct != 0 {
+		t.Fatalf("first sample expected 0, got %v", pct)
+	}
+	t1 := t0.Add(1 * time.Second)
+	pct1 := e.calcCPUPercent(key, 150, t1)
+	if pct1 < 49 || pct1 > 51 {
+		t.Fatalf("expected ~50%% CPU, got %v", pct1)
+	}
+	// Cached snapshot reuse (dt == 0 <= 0.05) must preserve pct1 instead of resetting to 0 (G-06-1)
+	pctCached := e.calcCPUPercent(key, 150, t1)
+	if pctCached != pct1 {
+		t.Fatalf("expected cached CPU %v, got %v", pct1, pctCached)
+	}
+}
+
+func TestOrphanGuard_TempIgnoreAndUnignore(t *testing.T) {
+	snap := NewProcessSnapshotEngine()
+	cfg := config.OrphanGuardConfig{
+		Mode:               "enabled",
+		ConfirmSeconds:     1,
+		AutoAction:         "observe",
+		GracePeriodSeconds: 30,
+		KillTimeoutSeconds: 5,
+	}
+	g := NewOrphanGuard(t.TempDir(), cfg, snap, OrphanGuardHooks{})
+	key := ProcKey{PID: 12345, StartTimeTicks: 999}
+	g.mu.Lock()
+	g.confirmed[key] = &trackedOrphanState{
+		firstSeen: time.Now(),
+		tree:      OrphanProcessTree{PID: 12345, StartTimeTicks: 999},
+	}
+	g.mu.Unlock()
+	if err := g.IgnoreOrphan(12345, 999, "", true); err != nil {
+		t.Fatalf("temp ignore failed: %v", err)
+	}
+	g.mu.Lock()
+	_, ok := g.tempIgnored[ProcKey{PID: 12345, StartTimeTicks: 999}]
+	g.mu.Unlock()
+	if !ok {
+		t.Fatal("expected PID 12345 to be in tempIgnored")
+	}
+	if err := g.UnignoreOrphan(12345, 999, ""); err != nil {
+		t.Fatalf("unignore failed: %v", err)
+	}
+	g.mu.Lock()
+	_, ok = g.tempIgnored[ProcKey{PID: 12345, StartTimeTicks: 999}]
+	g.mu.Unlock()
+	if ok {
+		t.Fatal("expected PID 12345 to be removed from tempIgnored")
+	}
+}

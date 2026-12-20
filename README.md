@@ -37,10 +37,12 @@ docker run --rm \
   -v /opt/supd/etc:/etc/supd \
   ghcr.io/qq859952722/supd:latest init --workdir /etc/supd
 
-# 启动
+# 启动（需 --user 0:0 以支持多用户降权/虚拟系统，--cap-add SYS_PTRACE 以支持端口精确探测）
 docker run -d \
   --name supd \
   --restart unless-stopped \
+  --user 0:0 \
+  --cap-add SYS_PTRACE \
   -p 7979:7979 \
   -v /opt/supd/etc:/etc/supd \
   -v /opt/supd/logs:/var/log/supd \
@@ -74,7 +76,7 @@ supd run --workdir /etc/supd
 git clone https://github.com/qq859952722/supd.git
 cd supd
 
-# 一键编译前端和后端（最终前端静态资源会嵌入至 Go 二进制中）
+# 一键编译前端和后端（最终前端静态资源会嵌入至 Go 二进制中；若直接运行 go build 需先执行 make web）
 make all
 
 # 编译产物为当前目录下的 supd 文件
@@ -275,8 +277,8 @@ docker pull ghcr.io/qq859952722/supd:latest
 docker pull ghcr.io/qq859952722/supd:debian
 
 # 或指定具体版本
-docker pull ghcr.io/qq859952722/supd:v0.3.2
-docker pull ghcr.io/qq859952722/supd:v0.3.2-debian
+docker pull ghcr.io/qq859952722/supd:v0.3.3
+docker pull ghcr.io/qq859952722/supd:v0.3.3-debian
 ```
 
 **镜像标签对照表**：
@@ -355,7 +357,7 @@ docker run -d --stop-grace-period 30s ...
 
 | 项目 | 说明 |
 |------|------|
-| 当前版本 | `v0.3.2` |
+| 当前版本 | `v0.3.3` |
 | 平台支持 | Linux amd64 / Linux arm64 |
 | 后端语言 | Go 1.26+ |
 | 前端技术栈 | React 19 + TypeScript + Vite + Tailwind CSS 4 |

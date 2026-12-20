@@ -202,6 +202,16 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 		if err != nil {
 			return fmt.Errorf("resolve mount target %s in rootfs: %w", m.Target, err)
 		}
+		// H-06-1 修复：解析符号链接后的虚拟根内路径再次校验禁区，防止 symlink 指向 /proc、/dev、/sys
+		if relDst, relErr := filepath.Rel(newRoot, dst); relErr == nil {
+			virtDst := "/" + strings.TrimPrefix(filepath.ToSlash(relDst), "/")
+			if virtDst == "/." {
+				virtDst = "/"
+			}
+			if config.IsForbiddenMountTarget(virtDst) {
+				return fmt.Errorf("mount target %q resolves to forbidden path %q", m.Target, virtDst)
+			}
+		}
 		if err := bindMountSingle(m.Source, dst, m.ReadOnly); err != nil {
 			return fmt.Errorf("mount %s -> %s: %w", m.Source, m.Target, err)
 		}
@@ -232,14 +242,27 @@ func setupVirtualSystemRoot(spec *IsolationSpec) error {
 }
 
 func setupHostMountsOnly(spec *IsolationSpec) error {
+	// H-06-1 修复：先对每个挂载目标解析符号链接并二次校验禁区，防止 target symlink 绕过 /proc、/dev、/sys 禁区
+	resolvedTargets := make([]string, len(spec.Mounts))
+	for i, m := range spec.Mounts {
+		resolved, err := secureJoinInRoot("/", m.Target)
+		if err != nil {
+			return fmt.Errorf("resolve mount target %s: %w", m.Target, err)
+		}
+		if config.IsForbiddenMountTarget(resolved) {
+			return fmt.Errorf("mount target %q resolves to forbidden path %q", m.Target, resolved)
+		}
+		resolvedTargets[i] = resolved
+	}
+
 	// 1. 先为所有业务 mount 确保目标挂载点存在（避免 host system 目录只读后无法创建）
-	for _, m := range spec.Mounts {
-		if err := ensureMountTarget(m.Source, m.Target); err != nil {
+	for i, m := range spec.Mounts {
+		if err := ensureMountTarget(m.Source, resolvedTargets[i]); err != nil {
 			return fmt.Errorf("prepare mount target %s: %w", m.Target, err)
 		}
 	}
 
-	// 2. 若开启 readonly_host_system，将外层真实系统目录（跳过符号链接）自绑定并只读 remount
+	// 2. 若开启 readonly_host_system，将外层真实系统目录（跳过符号链接）自绑定并递归只读 remount
 	if spec.ReadOnlyHostSystem {
 		hostSystemDirs := []string{"/bin", "/sbin", "/lib", "/lib64", "/usr", "/etc", "/opt"}
 		for _, dir := range hostSystemDirs {
@@ -250,15 +273,15 @@ func setupHostMountsOnly(spec *IsolationSpec) error {
 			if err := unix.Mount(dir, dir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 				return fmt.Errorf("bind host system dir %s: %w", dir, err)
 			}
-			if err := remountReadOnly(dir); err != nil {
+			if err := remountReadOnlyRecursive(dir); err != nil {
 				return fmt.Errorf("remount host system dir %s read-only: %w", dir, err)
 			}
 		}
 	}
 
 	// 3. 叠加业务 mounts（独立挂载点，保留各自的 rw/ro 权限）
-	for _, m := range spec.Mounts {
-		if err := bindMountSingle(m.Source, m.Target, m.ReadOnly); err != nil {
+	for i, m := range spec.Mounts {
+		if err := bindMountSingle(m.Source, resolvedTargets[i], m.ReadOnly); err != nil {
 			return fmt.Errorf("mount %s -> %s: %w", m.Source, m.Target, err)
 		}
 	}
@@ -395,6 +418,75 @@ func remountReadOnly(target string) error {
 	return unix.Mount("", target, "", flags, "")
 }
 
+// remountReadOnlyRecursive 将目标挂载点及其下所有嵌套子挂载点全部重新挂载为只读。
+// H-06-2 修复：Linux mount(2) 对 MS_REMOUNT 忽略 MS_REC，仅 remount 顶层目录会导致
+// 容器内 /etc/hosts、/etc/resolv.conf 等子挂载保持可写，因此须枚举 /proc/self/mountinfo 逐一 remount。
+func remountReadOnlyRecursive(dir string) error {
+	if err := remountReadOnly(dir); err != nil {
+		return err
+	}
+	submounts := listSubmounts(dir)
+	for _, sub := range submounts {
+		if err := remountReadOnly(sub); err != nil {
+			// 非特权 user namespace 中部分内核虚拟或不可访问子挂载可能返回 EPERM/EINVAL，
+			// 但常规绑定挂载（如 /etc/hosts）必须成功。仅忽略不存在的瞬时挂载点。
+			if errors.Is(err, syscall.ENOENT) {
+				continue
+			}
+			return fmt.Errorf("remount submount %s read-only: %w", sub, err)
+		}
+	}
+	return nil
+}
+
+// listSubmounts 从 /proc/self/mountinfo 提取位于 dir 下的所有去重子挂载点路径。
+func listSubmounts(dir string) []string {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	prefix := strings.TrimRight(filepath.Clean(dir), "/") + "/"
+	seen := make(map[string]struct{})
+	var result []string
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 5 {
+			continue
+		}
+		mp := unescapeMountInfoPath(fields[4])
+		if strings.HasPrefix(mp, prefix) {
+			if _, ok := seen[mp]; !ok {
+				seen[mp] = struct{}{}
+				result = append(result, mp)
+			}
+		}
+	}
+	return result
+}
+
+// unescapeMountInfoPath 还原 /proc/self/mountinfo 中的八进制转义（如 \040 空格）。
+func unescapeMountInfoPath(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(v))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 func applyCredential(spec identity.CredentialSpec) error {
 	uid, gid, groups, err := identity.ResolveSpec(spec)
 	if err != nil {
@@ -404,6 +496,11 @@ func applyCredential(spec identity.CredentialSpec) error {
 	// 如果目标与当前有效身份完全一致，无需切换
 	if int(uid) == os.Geteuid() && int(gid) == os.Getegid() && len(groups) == 0 {
 		return nil
+	}
+
+	// A-13-2 修复：非 root 进程严格拒绝切换到其他身份（与原生路径 ResolveServiceCredential 对齐）
+	if os.Getuid() != 0 {
+		return fmt.Errorf("non-root supd (uid=%d) cannot switch service identity to uid=%d gid=%d", os.Getuid(), uid, gid)
 	}
 
 	cred := identity.BuildCredential(uid, gid, groups)

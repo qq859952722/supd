@@ -185,6 +185,12 @@ func doValidate(path string) ValidateResult {
 		validateStringSliceV2(extDirs, "extension_dirs", &result)
 	}
 
+	// K-06-1 修复：复用权威 config.LoadConfig/ValidateConfig 校验（覆盖 orphan_guard/storage_guard 等全量规则），
+	// 消除与运行期启动校验的漂移。
+	if _, err := config.LoadConfig(path); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("配置校验: %v", err))
+	}
+
 	result.Valid = len(result.Errors) == 0
 	return result
 }

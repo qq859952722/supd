@@ -2,7 +2,9 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -51,10 +53,19 @@ func safeParse(data []byte, opts SafeYAMLOptions) (*yaml.Node, error) {
 		return nil, fmt.Errorf("yaml document size %d exceeds limit %d", len(data), MaxYAMLDocSize)
 	}
 
-	// 第一步：解析到 Node 树
+	// 第一步：使用 Decoder 解析首文档，并拒绝多文档 YAML（H-01-1 修复：防止第二个文档绕过安全校验）
 	var node yaml.Node
-	if err := yaml.Unmarshal(data, &node); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&node); err != nil {
+		if errors.Is(err, io.EOF) {
+			// 空文档或纯注释文档，合法
+			return &node, nil
+		}
 		return nil, fmt.Errorf("yaml parse: %w", err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("yaml parse: multi-document YAML is not allowed")
 	}
 
 	// 第二步：校验嵌套深度

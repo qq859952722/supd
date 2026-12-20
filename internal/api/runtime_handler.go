@@ -2,8 +2,10 @@ package api
 
 import (
 	stderrors "errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 
 	"github.com/go-chi/chi/v5"
 
@@ -53,11 +55,8 @@ func (s *Server) handleUploadRuntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// D-06-002 修复：始终强制设置 MaxBytesReader（config 未配置时默认 100MB）
-	maxBytes := int64(MaxUploadSize)
-	if s.config != nil && s.config.Settings.MaxUploadSizeMB > 0 {
-		maxBytes = int64(s.config.Settings.MaxUploadSizeMB) * 1024 * 1024
-	}
+	// D-06-002 / D-06-1 修复：统一通过 maxUploadBytes() 动态读取配置上限（默认 100MB）
+	maxBytes := s.maxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
 	data, err := io.ReadAll(r.Body)
@@ -110,7 +109,12 @@ func (s *Server) handleDeleteRuntime(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.runtimeProvider.DeleteRuntime(safeName); err != nil {
-		respondError(w, errors.ErrRuntimeNotFound, err.Error())
+		// C-02-1 修复：不存在返回 404 FILE_NOT_FOUND 且不泄露服务端绝对路径
+		if stderrors.Is(err, os.ErrNotExist) {
+			respondError(w, errors.ErrFileNotFound, fmt.Sprintf("runtime %s not found", safeName))
+			return
+		}
+		respondProviderError(w, err)
 		return
 	}
 

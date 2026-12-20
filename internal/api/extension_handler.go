@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
@@ -331,6 +332,12 @@ func (s *Server) handleDeleteExtension(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// D-07-2 修复：规格 §2.6.5 要求运行中的扩展不可删除，返回 409
+	if s.isExtensionRunning(name, serviceQuery) {
+		respondError(w, errors.ErrServiceRunning, fmt.Sprintf("extension %s is currently running and cannot be deleted", name))
+		return
+	}
+
 	if err := s.extProvider.DeleteExtension(name, serviceQuery); err != nil {
 		// N-03-DELETE-404 修复：provider 返回 ErrExtensionNotFound 时映射为 404
 		respondProviderError(w, err)
@@ -438,7 +445,8 @@ func (s *Server) handleRunExtension(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result, err := s.extProvider.RunExtension(r.Context(), name, req.Action, serviceQuery, req.DryRun, req.Env)
+	runCtx := withTriggerMetaFromRequest(r)
+	result, err := s.extProvider.RunExtension(runCtx, name, req.Action, serviceQuery, req.DryRun, req.Env)
 	if err != nil {
 		respondError(w, errors.ErrExtensionFailed, err.Error())
 		return
@@ -504,14 +512,31 @@ func (s *Server) handleExportExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 设置响应头 — tar.gz
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.tar.gz", name))
-
-	if err := archive.PackExtensionDir(extDir, w); err != nil {
-		slog.Error("导出扩展失败", "name", name, "error", err)
+	// X-08 修复：先打包到临时文件，成功后再设置 200 响应头流式输出，避免打包失败时客户端收到残缺 gzip
+	tmpArchive, err := os.CreateTemp("", "supd-ext-export-*.tar.gz")
+	if err != nil {
+		slog.Error("创建扩展导出临时文件失败", "name", name, "error", err)
+		respondError(w, errors.ErrInternal, "failed to prepare extension export archive")
 		return
 	}
+	tmpPath := tmpArchive.Name()
+	defer os.Remove(tmpPath)
+
+	if err := archive.PackExtensionDir(extDir, tmpArchive); err != nil {
+		_ = tmpArchive.Close()
+		slog.Error("导出扩展失败", "name", name, "error", err)
+		respondError(w, errors.ErrInternal, "failed to pack extension archive")
+		return
+	}
+	if _, err := tmpArchive.Seek(0, io.SeekStart); err != nil {
+		_ = tmpArchive.Close()
+		respondError(w, errors.ErrInternal, "failed to read extension export archive")
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.tar.gz", name))
+	_, _ = io.Copy(w, tmpArchive)
+	_ = tmpArchive.Close()
 }
 
 func validateExtensionForExport(extDir, metaPath, entryRoot, finalExtDir string) error {
@@ -560,9 +585,9 @@ func (s *Server) handleImportExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxSize := int64(MaxUploadSize)
+	maxSize := s.maxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
-	if err := r.ParseMultipartForm(maxSize); err != nil {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if stderrors.As(err, &maxBytesErr) {
 			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
@@ -570,6 +595,9 @@ func (s *Server) handleImportExtension(w http.ResponseWriter, r *http.Request) {
 			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
 		}
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	file, _, err := r.FormFile("file")
@@ -632,9 +660,9 @@ func (s *Server) handleImportExtensionConfirm(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	maxSize := int64(MaxUploadSize)
+	maxSize := s.maxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
-	if err := r.ParseMultipartForm(maxSize); err != nil {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if stderrors.As(err, &maxBytesErr) {
 			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
@@ -642,6 +670,9 @@ func (s *Server) handleImportExtensionConfirm(w http.ResponseWriter, r *http.Req
 			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
 		}
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	file, _, err := r.FormFile("file")
@@ -937,6 +968,12 @@ func (s *Server) handleDeleteServiceExtension(w http.ResponseWriter, r *http.Req
 	svcName := chi.URLParam(r, "name")
 	extName := chi.URLParam(r, "ext")
 
+	// D-07-2 修复：规格 §2.6.5 要求运行中的服务扩展不可删除，返回 409
+	if s.isExtensionRunning(extName, svcName) {
+		respondError(w, errors.ErrServiceRunning, fmt.Sprintf("extension %s for service %s is currently running and cannot be deleted", extName, svcName))
+		return
+	}
+
 	if err := s.extProvider.DeleteExtension(extName, svcName); err != nil {
 		// N-03-DELETE-404 修复：provider 返回 ErrExtensionNotFound 时映射为 404
 		respondProviderError(w, err)
@@ -1019,7 +1056,8 @@ func (s *Server) handleRunServiceExtension(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	result, err := s.extProvider.RunExtension(r.Context(), extName, req.Action, svcName, req.DryRun, req.Env)
+	runCtx := withTriggerMetaFromRequest(r)
+	result, err := s.extProvider.RunExtension(runCtx, extName, req.Action, svcName, req.DryRun, req.Env)
 	if err != nil {
 		respondError(w, errors.ErrExtensionFailed, err.Error())
 		return
@@ -1037,4 +1075,21 @@ func getDisplayStateFromMeta(meta *config.ExtensionMeta) string {
 		return "automated"
 	}
 	return "active"
+}
+
+type triggerMetaCtxKey struct{}
+
+type triggerMeta struct {
+	source string
+	user   string
+}
+
+// withTriggerMetaFromRequest 从 HTTP 请求头提取触发来源与用户（A-05-1 修复：支持 CLI 传递 cli + 系统用户名）。
+func withTriggerMetaFromRequest(r *http.Request) context.Context {
+	src := strings.TrimSpace(r.Header.Get("X-Supd-Trigger-Source"))
+	usr := strings.TrimSpace(r.Header.Get("X-Supd-Trigger-User"))
+	if src == "" && usr == "" {
+		return r.Context()
+	}
+	return context.WithValue(r.Context(), triggerMetaCtxKey{}, triggerMeta{source: src, user: usr})
 }

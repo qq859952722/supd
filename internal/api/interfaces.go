@@ -23,6 +23,7 @@ type ServiceStateInfo struct {
 	ConfigPath   string                `json:"config_path,omitempty"`
 	Enabled      bool                  `json:"enabled"`
 	RestartCount int                   `json:"restart_count"`
+	ConfigErrors []string              `json:"config_errors,omitempty"`
 }
 
 // StateProvider 提供服务状态查询

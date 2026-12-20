@@ -38,7 +38,8 @@ type ServiceEntry struct {
 	ConfigPath string                     // service.yaml 路径
 	EnvPath    string                     // env.yaml 路径（可选）
 	EnvContent []byte                     // env.yaml 扫描时刻内容快照（A-06-001 修复）
-	Config     *config.ServiceConfig      // 解析后的配置
+	Config     *config.ServiceConfig      // 解析后的配置（解析失败时为 nil）
+	ParseError string                     // N-04-1 修复：service.yaml 解析失败时的错误信息
 	Extensions map[string]*ExtensionEntry // 服务级扩展
 }
 
@@ -306,6 +307,15 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 				Path:    configPath,
 				Message: err.Error(),
 			})
+			// N-04-1 修复：记录配置损坏的 ServiceEntry（Config=nil, ParseError 非空），
+			// 使 API/WebUI 可展示服务"配置错误"状态，与 ExtensionEntry/SystemEntry 对齐。
+			result.Services[svcName] = &ServiceEntry{
+				Name:       svcName,
+				ConfigPath: configPath,
+				EnvPath:    filepath.Join(svcDir, "env.yaml"),
+				ParseError: err.Error(),
+				Extensions: make(map[string]*ExtensionEntry),
+			}
 			continue
 		}
 

@@ -46,6 +46,16 @@ func (m *TaskManager) SetConcurrencyManager(mgr *ConcurrencyManager) {
 	m.concMgr = mgr
 }
 
+// SetOnEvict 设置超期任务淘汰回调（用于清理磁盘日志文件，A-10-3）。
+func (m *TaskManager) SetOnEvict(fn func(*RunResult)) {
+	m.history.SetOnEvict(fn)
+}
+
+// SetRetentionDays 动态更新任务历史保留天数（K-04-1 热重载立即生效）。
+func (m *TaskManager) SetRetentionDays(days int) {
+	m.history.SetRetentionDays(days)
+}
+
 // CancelRun 取消指定 runID 的运行中任务
 // N-03-001 修复：实际调用 ConcurrencyManager.CancelRun 终止进程
 func (m *TaskManager) CancelRun(runID string) bool {

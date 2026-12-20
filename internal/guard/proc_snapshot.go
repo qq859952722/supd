@@ -95,6 +95,7 @@ type DeletedFileLeak struct {
 type cpuSample struct {
 	ticks uint64
 	at    time.Time
+	pct   float64
 }
 
 type pssSample struct {
@@ -338,19 +339,21 @@ func (e *ProcessSnapshotEngine) calcCPUPercent(key ProcKey, ticks uint64, now ti
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	prev, ok := e.cpuPrev[key]
-	e.cpuPrev[key] = cpuSample{ticks: ticks, at: now}
 	if !ok || ticks < prev.ticks {
+		e.cpuPrev[key] = cpuSample{ticks: ticks, at: now, pct: 0}
 		return 0
 	}
 	dt := now.Sub(prev.at).Seconds()
+	// G-06-1 修复：2s 快照缓存复用导致 dt<=0.05 时返回上次有效 CPU%，且不覆盖 prev 采样点
 	if dt <= 0.05 {
-		return 0
+		return prev.pct
 	}
 	cpuSec := float64(ticks-prev.ticks) / e.clkTck
 	pct := (cpuSec / dt) * 100.0
 	if pct < 0 {
-		return 0
+		pct = 0
 	}
+	e.cpuPrev[key] = cpuSample{ticks: ticks, at: now, pct: pct}
 	return pct
 }
 

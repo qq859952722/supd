@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 
 	"github.com/spf13/cobra"
 )
@@ -134,6 +135,11 @@ func runExtRun(cmd *cobra.Command, args []string) error {
 	}
 
 	var result map[string]any
+	// A-05-1 修复：传递 CLI 触发来源与当前系统用户名，使扩展能准确获取 SUPD_TRIGGER_SOURCE=cli / SUPD_TRIGGER_USER
+	client.SetHeader("X-Supd-Trigger-Source", "cli")
+	if u := os.Getenv("USER"); u != "" {
+		client.SetHeader("X-Supd-Trigger-User", u)
+	}
 	runURL := "/api/extensions/" + name + "/run"
 	if extService != "" {
 		runURL = fmt.Sprintf("/api/services/%s/extensions/%s/run", url.PathEscape(extService), url.PathEscape(name))

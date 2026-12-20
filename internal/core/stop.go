@@ -43,7 +43,17 @@ type StopResult struct {
 //
 // 停止流程总时限: timeout_seconds覆盖整个流程（含pre_stop+SIGTERM等待）
 // 超时后直接SIGKILL进程组，不再等待
+// StopService 停止服务进程（兼容无 ctx 的 pre_stop 回调）
 func StopService(ctx context.Context, process *Process, config StopConfig, runPreStop func() error) (StopResult, error) {
+	var wrapped func(context.Context) error
+	if runPreStop != nil {
+		wrapped = func(context.Context) error { return runPreStop() }
+	}
+	return StopServiceWithPreStopCtx(ctx, process, config, wrapped)
+}
+
+// StopServiceWithPreStopCtx 停止服务进程，并将总超时 totalCtx 传播给 pre_stop 扩展（A-07-1 修复）
+func StopServiceWithPreStopCtx(ctx context.Context, process *Process, config StopConfig, runPreStop func(context.Context) error) (StopResult, error) {
 	// 创建总超时context
 	totalCtx, cancel := context.WithTimeout(ctx, time.Duration(config.TimeoutSeconds)*time.Second)
 	defer cancel()
@@ -55,11 +65,11 @@ func StopService(ctx context.Context, process *Process, config StopConfig, runPr
 		waitCh <- StopResult{ExitCode: exitCode, Signaled: signaled, Sig: sig}
 	}()
 
-	// Step 2: pre_stop扩展（通过 runPreStop 回调执行，由调用方注入）
+	// Step 2: pre_stop扩展（通过 runPreStop 回调执行，由调用方注入，传播 totalCtx）
 	if runPreStop != nil {
 		preStopDone := make(chan error, 1)
 		go func() {
-			preStopDone <- runPreStop()
+			preStopDone <- runPreStop(totalCtx)
 		}()
 		select {
 		case err := <-preStopDone:

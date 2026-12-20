@@ -183,6 +183,10 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		} else {
 			workDir = "/opt/.supd-ext/" + meta.Name
 		}
+	} else {
+		// A-03-4 修复：未进入虚拟系统（如 inherit_service_env: false）时清空 tc.ServiceSystem，
+		// 避免后续向进程注入误导性的 SUPD_VIRTUAL_SYSTEM 污染孤儿溯源
+		tc.ServiceSystem = ""
 	}
 
 	// Step 3: 构造命令：<runtime 路径> entry 或 entry
@@ -328,54 +332,57 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 		}()
 		parser := NewProtocolParser()
 		rerr := stream.ReadLines(process.StdoutPipe(), executorLineLimit, func(line string) {
-			// REQ-F-017: 解析 stdout 协议指令（progress/result 行为保持不变）
-			parsed := parser.Feed(line)
-			switch parsed.Type {
-			case LineTypeProgress:
-				p := parser.Progress()
-				// 实时回调：更新 TaskManager 中的进度
-				if onProgress != nil {
-					onProgress(p, "")
-				}
-			case LineTypeResult:
-				update := protocolUpdate{hasResult: true}
-				if p := parser.Progress(); p > 0 {
-					update.progress = p
-					update.hasProgress = true
-				}
-				if r := parser.Result(); r != nil {
-					update.resultLevel = r.ResultStatus
-					update.resultMsg = r.Message
-				}
-				// A-03-002 修复：非阻塞 latest-wins 写入，防止输出 >64 条 ::result:: 时死锁 stdout reader
-				select {
-				case protocolCh <- update:
-				default:
-					select {
-					case <-protocolCh:
-					default:
+			// A-03-2 修复：超过 8KB 被截断的行按普通日志处理，不参与 ::progress::/::result::/::notify:: 协议解析（§2.2.6）
+			if !strings.HasSuffix(line, stream.TruncationMarker) {
+				// REQ-F-017: 解析 stdout 协议指令（progress/result 行为保持不变）
+				parsed := parser.Feed(line)
+				switch parsed.Type {
+				case LineTypeProgress:
+					p := parser.Progress()
+					// 实时回调：更新 TaskManager 中的进度
+					if onProgress != nil {
+						onProgress(p, "")
 					}
+				case LineTypeResult:
+					update := protocolUpdate{hasResult: true}
+					if p := parser.Progress(); p > 0 {
+						update.progress = p
+						update.hasProgress = true
+					}
+					if r := parser.Result(); r != nil {
+						update.resultLevel = r.ResultStatus
+						update.resultMsg = r.Message
+					}
+					// A-03-002 修复：非阻塞 latest-wins 写入，防止输出 >64 条 ::result:: 时死锁 stdout reader
 					select {
 					case protocolCh <- update:
 					default:
+						select {
+						case <-protocolCh:
+						default:
+						}
+						select {
+						case protocolCh <- update:
+						default:
+						}
+					}
+					// 实时回调：更新 TaskManager 中的结果消息
+					if onProgress != nil {
+						onProgress(update.progress, update.resultMsg)
 					}
 				}
-				// 实时回调：更新 TaskManager 中的结果消息
-				if onProgress != nil {
-					onProgress(update.progress, update.resultMsg)
-				}
-			}
 
-			// 新增 ::notify:: 协议：非阻塞提交，不阻塞 reader。
-			// 协议行但格式/等级非法（isProto && pn==nil）时记一条 warning，
-			// 与服务侧 ServiceLogger 行为一致（否则脚本引号写错无任何提示）。
-			if pn, isProto := notification.ParseNotifyLine(line); isProto {
-				if pn != nil {
-					e.enqueueNotify(pn, meta, tc, runID)
-				} else if extLogger != nil {
-					// Write 内部含时间戳/级别格式化（"[warn]" 触发 detectLevel→warn）；
-					// 写失败不告警：磁盘满场景 extLogger 主路径已 slog.Warn，避免重复告警。
-					_, _ = extLogger.Write([]byte("[warn] invalid ::notify:: line, treated as log: " + line))
+				// 新增 ::notify:: 协议：非阻塞提交，不阻塞 reader。
+				// 协议行但格式/等级非法（isProto && pn==nil）时记一条 warning，
+				// 与服务侧 ServiceLogger 行为一致（否则脚本引号写错无任何提示）。
+				if pn, isProto := notification.ParseNotifyLine(line); isProto {
+					if pn != nil {
+						e.enqueueNotify(pn, meta, tc, runID)
+					} else if extLogger != nil {
+						// Write 内部含时间戳/级别格式化（"[warn]" 触发 detectLevel→warn）；
+						// 写失败不告警：磁盘满场景 extLogger 主路径已 slog.Warn，避免重复告警。
+						_, _ = extLogger.Write([]byte("[warn] invalid ::notify:: line, treated as log: " + line))
+					}
 				}
 			}
 
@@ -471,6 +478,8 @@ func determineFinalState(result *RunResult, wr waitResult,
 		// 有 ::result:: 协议输出，以协议为准
 		result.ResultLevel = protocolResultLevel
 		result.ResultMsg = protocolResultMsg
+		// A-03-3 修复：无论 ::result:: 级别为何，始终回填真实进程退出码
+		result.ExitCode = wr.exitCode
 		if hasProtocolProgress {
 			result.Progress = protocolProgress
 		}
@@ -483,14 +492,12 @@ func determineFinalState(result *RunResult, wr waitResult,
 			result.State = TaskSuccess
 		case "error":
 			result.State = TaskFailed
-			result.ExitCode = wr.exitCode
 		default:
 			// 未知级别，回退到 exit code 判定
 			if wr.exitCode == 0 {
 				result.State = TaskSuccess
 			} else {
 				result.State = TaskFailed
-				result.ExitCode = wr.exitCode
 			}
 		}
 	} else {
@@ -626,10 +633,33 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		// 优先判定为 timeout/killed（避免误标为 canceled）
 		timedOut, _ := timeoutGuard.Check()
 		if timedOut {
-			// 终态按触发原因分类：超时即使升级为 SIGKILL 仍是 timeout。
+			// A-03-1 修复：TimeoutGuard.Stop() 已停止其内部 5s SIGKILL graceTimer，
+			// 因此 timedOut 分支必须补齐对称的 5s 等待 → SIGKILL 进程组+主 PID → 5s 有界等待，
+			// 避免忽略 SIGTERM 的进程导致 Execute 永久挂起。终态仍保持 TaskTimeout。
 			result.State = TaskTimeout
-			wr = <-waitCh
-			result.ExitCode = wr.exitCode
+			select {
+			case wr = <-waitCh:
+				result.ExitCode = wr.exitCode
+			case <-time.After(5 * time.Second):
+				slog.Warn("timed-out process did not exit 5s after SIGTERM on cancel, sending SIGKILL",
+					"extension", meta.Name, "run_id", ec.runID)
+				if err := process.KillProcessGroup(); err != nil {
+					slog.Warn("failed to send SIGKILL after timeout+cancel", "extension", meta.Name, "run_id", ec.runID, "error", err)
+				}
+				if pid := process.PID(); pid > 0 {
+					if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+						slog.Warn("fallback PID SIGKILL after timeout+cancel failed", "pid", pid, "error", err)
+					}
+				}
+				select {
+				case wr = <-waitCh:
+					result.ExitCode = wr.exitCode
+				case <-time.After(5 * time.Second):
+					slog.Error("timed-out process still did not exit 5s after SIGKILL, detaching waiter",
+						"extension", meta.Name, "run_id", ec.runID, "pid", process.PID())
+					result.ExitCode = -1
+				}
+			}
 		} else {
 			if err := process.SendSignal(syscall.SIGTERM); err != nil {
 				slog.Warn("failed to send SIGTERM on context cancel", "extension", meta.Name, "run_id", ec.runID, "error", err)
@@ -674,7 +704,11 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 			if wr.sig == syscall.SIGKILL {
 				result.State = TaskKilled
 			} else {
-				result.State = TaskCanceled
+				// C-05-1 修复：非主动取消（ctx 未 Done）场景下因信号终止（如 SIGSEGV/SIGABRT/外部 SIGTERM）
+				// 属于异常失败而非 canceled，以便准确统计失败与触发重试。
+				result.State = TaskFailed
+				result.ResultLevel = "error"
+				result.ResultMsg = fmt.Sprintf("terminated by signal: %s", wr.sig)
 			}
 			result.ExitCode = wr.exitCode
 		}
@@ -769,6 +803,9 @@ func (e *Executor) storeResult(result *RunResult) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.runResults == nil {
+		e.runResults = make(map[string]*RunResult)
+	}
 	if _, exists := e.runResults[result.RunID]; !exists {
 		// 新 runID：按插入序入队；容量已满时淘汰最旧记录。
 		if len(e.insertOrder) >= maxRunResults && len(e.runResults) >= maxRunResults {

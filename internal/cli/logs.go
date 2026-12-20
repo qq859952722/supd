@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -107,7 +108,11 @@ func fetchLogs(client *APIClient, path string) error {
 }
 
 func fetchLogPoll(client *APIClient, path string) (*serviceLogPollResp, error) {
-	resp, err := client.Get(path)
+	return fetchLogPollContext(context.Background(), client, path)
+}
+
+func fetchLogPollContext(ctx context.Context, client *APIClient, path string) (*serviceLogPollResp, error) {
+	resp, err := client.GetWithContext(ctx, path)
 	if err != nil {
 		return nil, fmt.Errorf("获取日志失败: %w", err)
 	}
@@ -180,21 +185,22 @@ func followLogs(client *APIClient, name string, cutoff time.Time, initialLines i
 		cursor = "0"
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
+	// EX-3 修复：使用 signal.NotifyContext 传入长轮询请求，Ctrl-C 立即中断阻塞
+	pollCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
 
 	for {
-		select {
-		case <-sigCh:
+		if pollCtx.Err() != nil {
 			return nil
-		default:
 		}
-		nextResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=%s&wait=true", name, cursor))
+		nextResp, err := fetchLogPollContext(pollCtx, client, fmt.Sprintf("/api/services/%s/logs?since=%s&wait=true", name, cursor))
 		if err != nil {
+			if pollCtx.Err() != nil {
+				return nil
+			}
 			fmt.Fprintf(os.Stderr, "获取日志失败: %v\n", err)
 			select {
-			case <-sigCh:
+			case <-pollCtx.Done():
 				return nil
 			case <-time.After(2 * time.Second):
 				continue

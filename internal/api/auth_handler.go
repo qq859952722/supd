@@ -51,9 +51,9 @@ func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 	// 如果有authProvider，使用它验证
 	if s.authProvider != nil {
 		valid = s.authProvider.VerifyToken(req.Token)
-	} else if s.config != nil && s.config.Settings.AuthMode != "none" && s.config.Settings.AuthMode != "" {
+	} else if cfg := s.currentConfig(); cfg != nil && cfg.Settings.AuthMode != "none" && cfg.Settings.AuthMode != "" {
 		// 如果没有provider但有认证配置，直接比较token
-		valid = subtle.ConstantTimeCompare([]byte(req.Token), []byte(s.config.Settings.AuthToken)) == 1
+		valid = subtle.ConstantTimeCompare([]byte(req.Token), []byte(cfg.Settings.AuthToken)) == 1
 	}
 
 	respondJSON(w, http.StatusOK, AuthVerifyResponse{Valid: valid})

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -240,7 +241,15 @@ func copyImportDir(src, dst string) error {
 }
 
 func validateServiceImport(stagingDir, expectedName string) error {
-	svc, err := config.LoadService(filepath.Join(stagingDir, "service.yaml"))
+	svcPath := filepath.Join(stagingDir, "service.yaml")
+	// D-07-3 修复：导入校验路径使用 StrictUnmarshal 拒绝未知字段落盘
+	if rawData, rErr := os.ReadFile(svcPath); rErr == nil {
+		var strictSvc config.ServiceConfig
+		if sErr := config.StrictUnmarshal(rawData, &strictSvc, config.DefaultSafeYAMLOptions); sErr != nil {
+			return fmt.Errorf("strict service.yaml validation failed: %w", sErr)
+		}
+	}
+	svc, err := config.LoadService(svcPath)
 	if err != nil {
 		return err
 	}
@@ -371,15 +380,34 @@ func (s *Server) handleExportService(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("export service", "name", name, "profile", profileName, "source", source)
 
-	// 设置响应头
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.tar.gz", name))
-
-	// 按 profile 打包服务目录
-	if err := archive.PackDirWithProfile(svcDir, w, profile); err != nil {
-		slog.Error("export service failed", "name", name, "profile", profileName, "error", err)
+	// X-08 修复：先打包到临时文件再设置 200 响应头流式输出，避免打包中途失败时客户端收到 200 + 残缺 gzip
+	tmpArchive, err := os.CreateTemp("", "supd-export-*.tar.gz")
+	if err != nil {
+		slog.Error("create export temp file failed", "name", name, "error", err)
+		respondError(w, errors.ErrInternal, "failed to prepare export archive")
 		return
 	}
+	tmpPath := tmpArchive.Name()
+	defer os.Remove(tmpPath)
+
+	if err := archive.PackDirWithProfile(svcDir, tmpArchive, profile); err != nil {
+		_ = tmpArchive.Close()
+		slog.Error("export service failed", "name", name, "profile", profileName, "error", err)
+		respondError(w, errors.ErrInternal, "failed to pack service archive")
+		return
+	}
+	if _, err := tmpArchive.Seek(0, io.SeekStart); err != nil {
+		_ = tmpArchive.Close()
+		respondError(w, errors.ErrInternal, "failed to read export archive")
+		return
+	}
+	if fi, err := tmpArchive.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.tar.gz", name))
+	_, _ = io.Copy(w, tmpArchive)
+	_ = tmpArchive.Close()
 }
 
 // ExportProfileInfo 导出 profile 信息
@@ -442,12 +470,12 @@ func (s *Server) handleListExportProfiles(w http.ResponseWriter, r *http.Request
 // handleImportService POST /api/services/import
 // REQ-I-006, REQ-F-038: 上传tar.gz预览导入内容，返回版本对比信息
 func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
-	// 限制上传大小
-	maxSize := int64(MaxUploadSize) // O-05-002: 使用常量
+	// 限制上传大小（D-06-1 修复：读取动态配置上限）
+	maxSize := s.maxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
 
 	// 解析 multipart 表单（D-06-1 修复：仅 *http.MaxBytesError 返 413，非 multipart 返 400）
-	if err := r.ParseMultipartForm(maxSize); err != nil {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if stderrors.As(err, &maxBytesErr) {
 			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
@@ -455,6 +483,10 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
 		}
 		return
+	}
+	// D-06-3 修复：显式清理 multipart 临时文件，防止 /tmp 泄漏
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	file, _, err := r.FormFile("file")
@@ -575,12 +607,12 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 // handleImportConfirm POST /api/services/import/confirm
 // REQ-I-006, REQ-F-038: 确认导入服务
 func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
-	// 限制上传大小
-	maxSize := int64(MaxUploadSize) // O-05-002: 使用常量
+	// 限制上传大小（D-06-1 修复：读取动态配置上限）
+	maxSize := s.maxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
 
 	// 解析 multipart 表单（D-06-1 修复：仅 *http.MaxBytesError 返 413，非 multipart 返 400）
-	if err := r.ParseMultipartForm(maxSize); err != nil {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if stderrors.As(err, &maxBytesErr) {
 			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
@@ -588,6 +620,10 @@ func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
 			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
 		}
 		return
+	}
+	// D-06-3 修复：显式清理 multipart 临时文件，防止 /tmp 泄漏
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 
 	file, _, err := r.FormFile("file")

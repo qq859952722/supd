@@ -7,37 +7,54 @@ import (
 )
 
 // ValidateConfig 校验配置的合法性
-// REQ-D-006, REQ-C-009: 校验规则
+// REQ-D-006, REQ-C-009 / J-02-1 修复：按配置域拆分为职责单一的校验函数，降低圈复杂度
 func ValidateConfig(cfg *Config) error {
 	s := &cfg.Settings
+	if err := validateAuthSettings(s); err != nil {
+		return err
+	}
+	if err := validateLogAndTimeoutSettings(s); err != nil {
+		return err
+	}
+	if err := validateOrphanGuardSettings(&s.OrphanGuard); err != nil {
+		return err
+	}
+	if err := validateStorageGuardSettings(&s.StorageGuard); err != nil {
+		return err
+	}
+	if err := validateRestartDefaults(&cfg.Defaults.Restart); err != nil {
+		return err
+	}
+	if err := validateRuntimesMap(cfg.Runtimes); err != nil {
+		return err
+	}
 
-	// auth_mode 必须是三种之一
-	// REQ-2.7.1: none | local_skip | always_token
+	// K-NEW-01 修复：将 config.yaml 的 extension_hard_limit_seconds 注入校验器
+	SetExtensionHardLimit(s.ExtensionHardLimitSeconds)
+	return nil
+}
+
+func validateAuthSettings(s *Settings) error {
 	validAuthModes := map[string]bool{"none": true, "local_skip": true, "always_token": true}
 	if !validAuthModes[s.AuthMode] {
 		return fmt.Errorf("settings.auth_mode: invalid value %q, must be one of: none, local_skip, always_token", s.AuthMode)
 	}
-
-	// auth_mode != none 时 auth_token 必填
 	if s.AuthMode != "none" && s.AuthToken == "" {
 		return fmt.Errorf("settings.auth_token: required when auth_mode is not 'none'")
 	}
-
-	// local_networks 必须是合法的 CIDR
-	// K-04-002 修复：使用 net.ParseCIDR 校验每个网段
 	for i, n := range s.LocalNetworks {
 		if _, _, err := net.ParseCIDR(strings.TrimSpace(n)); err != nil {
 			return fmt.Errorf("settings.local_networks[%d]: invalid CIDR %q: %w", i, n, err)
 		}
 	}
+	return nil
+}
 
-	// log_level 必须是四种之一
+func validateLogAndTimeoutSettings(s *Settings) error {
 	validLogLevels := map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
 	if !validLogLevels[s.LogLevel] {
 		return fmt.Errorf("settings.log_level: invalid value %q, must be one of: debug, info, warn, error", s.LogLevel)
 	}
-
-	// 数值范围校验
 	if s.LogMaxSizeMB <= 0 {
 		return fmt.Errorf("settings.log_max_size_mb: must be positive, got %d", s.LogMaxSizeMB)
 	}
@@ -65,9 +82,10 @@ func ValidateConfig(cfg *Config) error {
 	if s.MaxUploadSizeMB <= 0 {
 		return fmt.Errorf("settings.max_upload_size_mb: must be positive, got %d", s.MaxUploadSizeMB)
 	}
+	return nil
+}
 
-	// orphan_guard 校验
-	og := &s.OrphanGuard
+func validateOrphanGuardSettings(og *OrphanGuardConfig) error {
 	validOrphanModes := map[string]bool{"auto": true, "enabled": true, "disabled": true}
 	if !validOrphanModes[og.Mode] {
 		return fmt.Errorf("settings.orphan_guard.mode: invalid value %q, must be one of: auto, enabled, disabled", og.Mode)
@@ -97,9 +115,15 @@ func ValidateConfig(cfg *Config) error {
 	if og.MaxOrphanCount < 0 {
 		return fmt.Errorf("settings.orphan_guard.max_orphan_count: must be non-negative, got %d", og.MaxOrphanCount)
 	}
+	for i, cmd := range og.IgnoreCommands {
+		if strings.ContainsAny(strings.TrimSpace(cmd), "*?[]/\\ \t") {
+			return fmt.Errorf("settings.orphan_guard.ignore_commands[%d]: must be an exact process name without wildcards or path separators, got %q", i, cmd)
+		}
+	}
+	return nil
+}
 
-	// storage_guard 校验
-	sg := &s.StorageGuard
+func validateStorageGuardSettings(sg *StorageGuardConfig) error {
 	if sg.DiskWarnPercent < 50 || sg.DiskWarnPercent > 98 {
 		return fmt.Errorf("settings.storage_guard.disk_warn_percent: must be between 50 and 98, got %d", sg.DiskWarnPercent)
 	}
@@ -115,15 +139,19 @@ func ValidateConfig(cfg *Config) error {
 	if sg.DefaultServiceQuotaMB < 0 {
 		return fmt.Errorf("settings.storage_guard.default_service_quota_mb: must be non-negative, got %d", sg.DefaultServiceQuotaMB)
 	}
+	return nil
+}
 
-	// restart policy 校验
-	d := &cfg.Defaults.Restart
+func validateRestartDefaults(d *RestartConfig) error {
 	validPolicies := map[string]bool{"always": true, "on-failure": true, "never": true}
 	if !validPolicies[d.Policy] {
 		return fmt.Errorf("defaults.restart.policy: invalid value %q, must be one of: always, on-failure, never", d.Policy)
 	}
 	if d.BackoffMs != nil && *d.BackoffMs <= 0 {
 		return fmt.Errorf("defaults.restart.backoff_ms: must be positive, got %d", *d.BackoffMs)
+	}
+	if d.MaxBackoffMs != nil && *d.MaxBackoffMs <= 0 {
+		return fmt.Errorf("defaults.restart.max_backoff_ms: must be positive, got %d", *d.MaxBackoffMs)
 	}
 	if d.BackoffMs != nil && d.MaxBackoffMs != nil && *d.MaxBackoffMs < *d.BackoffMs {
 		return fmt.Errorf("defaults.restart.max_backoff_ms (%d) must be >= backoff_ms (%d)", *d.MaxBackoffMs, *d.BackoffMs)
@@ -137,9 +165,11 @@ func ValidateConfig(cfg *Config) error {
 	if d.ResetAfterSeconds != nil && *d.ResetAfterSeconds < 0 {
 		return fmt.Errorf("defaults.restart.reset_after_seconds: must be non-negative, got %d", *d.ResetAfterSeconds)
 	}
+	return nil
+}
 
-	// runtimes 键名校验：不允许空键或包含特殊字符
-	for k, v := range cfg.Runtimes {
+func validateRuntimesMap(runtimes map[string]string) error {
+	for k, v := range runtimes {
 		if k == "" {
 			return fmt.Errorf("runtimes: empty key not allowed")
 		}
@@ -150,10 +180,5 @@ func ValidateConfig(cfg *Config) error {
 			return fmt.Errorf("runtimes.%s: path must not be empty", k)
 		}
 	}
-
-	// K-NEW-01 修复：将 config.yaml 的 extension_hard_limit_seconds 注入校验器
-	// 使 ValidateExtensionMeta 中的硬上限检查与 config.yaml 配置一致
-	SetExtensionHardLimit(s.ExtensionHardLimitSeconds)
-
 	return nil
 }

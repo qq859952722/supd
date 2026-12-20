@@ -626,6 +626,18 @@ func (t *ActionTracker) UpdatePolicy(policy ConcurrencyPolicy, debounceMs int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.policy = policy
+	// A-04-1 修复：从 serialize 切换为其他策略时，取消并清空排队中的 pendingRuns，防止调用方永久阻塞
+	if policy != PolicySerialize && len(t.pendingRuns) > 0 {
+		for _, pr := range t.pendingRuns {
+			pr.resultCh <- applyResult{
+				result: &RunResult{
+					RunID: pr.runID,
+					State: TaskCanceled,
+				},
+			}
+		}
+		t.pendingRuns = nil
+	}
 	if policy == PolicyDebounce && debounceMs <= 0 {
 		debounceMs = 1000
 	}

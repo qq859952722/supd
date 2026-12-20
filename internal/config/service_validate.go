@@ -204,6 +204,10 @@ func validateService(sc *ServiceConfig) error {
 	if sc.User != "" && sc.UID != 0 {
 		return fmt.Errorf("user and uid are mutually exclusive: specify either user (by name) or uid (by number), not both")
 	}
+	// A-13-5 修复：group 仅在 User 模式下有意义，单独指定 group 而未指定 user 会被静默忽略
+	if sc.Group != "" && sc.User == "" {
+		return fmt.Errorf("group requires user to be specified")
+	}
 
 	// UID 模式数值校验：uid > 0（0=未设置），gid >= 0（0=等于 uid），groups 元素 > 0
 	// K-01-001 修复：无论 uid 是否设置均拦截负数 gid 与非正 groups，防止孤立非法值绕过校验
@@ -229,8 +233,9 @@ func validateReadiness(r *ReadinessConfig) error {
 
 	switch r.Type {
 	case "fd_notify":
-		if r.Fd <= 0 {
-			return fmt.Errorf("readiness.fd: required and must be positive for fd_notify type, got %d", r.Fd)
+		// A-13-4 修复：fd 省略（0）默认使用 fd 3（§2.1.6），显式指定时须 >= 3（避免覆盖 stdin/stdout/stderr）
+		if r.Fd != 0 && r.Fd < 3 {
+			return fmt.Errorf("readiness.fd: must be >= 3 for fd_notify type (or 0 for default 3), got %d", r.Fd)
 		}
 	case "tcp_check":
 		if r.Port <= 0 || r.Port > 65535 {
@@ -265,16 +270,18 @@ func validateReadiness(r *ReadinessConfig) error {
 }
 
 func validateRestart(r *RestartConfig) error {
-	if !validRestartPolicies[r.Policy] {
+	// K-01-4 修复：允许 restart 块仅覆盖部分字段（policy 为空时继承全局默认策略）
+	if r.Policy != "" && !validRestartPolicies[r.Policy] {
 		return fmt.Errorf("restart.policy: invalid value %q, must be one of: always, on-failure, never", r.Policy)
 	}
-	if r.BackoffMs != nil && *r.BackoffMs < 0 {
-		return fmt.Errorf("restart.backoff_ms: must be non-negative, got %d", *r.BackoffMs)
+	// A-02-2 修复：显式配置 backoff_ms / max_backoff_ms 时必须 >= 1，杜绝零延迟重启风暴
+	if r.BackoffMs != nil && *r.BackoffMs <= 0 {
+		return fmt.Errorf("restart.backoff_ms: must be positive (>= 1), got %d", *r.BackoffMs)
 	}
-	if r.MaxBackoffMs != nil && *r.MaxBackoffMs < 0 {
-		return fmt.Errorf("restart.max_backoff_ms: must be non-negative, got %d", *r.MaxBackoffMs)
+	if r.MaxBackoffMs != nil && *r.MaxBackoffMs <= 0 {
+		return fmt.Errorf("restart.max_backoff_ms: must be positive (>= 1), got %d", *r.MaxBackoffMs)
 	}
-	if r.BackoffMs != nil && r.MaxBackoffMs != nil && *r.BackoffMs > 0 && *r.MaxBackoffMs > 0 && *r.MaxBackoffMs < *r.BackoffMs {
+	if r.BackoffMs != nil && r.MaxBackoffMs != nil && *r.MaxBackoffMs < *r.BackoffMs {
 		return fmt.Errorf("restart.max_backoff_ms (%d) must be >= backoff_ms (%d)", *r.MaxBackoffMs, *r.BackoffMs)
 	}
 	if r.Multiplier != nil && *r.Multiplier < 1 {

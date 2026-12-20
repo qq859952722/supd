@@ -987,7 +987,7 @@ func TestOsFileProvider_RollbackFile(t *testing.T) {
 		PathValidator: NewPathValidator(baseDir),
 		HistoryDir:    filepath.Join(baseDir, "history"),
 	}
-	srcFile := filepath.Join(baseDir, "config.yaml")
+	srcFile := filepath.Join(baseDir, "notes.txt")
 	if err := os.WriteFile(srcFile, []byte("v1"), 0644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -1008,6 +1008,17 @@ func TestOsFileProvider_RollbackFile(t *testing.T) {
 	}
 	if string(data) != "v1" {
 		t.Errorf("after rollback content = %q, want 'v1'", data)
+	}
+	// D-04-2: 回滚无效 config.yaml 应被校验拦截
+	badCfg := filepath.Join(baseDir, "config.yaml")
+	if err := os.WriteFile(badCfg, []byte("v1"), 0644); err != nil {
+		t.Fatalf("write bad config: %v", err)
+	}
+	if err := p.SnapshotFile(badCfg); err != nil {
+		t.Fatalf("SnapshotFile bad config: %v", err)
+	}
+	if err := p.RollbackFile(badCfg, 1); err == nil {
+		t.Errorf("RollbackFile invalid config.yaml: expected validation error, got nil")
 	}
 	// 回滚不存在的版本 → 错误
 	if err := p.RollbackFile(srcFile, 99); err == nil {
@@ -1921,9 +1932,11 @@ func TestCoreExtensionProvider_RunExtension_DryRun(t *testing.T) {
 			},
 		},
 	}
+	taskMgr := extension.NewTaskManager(7)
 	p := &CoreExtensionProvider{
 		Discovery: discovery,
-		Executor:  &extension.Executor{}, // dryRun 路径仅检查 nil
+		Executor:  extension.NewExecutor(t.TempDir(), t.TempDir()),
+		TaskMgr:   taskMgr,
 	}
 	result, err := p.RunExtension(context.Background(), "ext1", "run", "", true, nil)
 	if err != nil {
@@ -1932,20 +1945,18 @@ func TestCoreExtensionProvider_RunExtension_DryRun(t *testing.T) {
 	if result == nil {
 		t.Fatalf("RunExtension dryRun result = nil")
 	}
-	if result.State != extension.TaskSuccess {
-		t.Errorf("dryRun State = %q, want 'success'", result.State)
-	}
-	if result.Progress != 100 {
-		t.Errorf("dryRun Progress = %d, want 100", result.Progress)
-	}
-	if result.ResultMsg != "dry run: no process started" {
-		t.Errorf("dryRun ResultMsg = %q, want 'dry run: no process started'", result.ResultMsg)
+	// A-03-5: dry_run=true 按规格真实异步执行一次，返回 running 状态且不记入正式运行历史
+	if result.State != extension.TaskRunning {
+		t.Errorf("dryRun State = %q, want 'running'", result.State)
 	}
 	if result.ExtensionName != "ext1" {
 		t.Errorf("dryRun ExtensionName = %q, want 'ext1'", result.ExtensionName)
 	}
 	if result.RunID == "" {
 		t.Errorf("dryRun RunID = empty, want non-empty UUID")
+	}
+	if got := taskMgr.GetRun(result.RunID); got != nil {
+		t.Errorf("dryRun run should not be recorded in official TaskMgr history, got %+v", got)
 	}
 }
 

@@ -67,11 +67,11 @@ export function Services() {
   const [tagFilter, setTagFilter] = useState<string>('')
   const [searchQuery, setSearchQuery] = useState('')
 
-  // E-01-001 修复：添加 isLoading 分支，首次加载显示骨架屏
+  // E-01-001 / G-03-2 修复：服务列表轮询对齐规格 10s（操作后由 invalidateQueries 即时刷新）
   const { data, isLoading, isError } = useQuery({
     queryKey: ['services-list'],
     queryFn: () => apiGet<ServicesResponse>('/api/services', undefined, true),
-    refetchInterval: 5_000, // G-03: 服务列表短轮询 5s（降低高频请求压力）
+    refetchInterval: 10_000,
   })
 
   const services = data?.services ?? []
@@ -349,9 +349,9 @@ export function Services() {
         </div>
       )}
 
-      {/* 分区空间水位预警（仅在分区达到 warning/critical 水位时展示，平时零噪音） */}
+      {/* 分区空间水位预警（E-06-1 修复：改用语义化 CSS 变量替代硬编码 amber-*） */}
       {storageData?.partition && storageData.partition.level !== 'ok' && (
-        <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-300">
+        <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--color-warning)]/40 bg-[var(--color-surface-warning)] px-3 py-2 text-xs text-[var(--color-text-warning)]">
           <div className="flex items-center gap-2">
             <HardDrive className="h-4 w-4 shrink-0" />
             <span>

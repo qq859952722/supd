@@ -426,10 +426,21 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 		}
 	}
 
+	triggerSource := "webui"
+	triggerUser := "webui"
+	if tm, ok := ctx.Value(triggerMetaCtxKey{}).(triggerMeta); ok {
+		if tm.source != "" {
+			triggerSource = tm.source
+		}
+		if tm.user != "" {
+			triggerUser = tm.user
+		}
+	}
+
 	tc := extension.TriggerContext{
 		EventType:                 "on_demand",
-		TriggerSource:             "webui",
-		TriggerUser:               "webui",
+		TriggerSource:             triggerSource,
+		TriggerUser:               triggerUser,
 		TriggeredAt:               time.Now(),
 		ActionID:                  resolvedActionID,
 		TempEnv:                   env, // 运行时临时环境变量（仅本次执行，不持久化）
@@ -445,28 +456,8 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 		RunID:                     runID,
 	}
 
-	// N-03-01 修复：dry_run 模式 — 不 fork 进程，仅记录任务并返回成功
-	// REQ-F-037 A.2: dry_run=true 时扩展不产生实际副作用
-	// A-03-001 修复：dry_run 不记入正式运行历史（规格 §2.11.9），仅返回结果供调用方即时查看
-	if dryRun {
-		result := &extension.RunResult{
-			RunID:         runID,
-			ExtensionName: name,
-			ActionID:      resolvedActionID,
-			State:         extension.TaskSuccess,
-			StartedAt:     time.Now(),
-			FinishedAt:    time.Now(),
-			TriggerType:   "on_demand",
-			ServiceName:   svcName,
-			ResultLevel:   "success",
-			ResultMsg:     "dry run: no process started",
-			Progress:      100,
-		}
-		slog.Info("extension dry run requested", "extension", name, "action", resolvedActionID, "run_id", runID)
-		return result, nil
-	}
-
-	// 预记录 TaskRunning 状态
+	// 预记录 TaskRunning 状态（A-03-5 修复：dry_run=true 按规格 §2.11.9 真实执行一次、支持临时 env 与实时日志，
+	// 仅跳过 TaskMgr.RecordRun 不记入正式运行历史）
 	preliminary := &extension.RunResult{
 		RunID:         runID,
 		ExtensionName: name,
@@ -476,7 +467,7 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 		TriggerType:   "on_demand",
 		ServiceName:   svcName,
 	}
-	if p.TaskMgr != nil {
+	if !dryRun && p.TaskMgr != nil {
 		p.TaskMgr.RecordRun(preliminary)
 	}
 
@@ -489,9 +480,9 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 			bgCtx = context.Background()
 		}
 
-		// 进度回调：实时更新 TaskManager 中的进度
+		// 进度回调：实时更新 TaskManager 中的进度（dry_run 不写正式历史）
 		var onProgress extension.ProgressCallback
-		if p.TaskMgr != nil {
+		if !dryRun && p.TaskMgr != nil {
 			taskMgr := p.TaskMgr
 			onProgress = func(progress int, resultMsg string) {
 				taskMgr.UpdateProgress(runID, progress, resultMsg)
@@ -511,16 +502,16 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 			result, err = p.Executor.Execute(bgCtx, info.Meta, tc, nil, config.ExtensionHardLimitSeconds, onProgress)
 		}
 		if err != nil {
-			slog.Error("异步扩展执行失败", "extension", name, "run_id", runID, "error", err)
-			if p.TaskMgr != nil && result != nil {
+			slog.Error("异步扩展执行失败", "extension", name, "run_id", runID, "dry_run", dryRun, "error", err)
+			if !dryRun && p.TaskMgr != nil && result != nil {
 				p.TaskMgr.RecordRun(result)
 			}
 			return
 		}
-		// 记录最终结果（同一 run_id，更新预记录）
+		// 记录最终结果（同一 run_id，更新预记录；dry_run 跳过正式历史落盘）
 		// 进度由 onProgress 回调实时更新到 TaskManager，Execute 的 result.Progress 可能为 0
 		// 合并 TaskManager 中的最新进度，避免覆盖
-		if p.TaskMgr != nil && result != nil {
+		if !dryRun && p.TaskMgr != nil && result != nil {
 			if existing := p.TaskMgr.GetRun(runID); existing != nil && existing.Progress > result.Progress {
 				result.Progress = existing.Progress
 			}
@@ -539,9 +530,18 @@ func (p *CoreExtensionProvider) GetExtensionStatus(name string, service string) 
 	if !ok {
 		return nil, errors.NewServiceError(errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 	}
-	return map[string]any{
+	// N-03-1 修复：补齐上次执行结果与运行统计字段（规格 §2.6.5）
+	resp := map[string]any{
 		"name":          info.Name,
 		"enabled":       info.Enabled,
 		"display_state": info.DisplayState,
-	}, nil
+		"last_status":   info.LastStatus,
+		"run_count":     info.RunCount,
+		"success_count": info.SuccessCount,
+		"fail_count":    info.FailCount,
+	}
+	if info.LastRunAt != "" {
+		resp["last_run_at"] = info.LastRunAt
+	}
+	return resp, nil
 }

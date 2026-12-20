@@ -47,6 +47,7 @@ func SetDefaults(cfg *Config) {
 			"192.168.0.0/16",
 			"10.0.0.0/8",
 			"127.0.0.0/8",
+			"::1/128",
 			"172.16.0.0/12",
 		}
 	}
@@ -92,6 +93,10 @@ func SetDefaults(cfg *Config) {
 	}
 	if og.AutoAction == "" {
 		og.AutoAction = "reap_residual"
+	}
+	// D-05-1 修复：初始化空切片避免 JSON 序列化为 null
+	if og.IgnoreCommands == nil {
+		og.IgnoreCommands = []string{}
 	}
 	if og.GracePeriodSeconds == 0 {
 		og.GracePeriodSeconds = 30

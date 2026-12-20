@@ -13,6 +13,8 @@ import (
 
 type CoreStateProvider struct {
 	mu            sync.RWMutex
+	// SharedMu 可选共享读写锁（EX-2 修复：与 CoreServiceOperator / run.go 共享同一把锁保护 StateMachines 与 RestartEngines）
+	SharedMu      *sync.RWMutex
 	StateMachines map[string]*core.StateMachine
 	ProcessMgr    *core.ProcessManager
 	Discovery     *watch.DiscoveryResult
@@ -22,6 +24,13 @@ type CoreStateProvider struct {
 	RestartEngines map[string]*core.RestartEngine
 }
 
+func (p *CoreStateProvider) rwMu() *sync.RWMutex {
+	if p.SharedMu != nil {
+		return p.SharedMu
+	}
+	return &p.mu
+}
+
 // SetDiscovery 热重载时更新 Discovery 引用并为新发现的服务创建状态机
 // N-04-001 修复：providers 持有 Discovery 指针值拷贝，reload 后需要显式更新
 // 修复：目录被删除的服务需从 StateMachines 中移除（§2.4.2: 服务目录被删→卸载该服务）
@@ -29,8 +38,8 @@ func (p *CoreStateProvider) SetDiscovery(d *watch.DiscoveryResult) {
 	if p == nil || d == nil {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.rwMu().Lock()
+	defer p.rwMu().Unlock()
 	p.Discovery = d
 	// 为新发现的服务创建状态机（已存在的保留运行状态）
 	if d.Services != nil {
@@ -61,17 +70,29 @@ func (p *CoreStateProvider) SetConfig(cfg *config.Config) {
 	if p == nil || cfg == nil {
 		return
 	}
-	p.mu.Lock()
+	p.rwMu().Lock()
 	p.Config = cfg
-	p.mu.Unlock()
+	p.rwMu().Unlock()
 }
 
 func (p *CoreStateProvider) GetServiceState(name string) (ServiceStateInfo, bool) {
-	p.mu.RLock()
+	p.rwMu().RLock()
 	sm, ok := p.StateMachines[name]
 	disc := p.Discovery
-	p.mu.RUnlock()
+	p.rwMu().RUnlock()
 	if !ok {
+		// N-04-1 修复：配置损坏的服务无 StateMachine，但仍从 Discovery 暴露 config_errors
+		if disc != nil {
+			if svc, exists := disc.Services[name]; exists && svc != nil && svc.ParseError != "" {
+				return ServiceStateInfo{
+					Name:         name,
+					State:        core.StateDown,
+					ConfigPath:   svc.ConfigPath,
+					Enabled:      false,
+					ConfigErrors: []string{svc.ParseError},
+				}, true
+			}
+		}
 		return ServiceStateInfo{}, false
 	}
 
@@ -86,6 +107,9 @@ func (p *CoreStateProvider) GetServiceState(name string) (ServiceStateInfo, bool
 	if disc != nil {
 		if svc, ok := disc.Services[name]; ok {
 			info.ConfigPath = svc.ConfigPath
+			if svc.ParseError != "" {
+				info.ConfigErrors = []string{svc.ParseError}
+			}
 			if svc.Config != nil {
 				info.Config = svc.Config
 				if svc.Config.Autostart != nil {
@@ -111,9 +135,9 @@ func (p *CoreStateProvider) GetServiceState(name string) (ServiceStateInfo, bool
 
 	// D-05-001 修复：从 RestartEngine 获取实际重启次数
 	if p.RestartEngines != nil {
-		p.mu.RLock()
+		p.rwMu().RLock()
 		engine, ok := p.RestartEngines[name]
-		p.mu.RUnlock()
+		p.rwMu().RUnlock()
 		if ok && engine != nil {
 			info.RestartCount = engine.Retries()
 		}
@@ -123,12 +147,24 @@ func (p *CoreStateProvider) GetServiceState(name string) (ServiceStateInfo, bool
 }
 
 func (p *CoreStateProvider) ListServiceStates() map[string]ServiceStateInfo {
-	p.mu.RLock()
+	p.rwMu().RLock()
+	seen := make(map[string]struct{}, len(p.StateMachines))
 	names := make([]string, 0, len(p.StateMachines))
 	for name := range p.StateMachines {
+		seen[name] = struct{}{}
 		names = append(names, name)
 	}
-	p.mu.RUnlock()
+	if p.Discovery != nil {
+		for name, svc := range p.Discovery.Services {
+			if svc != nil && svc.ParseError != "" {
+				if _, exists := seen[name]; !exists {
+					seen[name] = struct{}{}
+					names = append(names, name)
+				}
+			}
+		}
+	}
+	p.rwMu().RUnlock()
 
 	states := make(map[string]ServiceStateInfo, len(names))
 	for _, name := range names {

@@ -22,12 +22,41 @@ import (
 
 // pidFileRecord PID 文件记录
 type pidFileRecord struct {
-	Name           string   `json:"name"`
-	PID            int      `json:"pid"`
-	PGID           int      `json:"pgid"`
-	Command        []string `json:"command"`
-	StartTime      int64    `json:"start_time"`                 // Unix 时间戳（秒）
-	StartTimeTicks int64    `json:"start_time_ticks,omitempty"` // /proc/<pid>/stat 字段 22（A-13-3 防 PID 复用）
+	Name               string   `json:"name"`
+	PID                int      `json:"pid"`
+	PGID               int      `json:"pgid"`
+	Command            []string `json:"command"`
+	StartTime          int64    `json:"start_time"`                      // Unix 时间戳（秒）
+	StartTimeTicks     int64    `json:"start_time_ticks,omitempty"`      // /proc/<pid>/stat 字段 22（A-13-3 防 PID 复用）
+	SupdPID            int      `json:"supd_pid,omitempty"`              // 写入该 PID 文件的 supd 主进程 PID（A-13-EX-1 防双实例误杀）
+	SupdStartTimeTicks int64    `json:"supd_start_time_ticks,omitempty"` // supd 主进程启动时钟滴答数
+}
+
+// AcquireInstanceLock 在 <baseDir>/.supd/supd.pid 上获取非阻塞排他文件锁（flock），
+// 防止同一工作目录被两个 supd 实例并发运行而互相误杀受管服务或争抢资源。
+func AcquireInstanceLock(baseDir string) (func(), error) {
+	dir := filepath.Join(baseDir, ".supd")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("create instance lock dir: %w", err)
+	}
+	lockPath := filepath.Join(dir, "supd.pid")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("open instance lock file %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("another supd instance is already running for workdir %s (lock %s busy): %w", baseDir, lockPath, err)
+	}
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, 0)
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	_ = f.Sync()
+	release := func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}
+	return release, nil
 }
 
 // readProcStartTimeTicks 读取 /proc/<pid>/stat 第 22 字段（进程启动时钟滴答数）。
@@ -69,13 +98,17 @@ func writePIDFile(baseDir, name string, proc *Process) error {
 	}
 
 	ticks, _ := readProcStartTimeTicks(proc.PID())
+	supdPID := os.Getpid()
+	supdTicks, _ := readProcStartTimeTicks(supdPID)
 	rec := pidFileRecord{
-		Name:           name,
-		PID:            proc.PID(),
-		PGID:           proc.PGID(),
-		Command:        proc.Command(),
-		StartTime:      proc.StartTime().Unix(),
-		StartTimeTicks: ticks,
+		Name:               name,
+		PID:                proc.PID(),
+		PGID:               proc.PGID(),
+		Command:            proc.Command(),
+		StartTime:          proc.StartTime().Unix(),
+		StartTimeTicks:     ticks,
+		SupdPID:            supdPID,
+		SupdStartTimeTicks: supdTicks,
 	}
 
 	data, err := json.Marshal(rec)
@@ -134,9 +167,29 @@ func ReapOrphans(baseDir string) []string {
 			continue
 		}
 
-		// 验证启动时间戳 ticks（A-13-3 防 PID 复用；旧 PID 文件为 0 时向后兼容跳过）
+		// A-13-EX-1 修复：若记录了所属 supd PID 且该 supd 实例仍然存活，绝不可误杀其受管服务
+		if rec.SupdPID > 0 && rec.SupdPID != os.Getpid() && processAlive(rec.SupdPID) {
+			if rec.SupdStartTimeTicks <= 0 {
+				slog.Warn("PID 文件所属 supd 进程仍存活，跳过孤儿清理",
+					"service", name, "supd_pid", rec.SupdPID, "pid", rec.PID)
+				continue
+			}
+			if curSupdTicks, ok := readProcStartTimeTicks(rec.SupdPID); !ok || curSupdTicks == rec.SupdStartTimeTicks {
+				slog.Warn("PID 文件所属 supd 进程仍存活，跳过孤儿清理",
+					"service", name, "supd_pid", rec.SupdPID, "pid", rec.PID)
+				continue
+			}
+		}
+
+		// 验证启动时间戳 ticks（A-13-3 / EX-3 防 PID 复用：无法确认 ticks 一致时宁可漏杀不误杀）
 		if rec.StartTimeTicks > 0 {
-			if curTicks, ok := readProcStartTimeTicks(rec.PID); ok && curTicks != rec.StartTimeTicks {
+			curTicks, ok := readProcStartTimeTicks(rec.PID)
+			if !ok {
+				slog.Warn("无法读取进程启动 ticks，跳过孤儿清理以防误杀",
+					"service", name, "pid", rec.PID)
+				continue
+			}
+			if curTicks != rec.StartTimeTicks {
 				_ = os.Remove(path)
 				continue
 			}
