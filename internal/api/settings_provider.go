@@ -1,7 +1,10 @@
 package api
 
 import (
+	"encoding/json"
+	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -9,19 +12,71 @@ import (
 	"go.yaml.in/yaml/v4"
 
 	"github.com/supdorg/supd/internal/config"
+	svcerr "github.com/supdorg/supd/internal/errors"
 )
 
 // --- SettingsProvider 适配器 ---
 
 type ConfigSettingsProvider struct {
-	mu      sync.RWMutex
-	Config  *config.Config
-	BaseDir string
+	mu              sync.RWMutex
+	Config          *config.Config
+	BaseDir         string
+	OnConfigUpdated func(*config.Config)
+}
+
+func cloneConfig(src *config.Config) *config.Config {
+	if src == nil {
+		return &config.Config{}
+	}
+	cp := *src
+	if src.Settings.LocalNetworks != nil {
+		cp.Settings.LocalNetworks = append([]string(nil), src.Settings.LocalNetworks...)
+	}
+	if src.Settings.OrphanGuard.IgnoreCommands != nil {
+		cp.Settings.OrphanGuard.IgnoreCommands = append([]string(nil), src.Settings.OrphanGuard.IgnoreCommands...)
+	}
+	if src.Runtimes != nil {
+		cp.Runtimes = make(map[string]string, len(src.Runtimes))
+		for k, v := range src.Runtimes {
+			cp.Runtimes[k] = v
+		}
+	}
+	if src.EnvFiles != nil {
+		cp.EnvFiles = append([]string(nil), src.EnvFiles...)
+	}
+	if src.ExtensionDirs != nil {
+		cp.ExtensionDirs = append([]string(nil), src.ExtensionDirs...)
+	}
+	return &cp
+}
+
+func (p *ConfigSettingsProvider) commitCandidateLocked(candidate *config.Config, validateSettings bool) (*config.Config, error) {
+	if validateSettings {
+		config.SetDefaults(candidate)
+		if err := config.ValidateConfig(candidate); err != nil {
+			return nil, svcerr.NewServiceError(svcerr.ErrInvalidRequest, fmt.Sprintf("invalid settings: %v", err))
+		}
+	}
+	if err := p.writeConfigFileLocked(candidate); err != nil {
+		return nil, err
+	}
+	// 先原子落盘成功再替换不可变 *config.Config 指针，杜绝内存与磁盘撕裂及跨锁原地写 Data Race（B-06-2/H07-01）
+	p.Config = candidate
+	return candidate, nil
+}
+
+func (p *ConfigSettingsProvider) notifyUpdated(cfg *config.Config) {
+	if cfg != nil && p.OnConfigUpdated != nil {
+		p.OnConfigUpdated(cfg)
+	}
 }
 
 func (p *ConfigSettingsProvider) GetSettings() *config.Settings {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.Config == nil {
+		return &config.Settings{}
+	}
 	cp := p.Config.Settings
 	if p.Config.Settings.LocalNetworks != nil {
 		cp.LocalNetworks = append([]string(nil), p.Config.Settings.LocalNetworks...)
@@ -37,31 +92,74 @@ func (p *ConfigSettingsProvider) UpdateSettings(settings *config.Settings) error
 		return nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	candidate := cloneConfig(p.Config)
 	// F-06-001 修复：保留原 auth_token，防止前端未传该字段时被清空
 	next := *settings
 	if next.AuthToken == "" {
-		next.AuthToken = p.Config.Settings.AuthToken
+		next.AuthToken = candidate.Settings.AuthToken
 	}
-	if next.AuthMode == "" && p.Config.Settings.AuthMode != "" {
-		next.AuthMode = p.Config.Settings.AuthMode
+	if next.AuthMode == "" && candidate.Settings.AuthMode != "" {
+		next.AuthMode = candidate.Settings.AuthMode
 	}
-	candidate := *p.Config
 	candidate.Settings = next
-	config.SetDefaults(&candidate)
-	if err := config.ValidateConfig(&candidate); err != nil {
-		return fmt.Errorf("invalid settings: %w", err)
+	committed, err := p.commitCandidateLocked(candidate, true)
+	p.mu.Unlock()
+	if err != nil {
+		return err
 	}
-	p.Config.Settings = candidate.Settings
-	return p.writeConfigFileLocked()
+	p.notifyUpdated(committed)
+	return nil
+}
+
+// ApplySettingsJSON 在单一临界区内对当前配置深拷贝执行部分 JSON 更新并一次原子落盘（B-06-2/H-EX-01）。
+func (p *ConfigSettingsProvider) ApplySettingsJSON(body []byte) error {
+	p.mu.Lock()
+	candidate := cloneConfig(p.Config)
+	origToken := candidate.Settings.AuthToken
+	origMode := candidate.Settings.AuthMode
+
+	req := SettingsUpdateRequest{
+		Settings: candidate.Settings,
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		p.mu.Unlock()
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, "invalid request body: "+err.Error())
+	}
+	if req.Settings.AuthToken == "" {
+		req.Settings.AuthToken = origToken
+	}
+	if req.Settings.AuthMode == "" && origMode != "" {
+		req.Settings.AuthMode = origMode
+	}
+	candidate.Settings = req.Settings
+	if req.EnvFiles != nil {
+		candidate.EnvFiles = req.EnvFiles
+	}
+	if req.ExtensionDirs != nil {
+		candidate.ExtensionDirs = req.ExtensionDirs
+	}
+	if req.Defaults != nil {
+		candidate.Defaults = *req.Defaults
+	}
+
+	committed, err := p.commitCandidateLocked(candidate, true)
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	p.notifyUpdated(committed)
+	return nil
 }
 
 func (p *ConfigSettingsProvider) GetEnv() (*config.EnvFile, error) {
 	envPath := filepath.Join(p.BaseDir, "env", "00-base.yaml")
 	env, err := config.LoadEnv(envPath)
 	if err != nil {
-		// env 文件不存在时返回空对象而非错误
-		return &config.EnvFile{Env: make(map[string]config.EnvVar)}, nil
+		if stderrors.Is(err, os.ErrNotExist) {
+			return &config.EnvFile{Env: make(map[string]config.EnvVar)}, nil
+		}
+		slog.Warn("failed to load global base env file", "path", envPath, "error", err)
+		return nil, svcerr.NewServiceError(svcerr.ErrInternal, fmt.Sprintf("load env file failed: %v", err))
 	}
 	return env, nil
 }
@@ -71,14 +169,11 @@ func (p *ConfigSettingsProvider) UpdateEnv(envFile *config.EnvFile) error {
 		return nil
 	}
 	envPath := filepath.Join(p.BaseDir, "env", "00-base.yaml")
-	if err := os.MkdirAll(filepath.Dir(envPath), 0755); err != nil {
-		return fmt.Errorf("create env dir: %w", err)
-	}
 	data, err := yaml.Marshal(envFile)
 	if err != nil {
 		return fmt.Errorf("marshal env file: %w", err)
 	}
-	return os.WriteFile(envPath, data, 0644)
+	return atomicWriteFile(envPath, data, 0644)
 }
 
 func (p *ConfigSettingsProvider) SetConfig(cfg *config.Config) {
@@ -105,15 +200,24 @@ func (p *ConfigSettingsProvider) GetRuntimesConfig() map[string]string {
 
 func (p *ConfigSettingsProvider) UpdateRuntimesConfig(runtimes map[string]string) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.Config.Runtimes = runtimes
-	return p.writeConfigFileLocked()
+	candidate := cloneConfig(p.Config)
+	candidate.Runtimes = runtimes
+	committed, err := p.commitCandidateLocked(candidate, false)
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	p.notifyUpdated(committed)
+	return nil
 }
 
 // GetEnvFiles 返回全局环境变量文件列表
 func (p *ConfigSettingsProvider) GetEnvFiles() []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.Config == nil {
+		return nil
+	}
 	return append([]string(nil), p.Config.EnvFiles...)
 }
 
@@ -121,15 +225,24 @@ func (p *ConfigSettingsProvider) GetEnvFiles() []string {
 // REQ-D-006: env_files 不影响已运行服务；新启动的服务用新 env
 func (p *ConfigSettingsProvider) UpdateEnvFiles(files []string) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.Config.EnvFiles = files
-	return p.writeConfigFileLocked()
+	candidate := cloneConfig(p.Config)
+	candidate.EnvFiles = files
+	committed, err := p.commitCandidateLocked(candidate, false)
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	p.notifyUpdated(committed)
+	return nil
 }
 
 // GetExtensionDirs 返回全局扩展目录列表
 func (p *ConfigSettingsProvider) GetExtensionDirs() []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.Config == nil {
+		return nil
+	}
 	return append([]string(nil), p.Config.ExtensionDirs...)
 }
 
@@ -137,15 +250,24 @@ func (p *ConfigSettingsProvider) GetExtensionDirs() []string {
 // 注意：更改后需要重新扫描扩展，扩展列表会变化
 func (p *ConfigSettingsProvider) UpdateExtensionDirs(dirs []string) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.Config.ExtensionDirs = dirs
-	return p.writeConfigFileLocked()
+	candidate := cloneConfig(p.Config)
+	candidate.ExtensionDirs = dirs
+	committed, err := p.commitCandidateLocked(candidate, false)
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	p.notifyUpdated(committed)
+	return nil
 }
 
 // GetDefaults 返回全局默认重启策略
 func (p *ConfigSettingsProvider) GetDefaults() config.DefaultRestart {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.Config == nil {
+		return config.DefaultRestart{}
+	}
 	return p.Config.Defaults
 }
 
@@ -153,17 +275,23 @@ func (p *ConfigSettingsProvider) GetDefaults() config.DefaultRestart {
 // REQ-2.4.6: defaults.restart 立即生效
 func (p *ConfigSettingsProvider) UpdateDefaults(defaults config.DefaultRestart) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.Config.Defaults = defaults
-	return p.writeConfigFileLocked()
+	candidate := cloneConfig(p.Config)
+	candidate.Defaults = defaults
+	committed, err := p.commitCandidateLocked(candidate, false)
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	p.notifyUpdated(committed)
+	return nil
 }
 
-func (p *ConfigSettingsProvider) writeConfigFileLocked() error {
+func (p *ConfigSettingsProvider) writeConfigFileLocked(cfg *config.Config) error {
 	configPath := filepath.Join(p.BaseDir, "config.yaml")
-	data, err := yaml.Marshal(p.Config)
+	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	// H-05-001 修复：config.yaml 含明文 auth_token，以 0600 落盘防止同机非特权进程读取
-	return os.WriteFile(configPath, data, 0600)
+	// H-05-001 + H07-01 修复：.supd-tmp-* 原子写入 + 强制 0600 权限，零窗口收紧既有权限并防崩溃截断
+	return atomicWriteFile(configPath, data, 0600)
 }

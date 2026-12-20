@@ -246,13 +246,8 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 	}
 
 	cfgPath := filepath.Join(sysDir, "system.yaml")
-	tmpPath := cfgPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	if err := atomicWriteFile(cfgPath, data, 0644); err != nil {
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write system.yaml: %v", err))
-	}
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("commit system.yaml: %v", err))
 	}
 
 	// 并发安全：复制 Systems map（copy-on-write）而不是原地修改共享 map，避免与 CoreServiceOperator 并发读写竞争

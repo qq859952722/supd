@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -168,19 +169,24 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 
-	// 解析时间范围参数（仅校验格式，实际过滤由底层实现）
+	// D-04-2 修复：解析时间范围参数并实际用于搜索结果过滤 + 解析结构化字段
+	var sinceTime, untilTime time.Time
 	if sinceStr := r.URL.Query().Get("since"); sinceStr != "" {
-		if _, err := time.Parse(time.RFC3339, sinceStr); err != nil {
+		t, err := time.Parse(time.RFC3339, sinceStr)
+		if err != nil {
 			respondError(w, errors.ErrInvalidRequest, "invalid since parameter, expected ISO8601 format")
 			return
 		}
+		sinceTime = t
 	}
 
 	if untilStr := r.URL.Query().Get("until"); untilStr != "" {
-		if _, err := time.Parse(time.RFC3339, untilStr); err != nil {
+		t, err := time.Parse(time.RFC3339, untilStr)
+		if err != nil {
 			respondError(w, errors.ErrInvalidRequest, "invalid until parameter, expected ISO8601 format")
 			return
 		}
+		untilTime = t
 	}
 
 	// 调用日志搜索
@@ -190,17 +196,57 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 转换为 API 响应格式
+	// 转换为 API 响应格式，解析 [timestamp] [level] ([ext:name]) 结构并按 since/until 过滤
 	response := LogSearchResponse{
 		Lines: make([]LogLine, 0, len(results)),
-		Total: len(results),
 	}
 
-	for _, line := range results {
-		response.Lines = append(response.Lines, LogLine{
-			Content: line,
-		})
+	for _, raw := range results {
+		ll := parseStructuredLogLine(raw)
+		if !sinceTime.IsZero() || !untilTime.IsZero() {
+			if ll.Timestamp != "" {
+				if ts, err := time.Parse(time.RFC3339Nano, ll.Timestamp); err == nil {
+					if !sinceTime.IsZero() && ts.Before(sinceTime) {
+						continue
+					}
+					if !untilTime.IsZero() && ts.After(untilTime) {
+						continue
+					}
+				}
+			}
+		}
+		response.Lines = append(response.Lines, ll)
 	}
+	response.Total = len(response.Lines)
 
 	respondJSON(w, http.StatusOK, response)
+}
+
+// parseStructuredLogLine 解析形如 "[2026-01-01T00:00:00Z] [info] [ext:foo] msg" 的日志行（D-04-2）。
+func parseStructuredLogLine(raw string) LogLine {
+	ll := LogLine{Content: raw}
+	rest := raw
+	if strings.HasPrefix(rest, "[") {
+		if idx := strings.IndexByte(rest, ']'); idx > 1 {
+			ts := rest[1:idx]
+			if _, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+				ll.Timestamp = ts
+				rest = strings.TrimSpace(rest[idx+1:])
+			}
+		}
+	}
+	if strings.HasPrefix(rest, "[") {
+		if idx := strings.IndexByte(rest, ']'); idx > 1 {
+			lvl := strings.ToLower(rest[1:idx])
+			switch lvl {
+			case "debug", "info", "warn", "warning", "error", "fatal", "stderr", "stdout":
+				ll.Level = lvl
+				rest = strings.TrimSpace(rest[idx+1:])
+			}
+		}
+	}
+	if strings.HasPrefix(rest, "[ext:") {
+		ll.IsExtensionOutput = true
+	}
+	return ll
 }

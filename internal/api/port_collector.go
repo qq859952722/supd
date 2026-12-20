@@ -48,6 +48,19 @@ type PortInfo struct {
 // collectProcessPorts 采集进程及其子进程监听的端口
 func collectProcessPorts(pid int) []PortInfo {
 	inodes := collectSocketInodes(pid)
+	return matchPortsFromInodes(inodes)
+}
+
+// collectProcessPortsForPIDs 基于已有进程树 PID 列表采集监听端口，避免重复遍历 /proc（G06-02）。
+func collectProcessPortsForPIDs(pids []int) []PortInfo {
+	if len(pids) == 0 {
+		return nil
+	}
+	inodes := collectSocketInodesForPIDs(pids)
+	return matchPortsFromInodes(inodes)
+}
+
+func matchPortsFromInodes(inodes map[uint64]bool) []PortInfo {
 	if len(inodes) == 0 {
 		return nil
 	}
@@ -72,14 +85,16 @@ func collectProcessPorts(pid int) []PortInfo {
 
 // collectSocketInodes 收集进程树中所有 PID 的 socket inode
 func collectSocketInodes(pid int) map[uint64]bool {
-	inodes := make(map[uint64]bool)
-
 	// 收集主进程 + 子进程的 PID
 	pids := []int{pid}
 	if children, err := getProcessChildren(pid); err == nil {
 		pids = append(pids, children...)
 	}
+	return collectSocketInodesForPIDs(pids)
+}
 
+func collectSocketInodesForPIDs(pids []int) map[uint64]bool {
+	inodes := make(map[uint64]bool)
 	for _, p := range pids {
 		fdDir := filepath.Join("/proc", strconv.Itoa(p), "fd")
 		entries, err := os.ReadDir(fdDir)

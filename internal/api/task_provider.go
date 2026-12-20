@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
 )
 
@@ -41,14 +42,14 @@ func (p *CoreTaskProvider) CancelRun(runID string) error {
 	}
 	run := p.TaskMgr.GetRun(runID)
 	if run == nil {
-		return fmt.Errorf("run %s not found", runID)
+		return errors.NewServiceError(errors.ErrRunNotFound, fmt.Sprintf("run %s not found", runID))
 	}
 	if run.IsTerminal() {
-		return fmt.Errorf("run %s already in terminal state: %s", runID, run.State)
+		return errors.NewServiceError(errors.ErrRunAlreadyDone, fmt.Sprintf("run %s already in terminal state: %s", runID, run.State))
 	}
 	// N-03-001 修复：实际调用 ConcurrencyManager.CancelRun 终止进程
 	if !p.TaskMgr.CancelRun(runID) {
-		return fmt.Errorf("run %s not found in concurrency manager (may have already completed)", runID)
+		return errors.NewServiceError(errors.ErrRunAlreadyDone, fmt.Sprintf("run %s not found in concurrency manager (may have already completed)", runID))
 	}
 	return nil
 }
@@ -56,7 +57,7 @@ func (p *CoreTaskProvider) CancelRun(runID string) error {
 func (p *CoreTaskProvider) GetRunLogs(runID string, sincePos int64) ([]string, int64, error) {
 	run := p.GetRun(runID)
 	if run == nil {
-		return nil, 0, fmt.Errorf("run %s not found", runID)
+		return nil, 0, errors.NewServiceError(errors.ErrRunNotFound, fmt.Sprintf("run %s not found", runID))
 	}
 
 	// 全局扩展和服务级扩展现在都写入独立日志文件：
@@ -71,6 +72,10 @@ func (p *CoreTaskProvider) GetRunLogs(runID string, sincePos int64) ([]string, i
 	}
 	defer f.Close()
 
+	// D-04-1 修复：若日志被清空/截断导致 sincePos > 文件大小，自动复位从头读取
+	if info, statErr := f.Stat(); statErr == nil && sincePos > info.Size() {
+		sincePos = 0
+	}
 	if sincePos > 0 {
 		if _, err := f.Seek(sincePos, io.SeekStart); err != nil {
 			return nil, sincePos, err
@@ -91,7 +96,7 @@ func (p *CoreTaskProvider) GetRunLogs(runID string, sincePos int64) ([]string, i
 func (p *CoreTaskProvider) DeleteRunLogs(runID string) error {
 	run := p.GetRun(runID)
 	if run == nil {
-		return fmt.Errorf("run %s not found", runID)
+		return errors.NewServiceError(errors.ErrRunNotFound, fmt.Sprintf("run %s not found", runID))
 	}
 
 	logPath := filepath.Join(p.LogDir, "extensions", run.ExtensionName, run.RunID+".log")

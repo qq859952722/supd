@@ -106,6 +106,7 @@ type pssSample struct {
 type ProcessSnapshotEngine struct {
 	mu           sync.Mutex
 	lastSnap     *RawSnapshot
+	inFlight     chan struct{} // G06-01：single-flight 在途扫描完成通知
 	snapTTL      time.Duration
 	bootTime     int64
 	pageSize     uint64
@@ -131,40 +132,63 @@ func NewProcessSnapshotEngine() *ProcessSnapshotEngine {
 }
 
 // Snapshot 获取最新的单遍 /proc 进程拓扑快照（2s 内命中缓存，force=true 强制重扫）。
+// G06-01：对 force=false 复用在途 single-flight 扫描；force=true 必须等待在途扫描完成后另起新扫描，
+// 守住 SIGSTOP 冻结后捕获新 fork 子进程的因果时序。
 func (e *ProcessSnapshotEngine) Snapshot(force bool) *RawSnapshot {
-	e.mu.Lock()
-	if !force && e.lastSnap != nil && time.Since(e.lastSnap.TakenAt) < e.snapTTL {
-		snap := e.lastSnap
+	for {
+		e.mu.Lock()
+		if !force && e.lastSnap != nil && time.Since(e.lastSnap.TakenAt) < e.snapTTL {
+			snap := e.lastSnap
+			e.mu.Unlock()
+			return snap
+		}
+		if e.inFlight != nil {
+			waitCh := e.inFlight
+			e.mu.Unlock()
+			<-waitCh
+			if !force {
+				e.mu.Lock()
+				if e.lastSnap != nil {
+					snap := e.lastSnap
+					e.mu.Unlock()
+					return snap
+				}
+				e.mu.Unlock()
+			}
+			continue
+		}
+		doneCh := make(chan struct{})
+		e.inFlight = doneCh
+		bootTime := e.bootTime
+		pageSize := e.pageSize
+		e.mu.Unlock()
+
+		snap := scanProcOnce(bootTime, pageSize)
+
+		e.mu.Lock()
+		e.lastSnap = snap
+		// 清理已退出进程的旧缓存条目，防止 map 长期增长
+		if len(e.cpuPrev) > len(snap.Procs)*2+64 {
+			alive := make(map[ProcKey]struct{}, len(snap.Procs))
+			for _, p := range snap.Procs {
+				alive[ProcKey{PID: p.PID, StartTimeTicks: p.StartTimeTicks}] = struct{}{}
+			}
+			for k := range e.cpuPrev {
+				if _, ok := alive[k]; !ok {
+					delete(e.cpuPrev, k)
+				}
+			}
+			for k := range e.pssCache {
+				if _, ok := alive[k]; !ok {
+					delete(e.pssCache, k)
+				}
+			}
+		}
+		e.inFlight = nil
+		close(doneCh)
 		e.mu.Unlock()
 		return snap
 	}
-	bootTime := e.bootTime
-	pageSize := e.pageSize
-	e.mu.Unlock()
-
-	snap := scanProcOnce(bootTime, pageSize)
-
-	e.mu.Lock()
-	e.lastSnap = snap
-	// 清理已退出进程的旧缓存条目，防止 map 长期增长
-	if len(e.cpuPrev) > len(snap.Procs)*2+64 {
-		alive := make(map[ProcKey]struct{}, len(snap.Procs))
-		for _, p := range snap.Procs {
-			alive[ProcKey{PID: p.PID, StartTimeTicks: p.StartTimeTicks}] = struct{}{}
-		}
-		for k := range e.cpuPrev {
-			if _, ok := alive[k]; !ok {
-				delete(e.cpuPrev, k)
-			}
-		}
-		for k := range e.pssCache {
-			if _, ok := alive[k]; !ok {
-				delete(e.pssCache, k)
-			}
-		}
-	}
-	e.mu.Unlock()
-	return snap
 }
 
 // CollectServiceTreePIDs 收集受管服务 PID 对应的整棵进程树（PPID 递归后代 ∪ 同活跃 PGID 进程）。
@@ -221,6 +245,11 @@ func (e *ProcessSnapshotEngine) CollectServiceResources(snap *RawSnapshot, rootP
 			continue
 		}
 		detail := e.BuildProcDetail(rp, snap.TakenAt, snap.BootTime)
+		// G06-03 优化：单遍读取 /proc/<pid>/fd 同时统计 FD 数与已删未释放句柄，避免二次 ReadDir
+		fdCount, delBytes, delFiles := scanProcFDsAndDeletedOpenFiles(pid, 10<<20)
+		if fdCount > 0 {
+			detail.FDCount = fdCount
+		}
 		res.Processes = append(res.Processes, detail)
 		res.CPUPercent += detail.CPUPercent
 		res.MemoryMB += detail.MemoryMB
@@ -236,13 +265,14 @@ func (e *ProcessSnapshotEngine) CollectServiceResources(snap *RawSnapshot, rootP
 		}
 		res.WriteBytes += readProcWriteBytes(pid)
 
-		if delBytes, delFiles := scanProcDeletedOpenFiles(pid, 10<<20); delBytes > 0 {
+		if delBytes > 0 {
 			totalDeletedBytes += delBytes
 			res.DeletedOpenFiles = append(res.DeletedOpenFiles, delFiles...)
 		}
 	}
 
-	if pssSuccess > 0 {
+	// G06-04 修复：整树全部进程均读取到 smaps_rollup 才标 "pss"，部分回退时保守标 "rss"（不新增枚举）
+	if res.ProcessCount > 0 && pssSuccess == res.ProcessCount {
 		res.MemoryMetric = "pss"
 	} else {
 		res.MemoryMetric = "rss"
@@ -531,11 +561,18 @@ func countProcFDs(pid int) int {
 
 // scanProcDeletedOpenFiles 扫描进程打开但已被删除的文件句柄（大于 minBytes 才计入，防误报临时小文件）。
 func scanProcDeletedOpenFiles(pid int, minBytes uint64) (uint64, []string) {
+	_, total, paths := scanProcFDsAndDeletedOpenFiles(pid, minBytes)
+	return total, paths
+}
+
+// scanProcFDsAndDeletedOpenFiles 单遍扫描 /proc/<pid>/fd，同时返回 FD 数量与已删未释放文件信息（G06-03）。
+func scanProcFDsAndDeletedOpenFiles(pid int, minBytes uint64) (int, uint64, []string) {
 	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
-		return 0, nil
+		return 0, 0, nil
 	}
+	fdCount := len(entries)
 	seenInode := make(map[uint64]bool)
 	var total uint64
 	var paths []string
@@ -569,7 +606,7 @@ func scanProcDeletedOpenFiles(pid int, minBytes uint64) (uint64, []string) {
 			paths = append(paths, fmt.Sprintf("%s (%.1f MB)", cleanPath, float64(alloc)/(1024*1024)))
 		}
 	}
-	return total, paths
+	return fdCount, total, paths
 }
 
 func readCmdlineFromProc(pid int) string {

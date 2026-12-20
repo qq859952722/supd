@@ -782,6 +782,38 @@ func TestExecutor_NoGoroutineLeak(t *testing.T) {
 	}
 }
 
+// TestExecutor_ResultProtocolFlood 验证 WP2-EX-05：100 条 ::result:: 洪泛不会丢失最后一条或阻塞执行
+func TestExecutor_ResultProtocolFlood(t *testing.T) {
+	tmpDir := t.TempDir()
+	logDir := filepath.Join(tmpDir, "log")
+
+	scriptContent := `i=1
+while [ "$i" -le 100 ]; do
+  echo "::result:: success \"msg-$i\""
+  i=$((i + 1))
+done
+`
+	scriptPath := createTestScript(t, tmpDir, "flood.sh", scriptContent)
+	executor := NewExecutor(logDir, tmpDir)
+	meta := testMeta("flood-ext", scriptPath)
+	tc := TriggerContext{
+		EventType:     "on_demand",
+		TriggerSource: "cli",
+		ActionID:      "run",
+	}
+
+	result, err := executor.Execute(context.Background(), meta, tc, nil, 1800, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.State != TaskSuccess {
+		t.Fatalf("expected success, got %s", result.State)
+	}
+	if result.ResultMsg != "msg-100" {
+		t.Errorf("expected last result message msg-100, got %q", result.ResultMsg)
+	}
+}
+
 // 确保测试脚本存在
 func init() {
 	// 确保 sh 可用

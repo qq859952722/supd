@@ -296,6 +296,17 @@ func (g *OrphanGuard) Stop() {
 	<-g.stopped
 }
 
+// IsActive 返回孤儿治理引擎当前是否处于激活态（A-13-1/A-13-2 单点真相源）。
+func (g *OrphanGuard) IsActive() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	active := g.active
+	g.mu.Unlock()
+	return active
+}
+
 // UpdateConfig 运行期热更新孤儿治理配置，无需重启 supd。
 func (g *OrphanGuard) UpdateConfig(cfg config.OrphanGuardConfig) {
 	g.mu.Lock()
@@ -419,6 +430,18 @@ func (g *OrphanGuard) nextScanInterval() time.Duration {
 
 // ScanAndEnforce 执行一次完整孤儿扫描、血缘溯源与自动化策略判定。
 func (g *OrphanGuard) ScanAndEnforce(ctx context.Context, forceSnap bool) []OrphanProcessTree {
+	return g.scanInternal(ctx, forceSnap, true)
+}
+
+// ScanOnly 仅执行只读孤儿扫描与快照刷新，不触发自动查杀策略（A14-02）。
+func (g *OrphanGuard) ScanOnly(ctx context.Context, forceSnap bool) []OrphanProcessTree {
+	return g.scanInternal(ctx, forceSnap, false)
+}
+
+func (g *OrphanGuard) scanInternal(ctx context.Context, forceSnap bool, enforce bool) []OrphanProcessTree {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	g.mu.Lock()
 	if !g.active {
 		g.mu.Unlock()
@@ -627,8 +650,10 @@ func (g *OrphanGuard) ScanAndEnforce(ctx context.Context, forceSnap bool) []Orph
 		g.emitDetectNotifications(newConfirmedToNotify)
 	}
 
-	// 3. 执行自动化策略（reap_residual / reap_all + 资源熔断）
-	g.enforcePolicies(ctx, cfg, result)
+	// 3. 仅后台巡检路径执行自动化策略（reap_residual / reap_all + 资源熔断），只读刷新不带写副作用（A14-02）
+	if enforce {
+		g.enforcePolicies(ctx, cfg, result)
+	}
 
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].RiskCategory != result[j].RiskCategory {
@@ -1160,8 +1185,13 @@ func (g *OrphanGuard) findImmediateOrphans(match func(OrphanProcessTree) bool) [
 
 // GetOverview 获取孤儿治理中心完整数据快照（前端 /orphans 页与 CLI 复用）。
 func (g *OrphanGuard) GetOverview(forceScan bool) OrphanOverviewResponse {
+	return g.GetOverviewContext(context.Background(), forceScan)
+}
+
+// GetOverviewContext 带上下文获取孤儿治理中心只读快照（A14-02：仅扫描不执行自动查杀）。
+func (g *OrphanGuard) GetOverviewContext(ctx context.Context, forceScan bool) OrphanOverviewResponse {
 	if forceScan {
-		g.ScanAndEnforce(context.Background(), true)
+		g.ScanOnly(ctx, true)
 	}
 
 	g.mu.Lock()
@@ -1312,8 +1342,9 @@ func (g *OrphanGuard) KillByRequest(targets []ProcKey, scope string, force bool)
 		reason = "管理员手动强制杀死 (SIGKILL)"
 	}
 	res := g.executeBatchKill(selected, force, killTimeout, "manual_kill", reason)
-	// 立即刷新一次快照以同步 UI
-	g.ScanAndEnforce(context.Background(), true)
+	// A14-02 修复：手动杀指定目标后仅做只读快照刷新，避免顺带触发 auto_reap 误杀其他孤儿
+	g.ScanOnly(context.Background(), true)
+	g.NotifyLifecycleEvent("manual_kill")
 	return res
 }
 
@@ -1442,7 +1473,9 @@ func (g *OrphanGuard) killSingleOrphanTree(tree OrphanProcessTree, force bool, g
 		for _, tk := range targets {
 			if verifyProcKey(tk, g.snapEngine.pageSize) {
 				_ = syscall.Kill(tk.PID, syscall.SIGCONT)
-				_ = syscall.Kill(tk.PID, syscall.SIGTERM)
+				if err := syscall.Kill(tk.PID, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
+					slog.Warn("orphan SIGTERM failed", "pid", tk.PID, "error", err)
+				}
 			}
 		}
 		deadline := time.Now().Add(graceTimeout)
@@ -1493,10 +1526,26 @@ func (g *OrphanGuard) killSingleOrphanTree(tree OrphanProcessTree, force bool, g
 	}
 	expandChildren(tree.PID, 0)
 
+	var killErrs []string
+	var failedKeys []ProcKey
 	for _, tk := range expanded {
 		if verifyProcKey(tk, g.snapEngine.pageSize) {
-			_ = syscall.Kill(tk.PID, syscall.SIGKILL)
+			if err := syscall.Kill(tk.PID, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+				killErrs = append(killErrs, fmt.Sprintf("pid %d: %v", tk.PID, err))
+				failedKeys = append(failedKeys, tk)
+			}
 		}
+	}
+	if len(failedKeys) > 0 {
+		// A14-03 修复：强杀失败时经 verifyProcKey 校验后补发 SIGCONT 解冻，避免遗留 SIGSTOP 停止态
+		for _, tk := range failedKeys {
+			if verifyProcKey(tk, g.snapEngine.pageSize) {
+				if err := syscall.Kill(tk.PID, syscall.SIGCONT); err != nil && err != syscall.ESRCH {
+					slog.Warn("orphan SIGCONT rollback failed", "pid", tk.PID, "error", err)
+				}
+			}
+		}
+		return fmt.Errorf("SIGKILL failed for orphan tree %d: %s", tree.PID, strings.Join(killErrs, "; "))
 	}
 	return nil
 }

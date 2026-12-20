@@ -4,6 +4,7 @@
 /** 扩展摘要（GET /api/extensions 返回数组元素） */
 export interface ExtSummary {
   name: string
+  service?: string
   last_run_at?: string
   last_status?: string
 }
@@ -22,4 +23,5 @@ export interface RunResult {
   finished_at: string
   trigger_type: string
   service_name: string
+  retry_attempt?: number
 }

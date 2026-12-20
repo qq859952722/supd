@@ -61,17 +61,17 @@ settings:
 	if cfg.Defaults.Restart.Policy != "always" {
 		t.Errorf("Restart.Policy = %q, want always", cfg.Defaults.Restart.Policy)
 	}
-	if cfg.Defaults.Restart.BackoffMs != 1000 {
-		t.Errorf("Restart.BackoffMs = %d, want 1000", cfg.Defaults.Restart.BackoffMs)
+	if cfg.Defaults.Restart.BackoffMs == nil || *cfg.Defaults.Restart.BackoffMs != 1000 {
+		t.Errorf("Restart.BackoffMs = %v, want 1000", cfg.Defaults.Restart.BackoffMs)
 	}
-	if cfg.Defaults.Restart.MaxBackoffMs != 30000 {
-		t.Errorf("Restart.MaxBackoffMs = %d, want 30000", cfg.Defaults.Restart.MaxBackoffMs)
+	if cfg.Defaults.Restart.MaxBackoffMs == nil || *cfg.Defaults.Restart.MaxBackoffMs != 30000 {
+		t.Errorf("Restart.MaxBackoffMs = %v, want 30000", cfg.Defaults.Restart.MaxBackoffMs)
 	}
-	if cfg.Defaults.Restart.Multiplier != 2 {
-		t.Errorf("Restart.Multiplier = %d, want 2", cfg.Defaults.Restart.Multiplier)
+	if cfg.Defaults.Restart.Multiplier == nil || *cfg.Defaults.Restart.Multiplier != 2 {
+		t.Errorf("Restart.Multiplier = %v, want 2", cfg.Defaults.Restart.Multiplier)
 	}
-	if cfg.Defaults.Restart.ResetAfterSeconds != 300 {
-		t.Errorf("Restart.ResetAfterSeconds = %d, want 300", cfg.Defaults.Restart.ResetAfterSeconds)
+	if cfg.Defaults.Restart.ResetAfterSeconds == nil || *cfg.Defaults.Restart.ResetAfterSeconds != 300 {
+		t.Errorf("Restart.ResetAfterSeconds = %v, want 300", cfg.Defaults.Restart.ResetAfterSeconds)
 	}
 }
 
@@ -138,8 +138,8 @@ defaults:
 	if cfg.Defaults.Restart.Policy != "on-failure" {
 		t.Errorf("Restart.Policy = %q, want on-failure", cfg.Defaults.Restart.Policy)
 	}
-	if cfg.Defaults.Restart.MaxRetries != 5 {
-		t.Errorf("Restart.MaxRetries = %d, want 5", cfg.Defaults.Restart.MaxRetries)
+	if cfg.Defaults.Restart.MaxRetries == nil || *cfg.Defaults.Restart.MaxRetries != 5 {
+		t.Errorf("Restart.MaxRetries = %v, want 5", cfg.Defaults.Restart.MaxRetries)
 	}
 }
 

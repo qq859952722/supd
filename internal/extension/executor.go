@@ -642,13 +642,23 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 			case <-time.After(5 * time.Second):
 				// 5s 后仍未退出 → SIGKILL 强杀 → killed
 				slog.Warn("process did not exit 5s after SIGTERM, sending SIGKILL", "extension", meta.Name, "run_id", ec.runID)
-				// C-05-001: 记录 KillProcessGroup 错误，与 timeout.go 保持一致
+				// C-05-001 / WP2-EX-04: 强杀进程组并按主 PID 兜底（防 setsid 逃逸），等待加 5s 有界超时防 D 状态挂死
 				if err := process.KillProcessGroup(); err != nil {
 					slog.Warn("failed to send SIGKILL after context cancel", "extension", meta.Name, "run_id", ec.runID, "error", err)
 				}
-				wr = <-waitCh
+				if pid := process.PID(); pid > 0 {
+					if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+						slog.Warn("fallback PID SIGKILL after context cancel failed", "pid", pid, "error", err)
+					}
+				}
+				select {
+				case wr = <-waitCh:
+					result.ExitCode = wr.exitCode
+				case <-time.After(5 * time.Second):
+					slog.Error("process still did not exit 5s after SIGKILL, detaching waiter", "extension", meta.Name, "run_id", ec.runID, "pid", process.PID())
+					result.ExitCode = -1
+				}
 				result.State = TaskKilled
-				result.ExitCode = wr.exitCode
 			}
 		}
 	case wr = <-waitCh:

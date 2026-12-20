@@ -29,6 +29,7 @@ import { useTaskToast } from '@/components/ui/TaskToast'
 import { EnvParamsDrawer } from '@/components/EnvParamsDrawer'
 import { useHTTPProbe, type ProbedPortInfo } from '@/lib/http-probe'
 import { getErrorMessage } from '@/lib/error-utils'
+import { stateVariantMap, formatUptime } from '@/lib/service-utils'
 import {
   ArrowLeft,
   Play,
@@ -207,26 +208,6 @@ interface ExtRunHistory {
   trigger_type?: string
 }
 
-const stateVariantMap: Record<ServiceState, 'default' | 'info' | 'success' | 'warning' | 'danger' | 'secondary'> = {
-  pending: 'secondary',
-  starting: 'info',
-  up: 'success',
-  ready: 'success',
-  stopping: 'warning',
-  down: 'secondary',
-  failed: 'danger',
-}
-
-function formatUptime(seconds?: number): string {
-  if (seconds == null || seconds <= 0 || isNaN(seconds)) return '-'
-  const d = Math.floor(seconds / 86400)
-  const h = Math.floor((seconds % 86400) / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  if (d > 0) return `${d}天${h}时${m}分`
-  if (h > 0) return `${h}时${m}分`
-  return `${m}分`
-}
-
 function formatMB(mb: number): string {
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`
   return `${mb.toFixed(1)} MB`
@@ -274,14 +255,14 @@ export function ServiceDetail() {
   // E-01-002 修复：区分加载态与错误态，避免404时永远显示 skeleton
   const { data: service, isLoading, isError } = useQuery({
     queryKey: ['service-detail', serviceName],
-    queryFn: () => apiGet<ServiceDetailData>(`/api/services/${encodeURIComponent(serviceName)}`),
+    queryFn: () => apiGet<ServiceDetailData>(`/api/services/${encodeURIComponent(serviceName)}`, undefined, true),
     refetchInterval: 2_000, // REQ-2.9.11: 短轮询 2s
   })
 
   // REQ-I-006: 服务资源占用（CPU/内存/目录空间/磁盘分区，停止状态也展示目录空间）
   const { data: resources } = useQuery({
     queryKey: ['service-resources', serviceName],
-    queryFn: () => apiGet<ServiceResourceInfo>(`/api/services/${encodeURIComponent(serviceName)}/resources`),
+    queryFn: () => apiGet<ServiceResourceInfo>(`/api/services/${encodeURIComponent(serviceName)}/resources`, undefined, true),
     refetchInterval: service?.pid ? 5_000 : 30_000,
     enabled: !!serviceName,
   })
@@ -537,7 +518,15 @@ export function ServiceDetail() {
   const handleSaveExtension = () => {
     if (!extForm) return
     if (!extForm.name.trim()) { toast.error('扩展名称不能为空'); return }
+    const base: Record<string, unknown> = editingExtName && extFormOriginal ? { ...extFormOriginal } : {}
+    // 清理旧的互斥身份字段，避免切换模式后同时残留 run_as 与 run_as_uid
+    delete base.run_as
+    delete base.run_as_uid
+    delete base.run_as_gid
+    delete base.run_as_groups
+
     const meta: Record<string, unknown> = {
+      ...base,
       name: extForm.name,
       version: extForm.version,
       description: extForm.description,
@@ -558,12 +547,9 @@ export function ServiceDetail() {
       if (extForm.run_as) meta.run_as = extForm.run_as
     }
     if (editingExtName && extFormOriginal) {
-      // 编辑模式：以原有配置为基础，仅更新表单编辑的字段
-      // 保留原有的 triggers/actions/ui/enabled 等配置不被覆盖
-      meta.triggers = extFormOriginal.triggers ?? { on_demand: extForm.triggers_on_demand }
-      if (extFormOriginal.actions) meta.actions = extFormOriginal.actions
-      if (extFormOriginal.ui) meta.ui = extFormOriginal.ui
-      if (extFormOriginal.enabled !== undefined) meta.enabled = extFormOriginal.enabled
+      // 编辑模式：完整保留原有未建模字段（如 system/mounts/retry/readonly_host_system/triggers/actions/ui 等）
+      const prevTriggers = (extFormOriginal.triggers as Record<string, unknown> | undefined) ?? {}
+      meta.triggers = { ...prevTriggers, on_demand: extForm.triggers_on_demand }
       updateExtMutation.mutate({ extName: editingExtName, meta })
     } else {
       // 创建模式：只设置 on_demand 触发器
@@ -596,9 +582,9 @@ export function ServiceDetail() {
     return parseServiceYaml(configContent)
   }, [configContent])
 
-  // 可视化表单提交：序列化为 YAML 后保存
+  // 可视化表单提交：无损合并原始 YAML 后保存
   const handleVisualSave = (config: ServiceConfig) => {
-    const yaml = serializeServiceConfig(config)
+    const yaml = serializeServiceConfig(config, configContent)
     setConfigContent(yaml)
     saveConfigMutation.mutate(yaml)
   }
@@ -631,6 +617,7 @@ export function ServiceDetail() {
       apiGet<ExtRunHistory[]>(
         '/api/extensions/runs',
         { service_name: serviceName, extension_name: extLogExt ?? undefined, limit: 50 },
+        true,
       ),
     enabled: !!extLogExt,
     refetchInterval: (query) => {
@@ -657,6 +644,7 @@ export function ServiceDetail() {
       apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
         `/api/extensions/runs/${encodeURIComponent(extSelectedRunId!)}/logs`,
         { since_pos: 0, wait: 'true' },
+        true,
       ),
     enabled: !!extSelectedRunId,
     refetchInterval: (query) => {
@@ -944,25 +932,25 @@ export function ServiceDetail() {
                       </div>
                       <div>
                         <span className="text-[var(--color-text-tertiary)]">文件描述符：</span>
-                        <span className={`font-medium ${resources.nofile_limit && resources.fd_count / resources.nofile_limit > 0.8 ? 'text-amber-500' : 'text-[var(--color-text-primary)]'}`}>
+                        <span className={`font-medium ${resources.nofile_limit && resources.fd_count / resources.nofile_limit > 0.8 ? 'text-[var(--color-text-warning)]' : 'text-[var(--color-text-primary)]'}`}>
                           {resources.fd_count}{resources.nofile_limit ? ` / ${resources.nofile_limit}` : ''}
                         </span>
                       </div>
                       {(resources.zombie_count ?? 0) > 0 && (
-                        <div className="text-amber-500">僵尸进程：{resources.zombie_count}</div>
+                        <div className="text-[var(--color-text-warning)]">僵尸进程：{resources.zombie_count}</div>
                       )}
                       {(resources.escaped_orphan_count ?? 0) > 0 && (
                         <button
                           type="button"
                           onClick={() => setActiveTab('process')}
-                          className="text-amber-500 hover:underline"
+                          className="text-[var(--color-text-warning)] hover:underline"
                         >
                           脱离进程组孤儿：{resources.escaped_orphan_count}
                         </button>
                       )}
                     </div>
                     {(resources.deleted_open_mb ?? 0) > 0 && (
-                      <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-300">
+                      <div className="rounded-md border border-[var(--color-border-warning)] bg-[var(--color-surface-warning)] px-3 py-2 text-xs text-[var(--color-text-warning)]">
                         ⚠ 检测到进程持有已删除但未释放的文件句柄 <strong>{formatMB(resources.deleted_open_mb!)}</strong>，重启服务可立即释放磁盘空间。
                       </div>
                     )}
@@ -992,7 +980,7 @@ export function ServiceDetail() {
               <CardContent className="space-y-3">
                 <div className="flex items-baseline justify-between">
                   <div>
-                    <div className={`text-xl font-semibold ${resources?.dir_quota_exceeded ? 'text-red-500' : 'text-[var(--color-text-primary)]'}`}>
+                    <div className={`text-xl font-semibold ${resources?.dir_quota_exceeded ? 'text-[var(--color-text-error)]' : 'text-[var(--color-text-primary)]'}`}>
                       {resources?.dir_last_scanned_at ? formatMB(resources.dir_allocated_mb ?? 0) : '未统计'}
                     </div>
                     <div className="text-xs text-[var(--color-text-tertiary)] mt-0.5">
@@ -1010,7 +998,7 @@ export function ServiceDetail() {
                 {resources?.dir_quota_mb ? (
                   <div className="h-1.5 w-full rounded-full bg-[var(--color-surface-tertiary)] overflow-hidden">
                     <div
-                      className={`h-full rounded-full ${resources.dir_quota_exceeded ? 'bg-red-500' : 'bg-[var(--color-brand-primary)]'}`}
+                      className={`h-full rounded-full ${resources.dir_quota_exceeded ? 'bg-[var(--color-text-error)]' : 'bg-[var(--color-brand-primary)]'}`}
                       style={{ width: `${Math.min(((resources.dir_allocated_mb ?? 0) / resources.dir_quota_mb) * 100, 100)}%` }}
                     />
                   </div>
@@ -1793,15 +1781,35 @@ export function ServiceDetail() {
                     <label className="text-xs text-[var(--color-text-tertiary)]">并发策略</label>
                     <Select
                       className="mt-1 w-full"
-                      value={extForm?.concurrency ?? 'replace'}
-                      onChange={(e) => setExtForm(f => f ? { ...f, concurrency: e.target.value } : f)}
+                      value={extForm?.concurrency?.startsWith('debounce:') ? 'debounce' : (extForm?.concurrency ?? 'replace')}
+                      onChange={(e) => {
+                        const v = e.target.value
+                        setExtForm(f => f ? { ...f, concurrency: v === 'debounce' ? 'debounce:5s' : v } : f)
+                      }}
                       options={[
                         { value: 'replace', label: 'replace — 替换(新任务终止旧任务)' },
                         { value: 'serialize', label: 'serialize — 串行排队' },
                         { value: 'parallel', label: 'parallel — 并行执行' },
-                        { value: 'debounce:Ns', label: 'debounce:Ns — 防抖' },
+                        { value: 'debounce', label: 'debounce — 防抖（自定义秒数）' },
                       ]}
                     />
+                    {extForm?.concurrency?.startsWith('debounce:') && (
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <span className="text-xs text-[var(--color-text-tertiary)]">防抖秒数</span>
+                        <Input
+                          type="number"
+                          min={1}
+                          max={3600}
+                          value={parseInt(extForm.concurrency.replace(/^debounce:|s$/g, ''), 10) || 5}
+                          onChange={(e) => {
+                            const sec = Math.max(1, Number(e.target.value) || 5)
+                            setExtForm(f => f ? { ...f, concurrency: `debounce:${sec}s` } : f)
+                          }}
+                          className="h-7 w-24 text-xs"
+                        />
+                        <span className="text-xs text-[var(--color-text-tertiary)]">秒</span>
+                      </div>
+                    )}
                   </div>
                 </div>
 

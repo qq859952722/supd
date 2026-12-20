@@ -15,7 +15,6 @@
 package notification
 
 import (
-	"context"
 	"log/slog"
 	"sync"
 	"time"
@@ -68,20 +67,13 @@ func (r *NotifyRouter) TryEnqueue(pn PendingNotification) bool {
 }
 
 // routeOperation 情形 a：操作 Run 的通知写入其 operation Topic（未关闭时）。
-// 已关闭/已删除/不存在 → 不落库，warning 限频日志。
+// A-10-01 修复：将 Topic 存在与未关闭校验并入单写者事务闭包，完全不阻塞 stdout 读取协程。
 func (r *NotifyRouter) routeOperation(pn PendingNotification) bool {
-	topic, err := r.store.GetOperationTopic(context.Background(), pn.ExecutionID)
-	if err != nil {
-		// 查询失败：丢弃并记录，不影响 Run 状态。
-		slog.Warn("get operation topic for notify routing failed",
-			"execution_id", pn.ExecutionID, "error", err)
-		return true
-	}
-	if topic == nil || topic.ClosedAt != nil {
-		r.warnLate(pn.ExecutionID)
-		return true
-	}
-	return r.store.TryAppendNotification(toInput(topic.ID, SrcTypeExtension, pn))
+	return r.store.TryAppendToOperationTopic(
+		pn.ExecutionID,
+		toInput("", SrcTypeExtension, pn),
+		func() { r.warnLate(pn.ExecutionID) },
+	)
 }
 
 // appendDefault 情形 d：写入默认 Topic（不存在则在 writer 事务内创建）。非阻塞。

@@ -27,6 +27,10 @@ func (p *FileLogProvider) GetServiceLogs(serviceName string, sincePos int64) ([]
 	}
 	defer f.Close()
 
+	// D-04-1 修复：若日志轮转或截断导致 sincePos 超过当前文件大小，自动复位从头读取
+	if info, statErr := f.Stat(); statErr == nil && sincePos > info.Size() {
+		sincePos = 0
+	}
 	if sincePos > 0 {
 		if _, err := f.Seek(sincePos, io.SeekStart); err != nil {
 			return nil, sincePos, err

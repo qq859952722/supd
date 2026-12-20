@@ -14,26 +14,7 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useHTTPProbe, sortAndLimitPorts, type ProbedPortInfo } from '@/lib/http-probe'
 import { useServiceActions } from '@/hooks/useServiceActions'
-
-const stateVariantMap: Record<ServiceState, 'default' | 'info' | 'success' | 'warning' | 'danger' | 'secondary'> = {
-  pending: 'secondary',
-  starting: 'info',
-  up: 'success',
-  ready: 'success',
-  stopping: 'warning',
-  down: 'secondary',
-  failed: 'danger',
-}
-
-function formatUptime(seconds?: number): string {
-  if (seconds == null || seconds <= 0 || isNaN(seconds)) return '-'
-  const d = Math.floor(seconds / 86400)
-  const h = Math.floor((seconds % 86400) / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  if (d > 0) return `${d}天${h}时`
-  if (h > 0) return `${h}时${m}分`
-  return `${m}分`
-}
+import { stateVariantMap, formatUptime } from '@/lib/service-utils'
 
 export interface ServiceTableItem {
   name: string
@@ -127,7 +108,7 @@ function ServiceHistoryDialog({ serviceName, onClose }: { serviceName: string; o
       started_at: string
       finished_at: string
       trigger_type: string
-    }>>('/api/extensions/runs', { service_name: serviceName, limit: 50 }),
+    }>>('/api/extensions/runs', { service_name: serviceName, limit: 50 }, true),
     enabled: !!serviceName,
     refetchInterval: (query) => {
       const runs = query.state.data
@@ -145,6 +126,7 @@ function ServiceHistoryDialog({ serviceName, onClose }: { serviceName: string; o
       const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
         `/api/extensions/runs/${encodeURIComponent(selectedRunId!)}/logs`,
         { since_pos: 0, wait: 'true' },
+        true,
       )
       return resp
     },

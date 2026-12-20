@@ -48,7 +48,7 @@ func (s *Server) handleGetOrphans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	forceRefresh := r.URL.Query().Get("refresh") == "true"
-	resp := s.orphanGuard.GetOverview(forceRefresh)
+	resp := s.orphanGuard.GetOverviewContext(r.Context(), forceRefresh)
 	respondJSON(w, http.StatusOK, resp)
 }
 

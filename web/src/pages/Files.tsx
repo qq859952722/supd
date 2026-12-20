@@ -85,8 +85,8 @@ export default function FilesPage() {
           content: res.content,
         })
       })
-      .catch(() => {
-        // silent — 错误由 api-client 统一处理
+      .catch((err: unknown) => {
+        toast.error(getErrorMessage(err, `打开文件失败：${path}`))
       })
   }
 

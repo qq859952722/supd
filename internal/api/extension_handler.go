@@ -214,9 +214,13 @@ func (s *Server) handleCreateExtension(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
 		return
 	}
+	if err := config.ValidateExtensionForScope(&meta, false); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+		return
+	}
 
 	if err := s.extProvider.CreateExtension(&meta, ""); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -240,6 +244,7 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
 	var meta config.ExtensionMeta
 	if err := decodeJSONBody(r, &meta); err != nil {
@@ -247,9 +252,25 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// E-EX-01 防护：未指定 ?service= 时禁止经全局端点误改服务级扩展
+	if serviceQuery == "" {
+		if existing, ok := s.extProvider.GetExtension(name); ok && existing.Service != "" {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension %s belongs to service %s; specify ?service=%s or use /api/services/%s/extensions/%s", name, existing.Service, existing.Service, existing.Service, name))
+			return
+		}
+	}
+
 	// F-01-001: 部分更新检测 — 请求体未提供 name 时，视为部分更新
 	if meta.Name == "" {
-		existing, ok := s.extProvider.GetExtension(name)
+		var (
+			existing *ExtensionInfo
+			ok       bool
+		)
+		if serviceQuery != "" {
+			existing, ok = s.extProvider.GetExtensionForService(serviceQuery, name)
+		} else {
+			existing, ok = s.extProvider.GetExtension(name)
+		}
 		if !ok {
 			respondError(w, errors.ErrExtensionNotFound, "extension not found")
 			return
@@ -272,10 +293,14 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 			respondError(w, errors.ErrServiceConfigInvalid, err.Error())
 			return
 		}
+		if err := config.ValidateExtensionForScope(&meta, serviceQuery != ""); err != nil {
+			respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+			return
+		}
 	}
 
-	if err := s.extProvider.UpdateExtension(name, &meta, ""); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+	if err := s.extProvider.UpdateExtension(name, &meta, serviceQuery); err != nil {
+		respondProviderError(w, err)
 		return
 	}
 
@@ -298,8 +323,15 @@ func (s *Server) handleDeleteExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
+	if serviceQuery == "" {
+		if existing, ok := s.extProvider.GetExtension(name); ok && existing.Service != "" {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension %s belongs to service %s; specify ?service=%s", name, existing.Service, existing.Service))
+			return
+		}
+	}
 
-	if err := s.extProvider.DeleteExtension(name, ""); err != nil {
+	if err := s.extProvider.DeleteExtension(name, serviceQuery); err != nil {
 		// N-03-DELETE-404 修复：provider 返回 ErrExtensionNotFound 时映射为 404
 		respondProviderError(w, err)
 		return
@@ -316,6 +348,13 @@ func (s *Server) handleSaveExtensionEnv(w http.ResponseWriter, r *http.Request) 
 	}
 
 	name := chi.URLParam(r, "name")
+	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
+	if serviceQuery == "" {
+		if existing, ok := s.extProvider.GetExtension(name); ok && existing.Service != "" {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension %s belongs to service %s; specify ?service=%s", name, existing.Service, existing.Service))
+			return
+		}
+	}
 
 	var envFile config.EnvFile
 	if err := decodeJSONBody(r, &envFile); err != nil {
@@ -326,8 +365,8 @@ func (s *Server) handleSaveExtensionEnv(w http.ResponseWriter, r *http.Request) 
 		envFile.Env = make(map[string]config.EnvVar)
 	}
 
-	if err := s.extProvider.SaveExtensionEnv(name, &envFile, ""); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+	if err := s.extProvider.SaveExtensionEnv(name, &envFile, serviceQuery); err != nil {
+		respondProviderError(w, err)
 		return
 	}
 
@@ -342,11 +381,22 @@ func (s *Server) handleRunExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
-	// N-03-001 修复：原实现直接调用 RunExtension，若扩展不存在会返回 fmt.Errorf("extension %s not found")，
-	// handler 统一包装为 ErrExtensionFailed（HTTP 200），导致客户端看到 200 OK 但实际是 404 场景。
-	// 修复：先调用 GetExtension 校验存在性，不存在则返回 404 EXTENSION_NOT_FOUND。
-	info, ok := s.extProvider.GetExtension(name)
+	// N-03-001 / E-EX-01 修复：先校验存在性与作用域，防止全局端点误触发服务级扩展
+	var (
+		info *ExtensionInfo
+		ok   bool
+	)
+	if serviceQuery != "" {
+		info, ok = s.extProvider.GetExtensionForService(serviceQuery, name)
+	} else {
+		info, ok = s.extProvider.GetExtension(name)
+		if ok && info.Service != "" {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension %s belongs to service %s; specify ?service=%s or use /api/services/%s/extensions/%s/run", name, info.Service, info.Service, info.Service, name))
+			return
+		}
+	}
 	if !ok {
 		respondError(w, errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 		return
@@ -388,7 +438,7 @@ func (s *Server) handleRunExtension(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result, err := s.extProvider.RunExtension(r.Context(), name, req.Action, "", req.DryRun, req.Env)
+	result, err := s.extProvider.RunExtension(r.Context(), name, req.Action, serviceQuery, req.DryRun, req.Env)
 	if err != nil {
 		respondError(w, errors.ErrExtensionFailed, err.Error())
 		return
@@ -405,10 +455,11 @@ func (s *Server) handleGetExtensionStatus(w http.ResponseWriter, r *http.Request
 	}
 
 	name := chi.URLParam(r, "name")
+	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
-	status, err := s.extProvider.GetExtensionStatus(name, "")
+	status, err := s.extProvider.GetExtensionStatus(name, serviceQuery)
 	if err != nil {
-		respondError(w, errors.ErrExtensionNotFound, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -424,8 +475,17 @@ func (s *Server) handleExportExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
-	info, ok := s.extProvider.GetExtension(name)
+	var (
+		info *ExtensionInfo
+		ok   bool
+	)
+	if serviceQuery != "" {
+		info, ok = s.extProvider.GetExtensionForService(serviceQuery, name)
+	} else {
+		info, ok = s.extProvider.GetExtension(name)
+	}
 	if !ok {
 		respondError(w, errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 		return
@@ -503,7 +563,12 @@ func (s *Server) handleImportExtension(w http.ResponseWriter, r *http.Request) {
 	maxSize := int64(MaxUploadSize)
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
 	if err := r.ParseMultipartForm(maxSize); err != nil {
-		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("upload too large or invalid: %v", err))
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
+		} else {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
+		}
 		return
 	}
 
@@ -570,7 +635,12 @@ func (s *Server) handleImportExtensionConfirm(w http.ResponseWriter, r *http.Req
 	maxSize := int64(MaxUploadSize)
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
 	if err := r.ParseMultipartForm(maxSize); err != nil {
-		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("upload too large or invalid: %v", err))
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
+		} else {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
+		}
 		return
 	}
 
@@ -796,9 +866,13 @@ func (s *Server) handleCreateServiceExtension(w http.ResponseWriter, r *http.Req
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
 		return
 	}
+	if err := config.ValidateExtensionForScope(&meta, true); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+		return
+	}
 
 	if err := s.extProvider.CreateExtension(&meta, svcName); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -833,9 +907,13 @@ func (s *Server) handleUpdateServiceExtension(w http.ResponseWriter, r *http.Req
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
 		return
 	}
+	if err := config.ValidateExtensionForScope(&meta, true); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+		return
+	}
 
 	if err := s.extProvider.UpdateExtension(extName, &meta, svcName); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -888,7 +966,7 @@ func (s *Server) handleSaveServiceExtensionEnv(w http.ResponseWriter, r *http.Re
 	}
 
 	if err := s.extProvider.SaveExtensionEnv(extName, &envFile, svcName); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 

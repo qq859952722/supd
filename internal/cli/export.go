@@ -55,9 +55,12 @@ func runExport(cmd *cobra.Command, args []string) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return fmt.Errorf("supd 未运行")
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("导出 %s 失败: %s", name, string(body))
+		return fmt.Errorf("导出 %s 失败: %w", name, parseAPIError(resp.StatusCode, body))
 	}
 
 	// 确保输出目录存在

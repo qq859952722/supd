@@ -253,6 +253,25 @@ func (p *Process) KillProcessGroup() error {
 	return nil
 }
 
+// DrainProcessPipes 在 ServiceLogger 创建失败时启动轻量排水协程排空 stdout/stderr，
+// 防止子进程写满 64KB 管道缓冲区永久阻塞，且在管道 EOF 后显式关闭读端防 fd 泄漏（C-04-3）。
+func DrainProcessPipes(proc *Process) {
+	if proc == nil {
+		return
+	}
+	drain := func(r io.ReadCloser) {
+		if r == nil {
+			return
+		}
+		go func() {
+			defer r.Close()
+			_, _ = io.Copy(io.Discard, r)
+		}()
+	}
+	drain(proc.StdoutPipe())
+	drain(proc.StderrPipe())
+}
+
 // PID 返回进程ID
 func (p *Process) PID() int {
 	return p.pid

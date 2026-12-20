@@ -193,7 +193,7 @@ func TestConcurrencySerialize_QueuesAndRunsAfterFirst(t *testing.T) {
 	}
 }
 
-func TestConcurrencySerialize_SecondPendingCancelsFirst(t *testing.T) {
+func TestConcurrencySerialize_FIFOQueuePreservesAllPending(t *testing.T) {
 	tracker := NewActionTracker(PolicySerialize, 0)
 
 	var task1Started sync.WaitGroup

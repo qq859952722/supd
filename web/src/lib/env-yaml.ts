@@ -102,6 +102,20 @@ export function parseEnvYaml(yaml: string): EnvEntry[] {
   return entries
 }
 
+// 校验环境变量条目：检查重复 key（E-03-04），忽略空 key 行（空 key 保存时过滤）
+export function validateEnvEntries(entries: Pick<EnvEntry, 'key'>[]): string | null {
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    const k = entry.key.trim()
+    if (!k) continue
+    if (seen.has(k)) {
+      return `存在重复的环境变量键名：${k}`
+    }
+    seen.add(k)
+  }
+  return null
+}
+
 // 序列化条目列表为 env.yaml 文本
 export function serializeEnvYaml(entries: EnvEntry[]): string {
   if (entries.length === 0) return 'env: {}\n'

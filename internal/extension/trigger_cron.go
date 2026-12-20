@@ -155,6 +155,8 @@ func (ct *CronTrigger) executeRetry(ctx context.Context, serviceName, extName, a
 	tc := TriggerContext{
 		EventType:                 "on_schedule",
 		TriggerSource:             "schedule", // A-04-003 修复：使用规格枚举值，不使用 "schedule_retry"
+		TriggerUser:               "schedule",
+		TriggeredAt:               time.Now(),
 		ActionID:                  resolvedActionID,
 		ServiceName:               svcName,
 		ServiceDir:                serviceDir,
@@ -184,6 +186,7 @@ func (ct *CronTrigger) executeRetry(ctx context.Context, serviceName, extName, a
 
 	// 记录重试结果到 TaskManager（与 jobFunc 一致，使前端可见重试历史）
 	if result != nil {
+		result.RetryAttempt = attempt
 		ct.scheduler.mu.Lock()
 		taskMgr := ct.scheduler.taskMgr
 		ct.scheduler.mu.Unlock()

@@ -3,14 +3,16 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 
 	"github.com/spf13/cobra"
 )
 
 // REQ-F-039: ext 子命令组 — 扩展操作
 var (
-	extAction string
-	extEnv    []string
+	extAction  string
+	extEnv     []string
+	extService string
 )
 
 var extCmd = &cobra.Command{
@@ -48,6 +50,7 @@ var extStatusCmd = &cobra.Command{
 }
 
 func init() {
+	extCmd.PersistentFlags().StringVarP(&extService, "service", "s", "", "目标服务名（操作服务级扩展时指定）")
 	extRunCmd.Flags().StringVar(&extAction, "action", "", "要运行的 action ID (必填)")
 	extRunCmd.Flags().StringArrayVar(&extEnv, "env", nil, "环境变量 KEY=value")
 
@@ -55,6 +58,13 @@ func init() {
 	extCmd.AddCommand(extShowCmd)
 	extCmd.AddCommand(extRunCmd)
 	extCmd.AddCommand(extStatusCmd)
+}
+
+func extServiceQuery() string {
+	if extService == "" {
+		return ""
+	}
+	return "?service=" + url.QueryEscape(extService)
 }
 
 // REQ-F-039: supd ext list
@@ -88,7 +98,7 @@ func runExtShow(cmd *cobra.Command, args []string) error {
 
 	name := args[0]
 	var result map[string]any
-	if err := client.GetJSON("/api/extensions/"+name, &result); err != nil {
+	if err := client.GetJSON("/api/extensions/"+name+extServiceQuery(), &result); err != nil {
 		return fmt.Errorf("查看扩展 %s 失败: %w", name, err)
 	}
 
@@ -124,7 +134,11 @@ func runExtRun(cmd *cobra.Command, args []string) error {
 	}
 
 	var result map[string]any
-	if err := client.PostJSON("/api/extensions/"+name+"/run", body, &result); err != nil {
+	runURL := "/api/extensions/" + name + "/run"
+	if extService != "" {
+		runURL = fmt.Sprintf("/api/services/%s/extensions/%s/run", url.PathEscape(extService), url.PathEscape(name))
+	}
+	if err := client.PostJSON(runURL, body, &result); err != nil {
 		return fmt.Errorf("运行扩展 %s 失败: %w", name, err)
 	}
 
@@ -141,7 +155,7 @@ func runExtStatus(cmd *cobra.Command, args []string) error {
 
 	name := args[0]
 	var result map[string]any
-	if err := client.GetJSON("/api/extensions/"+name+"/status", &result); err != nil {
+	if err := client.GetJSON("/api/extensions/"+name+"/status"+extServiceQuery(), &result); err != nil {
 		return fmt.Errorf("查看扩展 %s 状态失败: %w", name, err)
 	}
 

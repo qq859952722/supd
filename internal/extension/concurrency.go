@@ -482,22 +482,46 @@ func (t *ActionTracker) RunCompleted(runID string, result *RunResult) {
 	}
 }
 
-// CancelRunning 取消指定运行
-// REQ-F-018: 取消运行中的任务
+// CancelRunning 取消指定运行（含 serialize/debounce 排队中的任务，A-04-02）
+// REQ-F-018: 取消运行中或排队中的任务
 // 返回 true 表示找到并取消了对应任务，false 表示未找到
 func (t *ActionTracker) CancelRunning(runID string) bool {
 	t.mu.Lock()
-	info, ok := t.runningRuns[runID]
-	if !ok {
+	if info, ok := t.runningRuns[runID]; ok {
+		info.cancel()
 		t.mu.Unlock()
-		return false
+		<-info.done
+		return true
 	}
-	info.cancel()
-	t.mu.Unlock()
 
-	// 等待任务完成
-	<-info.done
-	return true
+	// A-04-02：检查 serialize 排队队列
+	for i, pending := range t.pendingRuns {
+		if pending.runID == runID {
+			t.pendingRuns = append(t.pendingRuns[:i], t.pendingRuns[i+1:]...)
+			t.mu.Unlock()
+			pending.resultCh <- applyResult{
+				result: &RunResult{RunID: runID, State: TaskCanceled},
+			}
+			return true
+		}
+	}
+
+	// A-04-02：检查 debounce 等待中的任务
+	if t.debouncePending != nil && t.debouncePending.runID == runID {
+		pending := t.debouncePending
+		t.debouncePending = nil
+		if t.debouncer != nil {
+			t.debouncer.Stop()
+		}
+		t.mu.Unlock()
+		pending.resultCh <- applyResult{
+			result: &RunResult{RunID: runID, State: TaskCanceled},
+		}
+		return true
+	}
+
+	t.mu.Unlock()
+	return false
 }
 
 // Stop 停止 tracker，取消 debounce timer 和 pending 任务

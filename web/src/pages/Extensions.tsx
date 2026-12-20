@@ -160,7 +160,7 @@ export default function ExtensionsPage() {
   const { runExtension: runExtensionToast } = useTaskToast()
   const [search, setSearch] = useState('')
   const [createForm, setCreateForm] = useState<CreateFormState>(initialFormState)
-  const [logExt, setLogExt] = useState<string | null>(null)
+  const [logExt, setLogExt] = useState<{ name: string; service?: string } | null>(null)
   // E-09-002: 扩展导入两阶段流程状态
   const [showImportDialog, setShowImportDialog] = useState(false)
   const [importFile, setImportFile] = useState<File | null>(null)
@@ -179,10 +179,10 @@ export default function ExtensionsPage() {
     queryFn: () => apiGet<ExtensionInfo[]>('/api/extensions', { q: search }),
   })
 
-  // 获取服务列表用于服务关联下拉
+  // 获取服务列表用于服务关联下拉（G-03-01：复用 services-list 缓存键 + silent）
   const { data: servicesData } = useQuery({
-    queryKey: ['services-for-ext'],
-    queryFn: () => apiGet<{ services: { name: string }[] }>('/api/services'),
+    queryKey: ['services-list'],
+    queryFn: () => apiGet<{ services: { name: string }[] }>('/api/services', undefined, true),
   })
 
   const extensions = Array.isArray(data) ? data : []
@@ -375,10 +375,9 @@ export default function ExtensionsPage() {
     if (importFileInputRef.current) importFileInputRef.current.value = ''
   }
 
-  // 运行扩展 — 非阻塞浮动通知（不打开独占对话框）
-  // 点击动作按钮后，在右下角显示浮动进度卡片
-  const runExtensionWithLog = (name: string, action?: string) => {
-    runExtensionToast({ extensionName: name, action })
+  // 运行扩展 — 非阻塞浮动通知（E-EX-01 修复：携带 serviceName 确保服务级扩展走服务作用域端点）
+  const runExtensionWithLog = (name: string, action?: string, service?: string) => {
+    runExtensionToast({ extensionName: name, action, serviceName: service })
   }
 
   // 表单操作辅助
@@ -583,7 +582,7 @@ export default function ExtensionsPage() {
                           key={act.id}
                           variant={act.button_style === 'primary' ? 'primary' : act.button_style === 'danger' ? 'danger' : 'default'}
                           size="sm"
-                          onClick={() => runExtensionWithLog(ext.name, act.id)}
+                          onClick={() => runExtensionWithLog(ext.name, act.id, ext.service)}
                           disabled={!ext.enabled || !!(ext.config_errors && ext.config_errors.length)}
                           title={`运行 action: ${act.id}`}
                         >
@@ -595,7 +594,7 @@ export default function ExtensionsPage() {
                       <Button
                         variant="primary"
                         size="sm"
-                        onClick={() => runExtensionWithLog(ext.name)}
+                        onClick={() => runExtensionWithLog(ext.name, undefined, ext.service)}
                         disabled={!ext.enabled || !!(ext.config_errors && ext.config_errors.length)}
                       >
                         <Play className="h-3.5 w-3.5" />
@@ -605,7 +604,7 @@ export default function ExtensionsPage() {
                     <Button
                       variant="default"
                       size="sm"
-                      onClick={() => setLogExt(ext.name)}
+                      onClick={() => setLogExt({ name: ext.name, service: ext.service })}
                       title="查看运行历史与日志"
                     >
                       <FileText className="h-3.5 w-3.5" />
@@ -1096,7 +1095,7 @@ export default function ExtensionsPage() {
 
       {/* 扩展运行日志对话框 — 统一左右分栏 */}
       {logExt && (
-        <ExtensionLogDialog extName={logExt} onClose={() => setLogExt(null)} />
+        <ExtensionLogDialog extName={logExt.name} serviceName={logExt.service} onClose={() => setLogExt(null)} />
       )}
 
       {/* E-09-002: 扩展导入对话框 — 两阶段流程：选择文件→预览→确认 */}
@@ -1204,17 +1203,21 @@ export default function ExtensionsPage() {
   )
 }
 
-// 扩展运行日志对话框 — 统一左右分栏：左侧运行列表 + 右侧日志内容
-function ExtensionLogDialog({ extName, onClose }: { extName: string; onClose: () => void }) {
+// 扩展运行日志对话框 — 统一左右分栏：左侧运行列表 + 右侧日志内容（E-EX-01/E-EX-05/E-02-01 修复）
+function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string; serviceName?: string; onClose: () => void }) {
   const queryClient = useQueryClient()
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
 
   const clearRunsMutation = useMutation({
-    mutationFn: () => apiDelete<{ deleted: number }>(`/api/extensions/runs?extension_name=${encodeURIComponent(extName)}`),
+    mutationFn: () => {
+      const qs = new URLSearchParams({ extension_name: extName })
+      if (serviceName) qs.set('service_name', serviceName)
+      return apiDelete<{ deleted: number }>(`/api/extensions/runs?${qs.toString()}`, true)
+    },
     onSuccess: (res) => {
       toast.success(`已清空 ${res?.deleted ?? 0} 条运行记录`)
       setSelectedRunId(null)
-      queryClient.invalidateQueries({ queryKey: ['ext-runs', extName] })
+      queryClient.invalidateQueries({ queryKey: ['ext-runs', extName, serviceName ?? ''] })
     },
     onError: (err) => {
       toast.error(getErrorMessage(err, '清空运行记录失败'))
@@ -1222,7 +1225,7 @@ function ExtensionLogDialog({ extName, onClose }: { extName: string; onClose: ()
   })
 
   const deleteLogsMutation = useMutation({
-    mutationFn: (runId: string) => apiDelete(`/api/extensions/runs/${encodeURIComponent(runId)}/logs`),
+    mutationFn: (runId: string) => apiDelete(`/api/extensions/runs/${encodeURIComponent(runId)}/logs`, true),
     onSuccess: () => {
       toast.success('已删除此次运行的日志')
       queryClient.invalidateQueries({ queryKey: ['ext-run-logs', currentRunId] })
@@ -1233,7 +1236,7 @@ function ExtensionLogDialog({ extName, onClose }: { extName: string; onClose: ()
   })
 
   const { data: runsData, isLoading } = useQuery({
-    queryKey: ['ext-runs', extName],
+    queryKey: ['ext-runs', extName, serviceName ?? ''],
     queryFn: () => apiGet<Array<{
       run_id: string
       extension_name: string
@@ -1246,7 +1249,7 @@ function ExtensionLogDialog({ extName, onClose }: { extName: string; onClose: ()
       started_at: string
       finished_at: string
       trigger_type: string
-    }>>('/api/extensions/runs', { extension_name: extName, limit: 50 }),
+    }>>('/api/extensions/runs', { extension_name: extName, ...(serviceName ? { service_name: serviceName } : {}), limit: 50 }, true),
     enabled: !!extName,
     refetchInterval: (query) => {
       const runs = query.state.data
@@ -1270,6 +1273,7 @@ function ExtensionLogDialog({ extName, onClose }: { extName: string; onClose: ()
       const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
         `/api/extensions/runs/${encodeURIComponent(currentRunId!)}/logs`,
         { since_pos: 0 },
+        true,
       )
       return resp
     },

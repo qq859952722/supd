@@ -213,7 +213,7 @@ func TestCreateServiceFullConfig(t *testing.T) {
 		DependsOn: []string{},
 		Tags:      []string{"web", "demo"},
 		Readiness:  &ReadinessRequest{Type: "http_check", Port: 8080, URL: "http://localhost:8080/health", ExpectedStatus: 200, IntervalSeconds: 2, TimeoutSeconds: 5},
-		Restart:    &RestartRequest{Policy: "always", MaxRetries: 3, BackoffMs: 500},
+		Restart:    &RestartRequest{Policy: "always", MaxRetries: config.IntPtr(3), BackoffMs: config.IntPtr(500)},
 		Stop:       &StopRequest{GraceSeconds: 10, TimeoutSeconds: 30},
 		Logging:    &LoggingRequest{Enabled: &logEnabled, MaxSizeMB: 10, MaxFiles: 3},
 		Signals:    &SignalsRequest{Reload: "HUP", RotateLogs: "USR1"},

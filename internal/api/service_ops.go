@@ -263,7 +263,16 @@ func parseSignal(name string) (syscall.Signal, error) {
 	sig, ok := signalMap[name]
 	if !ok {
 		if n, err := strconv.Atoi(name); err == nil {
-			return syscall.Signal(n), nil
+			// W3-EX-01 修复：数字信号限制 1..64 且禁止保留/冻结信号（STOP/KILL/TSTP/CONT/CHLD 等）
+			if n < 1 || n > 64 {
+				return 0, fmt.Errorf("signal number out of range (1..64): %d", n)
+			}
+			s := syscall.Signal(n)
+			switch s {
+			case syscall.SIGKILL, syscall.SIGSTOP, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGCONT, syscall.SIGCHLD:
+				return 0, fmt.Errorf("reserved signal not allowed: %d", n)
+			}
+			return s, nil
 		}
 		return 0, fmt.Errorf("unknown signal: %s", name)
 	}

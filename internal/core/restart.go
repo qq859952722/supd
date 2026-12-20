@@ -35,6 +35,9 @@ type RestartEngine struct {
 
 // NewRestartEngine 创建重启策略引擎
 func NewRestartEngine(policy RestartPolicy, backoffMs, maxBackoffMs, multiplier, maxRetries, resetAfterSeconds int) *RestartEngine {
+	if multiplier < 1 {
+		multiplier = 2
+	}
 	return &RestartEngine{
 		policy:            policy,
 		backoffMs:         backoffMs,
@@ -46,7 +49,8 @@ func NewRestartEngine(policy RestartPolicy, backoffMs, maxBackoffMs, multiplier,
 }
 
 // ShouldRestart 判断是否应该重启
-// REQ-F-008: on-failure触发条件：退出码非0，或被信号杀死（非SIGTERM/SIGINT的手动停止）
+// REQ-F-008 / A-01-2 裁决：手动停止由 StateStopping 门控（supervisor.go 提前返回），
+// 到达此处时 on-failure 对任意非零退出或外部信号（含外部 SIGTERM/SIGINT）均触发重启。
 func (e *RestartEngine) ShouldRestart(exitCode int, signaled bool, sig syscall.Signal) bool {
 	e.mu.Lock()
 	policy := e.policy
@@ -56,13 +60,7 @@ func (e *RestartEngine) ShouldRestart(exitCode int, signaled bool, sig syscall.S
 	case RestartAlways:
 		return true
 	case RestartOnFailure:
-		if exitCode != 0 {
-			return true
-		}
-		if signaled && sig != syscall.SIGTERM && sig != syscall.SIGINT {
-			return true
-		}
-		return false
+		return exitCode != 0 || signaled
 	case RestartNever:
 		return false
 	default:

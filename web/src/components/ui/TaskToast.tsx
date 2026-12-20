@@ -212,7 +212,7 @@ function TaskToastCard({
   // running 状态时轮询特定 run_id 获取进度
   const { data: runData } = useQuery({
     queryKey: ['task-run', runId],
-    queryFn: () => apiGet<any>(`/api/extensions/runs/${runId}`),
+    queryFn: () => apiGet<any>(`/api/extensions/runs/${runId}`, undefined, true),
     enabled: status === 'running' && !!runId,
     refetchInterval: (query) => {
       const data = query.state.data

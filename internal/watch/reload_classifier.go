@@ -548,6 +548,16 @@ func readinessEqual(a, b *config.ReadinessConfig) bool {
 		a.TimeoutSeconds == b.TimeoutSeconds
 }
 
+func intPtrEqual(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
 // restartEqual 比较两个 RestartConfig 是否相等
 func restartEqual(a, b *config.RestartConfig) bool {
 	if a == nil && b == nil {
@@ -557,11 +567,11 @@ func restartEqual(a, b *config.RestartConfig) bool {
 		return false
 	}
 	return a.Policy == b.Policy &&
-		a.BackoffMs == b.BackoffMs &&
-		a.MaxBackoffMs == b.MaxBackoffMs &&
-		a.Multiplier == b.Multiplier &&
-		a.MaxRetries == b.MaxRetries &&
-		a.ResetAfterSeconds == b.ResetAfterSeconds
+		intPtrEqual(a.BackoffMs, b.BackoffMs) &&
+		intPtrEqual(a.MaxBackoffMs, b.MaxBackoffMs) &&
+		intPtrEqual(a.Multiplier, b.Multiplier) &&
+		intPtrEqual(a.MaxRetries, b.MaxRetries) &&
+		intPtrEqual(a.ResetAfterSeconds, b.ResetAfterSeconds)
 }
 
 // loggingEqual 比较两个 LoggingConfig 是否相等

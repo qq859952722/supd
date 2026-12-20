@@ -27,9 +27,10 @@ test:
 vet:
 	go vet ./...
 
-## Lint（需要 golangci-lint）
+## Lint（go vet + 可选 staticcheck）
 lint:
-	golangci-lint run ./...
+	go vet ./...
+	@if command -v staticcheck >/dev/null 2>&1; then staticcheck ./...; else echo "staticcheck 未安装，已跳过"; fi
 
 ## 前端构建
 web:

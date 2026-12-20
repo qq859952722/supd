@@ -133,24 +133,24 @@ func SetDefaults(cfg *Config) {
 		cfg.ExtensionDirs = []string{"extensions/"}
 	}
 
-	// 默认重启策略
+	// 默认重启策略（nil 才填默认值，保留显式 0 覆盖语义，A-02-1）
 	d := &cfg.Defaults.Restart
 	if d.Policy == "" {
 		d.Policy = "always"
 	}
-	if d.BackoffMs == 0 {
-		d.BackoffMs = 1000
+	if d.BackoffMs == nil {
+		d.BackoffMs = IntPtr(1000)
 	}
-	if d.MaxBackoffMs == 0 {
-		d.MaxBackoffMs = 30000
+	if d.MaxBackoffMs == nil {
+		d.MaxBackoffMs = IntPtr(30000)
 	}
-	if d.Multiplier == 0 {
-		d.Multiplier = 2
+	if d.Multiplier == nil {
+		d.Multiplier = IntPtr(2)
 	}
-	if d.MaxRetries == 0 {
-		d.MaxRetries = 0 // 0 = 不限制
+	if d.MaxRetries == nil {
+		d.MaxRetries = IntPtr(0) // 0 = 不限制
 	}
-	if d.ResetAfterSeconds == 0 {
-		d.ResetAfterSeconds = 300
+	if d.ResetAfterSeconds == nil {
+		d.ResetAfterSeconds = IntPtr(300)
 	}
 }

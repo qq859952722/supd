@@ -384,6 +384,7 @@ func (r *OperationRunner) submitOne(ctx context.Context, data *opExec, s opSubmi
 			EventType:            "on_demand",
 			TriggerSource:        "webui",
 			TriggerUser:          "webui", // v5 决策：操作路径统一注入 webui
+			TriggeredAt:          time.Now(),
 			ServiceName:          s.serviceName,
 			ActionID:             s.actionID,
 			OperationID:          data.operationID,
@@ -409,6 +410,10 @@ func (r *OperationRunner) submitOne(ctx context.Context, data *opExec, s opSubmi
 	select {
 	case <-done:
 	case <-ctx.Done():
+		// A-09-01 修复：ctx 取消提前返回时注销尚未触发的终态回调，避免 callbacks 滞留
+		if unreg, ok := r.gateway.(interface{ OffRunTerminal(string) }); ok {
+			unreg.OffRunTerminal(s.runID)
+		}
 	}
 }
 

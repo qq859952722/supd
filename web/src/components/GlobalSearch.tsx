@@ -9,6 +9,7 @@ interface SearchResultItem {
   id: string
   type: 'service' | 'extension' | 'file' | 'event'
   name: string
+  service?: string
   path?: string
   description?: string
 }
@@ -99,16 +100,9 @@ export function GlobalSearch({ open, onClose, onSearch, onSelect }: GlobalSearch
     setActiveIndex(0)
   }, [query, onSearch])
 
-  // Ctrl+K / Cmd+K 快捷键
+  // E-07-02 修复：Ctrl+K 统一由 AppLayout 管理，组件内仅保留 Escape 关闭
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-        e.preventDefault()
-        if (open) {
-          onClose()
-        }
-        // 由App层控制打开
-      }
       if (e.key === 'Escape' && open) {
         onClose()
       }

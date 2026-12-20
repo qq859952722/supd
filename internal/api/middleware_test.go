@@ -396,3 +396,40 @@ func TestLongPollLimiterGlobalLimit50(t *testing.T) {
 		limiter.Release(keys[i])
 	}
 }
+
+// TestAuthModeLocalSkipSpoofedHeaders 验证 local_skip 忽略伪造的代理头（D-02-EX1）
+func TestAuthModeLocalSkipSpoofedHeaders(t *testing.T) {
+	mw := AuthMiddleware("local_skip", "secret", []string{"127.0.0.0/8", "192.168.0.0/16"})
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.RemoteAddr = "203.0.113.10:54321"
+	req.Header.Set("X-Forwarded-For", "127.0.0.1")
+	req.Header.Set("X-Real-IP", "127.0.0.1")
+	req.Header.Set("Forwarded", "for=127.0.0.1")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("spoofed proxy headers from external IP must be 401, got %d", rr.Code)
+	}
+}
+
+// TestAuthModeLocalSkipIPv4MappedIPv6 验证 IPv4-mapped IPv6 地址（::ffff:127.0.0.1）匹配 IPv4 CIDR
+func TestAuthModeLocalSkipIPv4MappedIPv6(t *testing.T) {
+	mw := AuthMiddleware("local_skip", "secret", []string{"127.0.0.0/8"})
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.RemoteAddr = "[::ffff:127.0.0.1]:12345"
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("IPv4-mapped IPv6 loopback should pass local_skip, got %d", rr.Code)
+	}
+}

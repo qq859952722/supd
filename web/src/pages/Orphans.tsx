@@ -99,17 +99,23 @@ export default function OrphansPage() {
   const initialTab = searchParams.get('tab') === 'audit' ? 'audit' : 'orphans'
   const systemFilter = searchParams.get('system') || ''
   const [activeTab, setActiveTab] = useState<'orphans' | 'audit'>(initialTab)
-  const [riskFilter, setRiskFilter] = useState<'all' | 'residual_stopped' | 'escaped_running' | 'ignored'>('all')
+  const [riskFilter, setRiskFilter] = useState<'all' | 'residual_stopped' | 'escaped_running' | 'unattributed' | 'ignored'>('all')
   const [expandedPids, setExpandedPids] = useState<Record<number, boolean>>({})
+  const [confirmKill, setConfirmKill] = useState<{
+    title: string
+    detail: string
+    danger: boolean
+    payload: { targets?: Array<{ pid: number; start_time_ticks: number }>; scope?: 'residual' | 'all'; force?: boolean }
+  } | null>(null)
 
-  const { data: orphanData, isLoading: orphanLoading, isFetching: orphanFetching } = useQuery({
+  const { data: orphanData, isLoading: orphanLoading, isFetching: orphanFetching, isError: orphanError, refetch: refetchOrphans } = useQuery({
     queryKey: ['system-orphans'],
     queryFn: () => apiGet<OrphanOverviewResponse>('/api/system/orphans', undefined, true),
     refetchInterval: 5_000,
   })
 
   const forceScanMutation = useMutation({
-    mutationFn: () => apiGet<OrphanOverviewResponse>('/api/system/orphans?refresh=true'),
+    mutationFn: () => apiGet<OrphanOverviewResponse>('/api/system/orphans?refresh=true', undefined, true),
     onSuccess: (data) => {
       queryClient.setQueryData(['system-orphans'], data)
       toast.success('已完成即时孤儿进程扫描')
@@ -119,7 +125,7 @@ export default function OrphansPage() {
 
   const killMutation = useMutation({
     mutationFn: (payload: { targets?: Array<{ pid: number; start_time_ticks: number }>; scope?: 'residual' | 'all'; force?: boolean }) =>
-      apiPost<{ requested: number; killed: number; skipped: number; released_mem_mb: number; errors?: string[] }>('/api/system/orphans/kill', payload),
+      apiPost<{ requested: number; killed: number; skipped: number; released_mem_mb: number; errors?: string[] }>('/api/system/orphans/kill', payload, true),
     onSuccess: (res) => {
       if (res.killed > 0) {
         toast.success(`已清理 ${res.killed} 个孤儿进程树，释放约 ${formatMB(res.released_mem_mb)}`)
@@ -136,7 +142,7 @@ export default function OrphansPage() {
 
   const ignoreMutation = useMutation({
     mutationFn: (payload: { pid?: number; start_time_ticks?: number; command?: string; temporary: boolean }) =>
-      apiPost('/api/system/orphans/ignore', payload),
+      apiPost('/api/system/orphans/ignore', payload, true),
     onSuccess: (_data, vars) => {
       toast.success(vars.temporary ? '已加入本次运行期忽略' : `已将 ${vars.command} 加入永久命令白名单`)
       queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
@@ -150,7 +156,7 @@ export default function OrphansPage() {
       if (params.pid) q.set('pid', String(params.pid))
       if (params.start_time_ticks) q.set('start_time_ticks', String(params.start_time_ticks))
       if (params.command) q.set('command', params.command)
-      return apiDelete(`/api/system/orphans/ignore?${q.toString()}`)
+      return apiDelete(`/api/system/orphans/ignore?${q.toString()}`, true)
     },
     onSuccess: () => {
       toast.success('已取消豁免')
@@ -160,12 +166,14 @@ export default function OrphansPage() {
   })
 
   const orphans = orphanData?.orphans ?? []
+  const deletedFileLeaks = orphanData?.deleted_file_leaks ?? []
   const filteredOrphans = useMemo(() => {
     return orphans.filter((o) => {
       if (systemFilter && o.virtual_system !== systemFilter) return false
       if (riskFilter === 'ignored') return o.ignored
       if (riskFilter === 'residual_stopped') return !o.ignored && o.risk_category === 'residual_stopped'
       if (riskFilter === 'escaped_running') return !o.ignored && o.risk_category === 'escaped_running'
+      if (riskFilter === 'unattributed') return !o.ignored && o.risk_category === 'unattributed'
       return true
     })
   }, [orphans, riskFilter, systemFilter])
@@ -222,7 +230,14 @@ export default function OrphansPage() {
             <Button
               variant="danger"
               size="sm"
-              onClick={() => killMutation.mutate({ scope: 'residual', force: false })}
+              onClick={() =>
+                setConfirmKill({
+                  title: `确认批量清理 ${summary?.residual_count ?? 0} 个停机残留孤儿进程树？`,
+                  detail: '将向所有已停服务/扩展的残留孤儿进程树发送 SIGTERM（超时后升级 SIGKILL）。',
+                  danger: true,
+                  payload: { scope: 'residual', force: false },
+                })
+              }
               disabled={killMutation.isPending}
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -236,6 +251,52 @@ export default function OrphansPage() {
         </div>
       </div>
 
+      {/* 接口错误提示横幅 */}
+      {orphanError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-4 py-3 text-sm text-[var(--color-text-error)]">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>获取孤儿进程数据失败，请检查 supd 服务状态或网络后重试。</span>
+          </div>
+          <Button variant="default" size="sm" onClick={() => refetchOrphans()}>
+            重新加载
+          </Button>
+        </div>
+      )}
+
+      {/* 终止二次确认横幅 */}
+      {confirmKill && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm ${
+            confirmKill.danger
+              ? 'border-[var(--color-border-error)] bg-[var(--color-surface-error)] text-[var(--color-text-error)]'
+              : 'border-[var(--color-border-warning)] bg-[var(--color-surface-warning)] text-[var(--color-text-warning)]'
+          }`}
+        >
+          <div className="space-y-0.5">
+            <div className="font-medium">{confirmKill.title}</div>
+            <div className="text-xs opacity-90">{confirmKill.detail}</div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant={confirmKill.danger ? 'danger' : 'primary'}
+              size="sm"
+              disabled={killMutation.isPending}
+              onClick={() => {
+                const payload = confirmKill.payload
+                setConfirmKill(null)
+                killMutation.mutate(payload)
+              }}
+            >
+              确认执行
+            </Button>
+            <Button variant="default" size="sm" onClick={() => setConfirmKill(null)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* 环境诊断横幅（休眠 / 缺少 CAP_SYS_PTRACE / /dev/shm 偏小预警） */}
       {orphanData && !orphanData.active && (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] px-4 py-3 text-sm">
@@ -248,7 +309,7 @@ export default function OrphansPage() {
       )}
 
       {env?.shm_low_warning && (
-        <div className="flex items-center gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-600 dark:text-amber-300">
+        <div className="flex items-center gap-2.5 rounded-lg border border-[var(--color-border-warning)] bg-[var(--color-surface-warning)] px-4 py-2.5 text-sm text-[var(--color-text-warning)]">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
             检测到容器 <code className="font-mono">/dev/shm</code> 容量仅为 <strong>{env.shm_size_mb} MB</strong>（Docker 默认 64MB），
@@ -258,7 +319,7 @@ export default function OrphansPage() {
       )}
 
       {orphanData?.active && env && !env.has_cap_sys_ptrace && (
-        <div className="flex items-center gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-600 dark:text-amber-300">
+        <div className="flex items-center gap-2.5 rounded-lg border border-[var(--color-border-warning)] bg-[var(--color-surface-warning)] px-4 py-2.5 text-sm text-[var(--color-text-warning)]">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
             当前容器缺少 <code className="font-mono">CAP_SYS_PTRACE</code> 能力，非 root 服务进程的 Mount NS 溯源与 PSS 精确内存将自动降级。
@@ -304,7 +365,7 @@ export default function OrphansPage() {
           <CardContent className="p-4">
             <div className="flex items-center justify-between text-xs text-[var(--color-text-tertiary)]">
               <span>待治理孤儿进程树</span>
-              <ShieldAlert className={`h-4 w-4 ${activeUnignored > 0 ? 'text-amber-500' : 'text-[var(--color-text-success)]'}`} />
+              <ShieldAlert className={`h-4 w-4 ${activeUnignored > 0 ? 'text-[var(--color-text-warning)]' : 'text-[var(--color-text-success)]'}`} />
             </div>
             <div className="mt-2 flex items-baseline gap-2">
               <span className="text-2xl font-semibold text-[var(--color-text-primary)]">{activeUnignored}</span>
@@ -313,8 +374,9 @@ export default function OrphansPage() {
               </span>
             </div>
             <div className="mt-1.5 flex flex-wrap gap-2 text-xs">
-              <span className="text-red-500">残留 {summary?.residual_count ?? 0}</span>
-              <span className="text-amber-500">逃逸 {summary?.escaped_count ?? 0}</span>
+              <span className="text-[var(--color-text-error)]">残留 {summary?.residual_count ?? 0}</span>
+              <span className="text-[var(--color-text-warning)]">逃逸 {summary?.escaped_count ?? 0}</span>
+              <span className="text-[var(--color-text-secondary)]">未知 {summary?.unattributed_count ?? 0}</span>
               <span className="text-[var(--color-text-tertiary)]">豁免 {summary?.ignored_count ?? 0}</span>
             </div>
           </CardContent>
@@ -336,7 +398,7 @@ export default function OrphansPage() {
             </div>
             <div className="mt-1.5 text-xs text-[var(--color-text-tertiary)]">
               {(summary?.deleted_open_mb ?? 0) > 0 ? (
-                <span className="text-amber-500 font-medium">
+                <span className="text-[var(--color-text-warning)] font-medium">
                   含已删未释放句柄 {formatMB(summary!.deleted_open_mb)}
                 </span>
               ) : (
@@ -387,7 +449,7 @@ export default function OrphansPage() {
                 <span>{tab.label}</span>
                 {tab.count > 0 && (
                   <span className={`ml-1 rounded-full px-1.5 py-0.5 text-[11px] leading-none ${
-                    tab.id === 'orphans' ? 'bg-amber-500/20 text-amber-500' : 'bg-[var(--color-surface-tertiary)] text-[var(--color-text-secondary)]'
+                    tab.id === 'orphans' ? 'bg-[var(--color-surface-warning)] text-[var(--color-text-warning)]' : 'bg-[var(--color-surface-tertiary)] text-[var(--color-text-secondary)]'
                   }`}>
                     {tab.count}
                   </span>
@@ -403,6 +465,7 @@ export default function OrphansPage() {
               ['all', '全部'],
               ['residual_stopped', '停机残留'],
               ['escaped_running', '运行期脱管'],
+              ['unattributed', '未知无主'],
               ['ignored', '已豁免'],
             ] as const).map(([key, label]) => (
               <button
@@ -427,6 +490,14 @@ export default function OrphansPage() {
           <CardContent className="p-0">
             {orphanLoading ? (
               <div className="py-12 text-center text-sm text-[var(--color-text-tertiary)]">加载中...</div>
+            ) : orphanError && !orphanData ? (
+              <div className="flex flex-col items-center justify-center py-14 text-center">
+                <AlertTriangle className="h-10 w-10 text-[var(--color-text-error)] opacity-80" />
+                <p className="mt-3 text-sm font-medium text-[var(--color-text-primary)]">加载孤儿进程列表失败</p>
+                <Button variant="default" size="sm" className="mt-3" onClick={() => refetchOrphans()}>
+                  重试
+                </Button>
+              </div>
             ) : filteredOrphans.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-14 text-center">
                 <CheckCircle2 className="h-10 w-10 text-[var(--color-text-success)] opacity-80" />
@@ -497,7 +568,7 @@ export default function OrphansPage() {
                               {o.virtual_system && (
                                 <button
                                   onClick={() => navigate('/systems')}
-                                  className="inline-flex items-center gap-1 rounded bg-sky-500/10 px-1.5 py-0.5 text-xs text-sky-500 hover:bg-sky-500/20"
+                                  className="inline-flex items-center gap-1 rounded bg-[var(--color-surface-info)] px-1.5 py-0.5 text-xs text-[var(--color-text-info)] hover:opacity-85"
                                   title={`溯源依据: ${o.attribution_source || 'mount_ns'}`}
                                 >
                                   <HardDrive className="h-3 w-3" />
@@ -510,7 +581,7 @@ export default function OrphansPage() {
                             <div className="flex flex-col gap-1">
                               <Badge variant={rb.variant}>{rb.label}</Badge>
                               {o.auto_reap_in_seconds != null && !o.ignored && (
-                                <span className="text-[11px] text-amber-500 font-mono">
+                                <span className="text-[11px] text-[var(--color-text-warning)] font-mono">
                                   {o.auto_reap_in_seconds > 0 ? `${o.auto_reap_in_seconds}s 后自动回收` : '即将回收...'}
                                 </span>
                               )}
@@ -521,7 +592,7 @@ export default function OrphansPage() {
                               {o.command}
                             </div>
                             {o.deleted_open_mb && o.deleted_open_mb > 0 ? (
-                              <div className="text-[11px] text-amber-500">
+                              <div className="text-[11px] text-[var(--color-text-warning)]">
                                 ⚠ 持有已删文件 {formatMB(o.deleted_open_mb)}
                               </div>
                             ) : null}
@@ -542,7 +613,14 @@ export default function OrphansPage() {
                                 variant="default"
                                 size="sm"
                                 title="优雅终止 (SIGTERM → SIGKILL)"
-                                onClick={() => killMutation.mutate({ targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: false })}
+                                onClick={() =>
+                                  setConfirmKill({
+                                    title: `确认优雅终止孤儿进程 PID ${o.pid} (${o.comm})？`,
+                                    detail: `将先发送 SIGTERM，超时后升级 SIGKILL${o.child_count > 0 ? `（含 ${o.child_count} 个子进程）` : ''}。`,
+                                    danger: false,
+                                    payload: { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: false },
+                                  })
+                                }
                                 disabled={killMutation.isPending}
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -551,7 +629,14 @@ export default function OrphansPage() {
                                 variant="danger"
                                 size="sm"
                                 title="立即强制杀死 (SIGKILL)"
-                                onClick={() => killMutation.mutate({ targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: true })}
+                                onClick={() =>
+                                  setConfirmKill({
+                                    title: `确认强制杀死孤儿进程 PID ${o.pid} (${o.comm})？`,
+                                    detail: `将立即发送 SIGKILL 终止整棵进程树${o.child_count > 0 ? `（含 ${o.child_count} 个子进程）` : ''}，无法优雅清理。`,
+                                    danger: true,
+                                    payload: { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: true },
+                                  })
+                                }
                                 disabled={killMutation.isPending}
                               >
                                 <Skull className="h-3.5 w-3.5" />
@@ -616,6 +701,46 @@ export default function OrphansPage() {
                 </TableBody>
               </Table>
             )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* 已删除但仍被进程占用的文件句柄泄漏提示 */}
+      {activeTab === 'orphans' && deletedFileLeaks.length > 0 && (
+        <Card>
+          <CardContent className="p-4 space-y-3">
+            <div className="flex items-center gap-2 text-sm font-medium text-[var(--color-text-warning)]">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>已删除但未释放的文件句柄 ({deletedFileLeaks.length})</span>
+            </div>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>PID / 进程</TableHead>
+                  <TableHead>所属服务</TableHead>
+                  <TableHead>文件路径</TableHead>
+                  <TableHead className="text-right">占用空间</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {deletedFileLeaks.map((leak, idx) => (
+                  <TableRow key={`${leak.pid}-${leak.path}-${idx}`}>
+                    <TableCell className="font-mono text-xs">
+                      {leak.pid} ({leak.comm}) {leak.is_orphan && <Badge variant="warning" className="ml-1">孤儿</Badge>}
+                    </TableCell>
+                    <TableCell className="text-xs text-[var(--color-text-secondary)]">
+                      {leak.service_name || '-'}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs max-w-[320px] truncate" title={leak.path}>
+                      {leak.path}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs text-[var(--color-text-warning)]">
+                      {formatMB(leak.size_mb)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
           </CardContent>
         </Card>
       )}

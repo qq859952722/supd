@@ -162,11 +162,11 @@ type ReadinessRequest struct {
 // RestartRequest 对应 service.yaml 的 restart 配置
 type RestartRequest struct {
 	Policy            string `json:"policy"`
-	BackoffMs         int    `json:"backoff_ms,omitempty"`
-	MaxBackoffMs      int    `json:"max_backoff_ms,omitempty"`
-	Multiplier        int    `json:"multiplier,omitempty"`
-	MaxRetries        int    `json:"max_retries,omitempty"`
-	ResetAfterSeconds int    `json:"reset_after_seconds,omitempty"`
+	BackoffMs         *int   `json:"backoff_ms,omitempty"`
+	MaxBackoffMs      *int   `json:"max_backoff_ms,omitempty"`
+	Multiplier        *int   `json:"multiplier,omitempty"`
+	MaxRetries        *int   `json:"max_retries,omitempty"`
+	ResetAfterSeconds *int   `json:"reset_after_seconds,omitempty"`
 }
 
 // StopRequest 对应 service.yaml 的 stop 配置
@@ -337,8 +337,24 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 待生效变更（ReloadManager 的待生效变更展示功能暂未接入）
-	// I-04-004 修复：移除无意义的占位代码
+	// A-06-2 修复：接入 ReloadManager 待生效变更，供服务详情页提示“配置已更新，重启服务后生效”
+	if s.reloadManager != nil {
+		if pcs := s.reloadManager.GetPendingChanges(name); len(pcs) > 0 {
+			var pendingMsgs []string
+			for _, pc := range pcs {
+				for _, ch := range pc.Changes {
+					if ch.Detail != "" {
+						pendingMsgs = append(pendingMsgs, ch.Detail)
+					} else if len(ch.Fields) > 0 {
+						pendingMsgs = append(pendingMsgs, fmt.Sprintf("%s (%v)", ch.Category, ch.Fields))
+					}
+				}
+			}
+			if len(pendingMsgs) > 0 {
+				detail.PendingChanges = pendingMsgs
+			}
+		}
+	}
 
 	// 采集运行中服务的 CPU/内存/端口
 	if info.PID > 0 {
@@ -454,21 +470,24 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	configPath := filepath.Join(svcDir, "service.yaml")
-	if err := os.WriteFile(configPath, data, 0644); err != nil {
+	if err := atomicWriteFile(configPath, data, 0644); err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to write service config: %v", err))
 		return
 	}
 
-	// N-02-1 修复：创建文件成功后同步刷新 discovery，使新服务立即可见
-	// （否则需等待文件 watcher 500ms 防抖后才能查询，立即 GET 会返回 404）
-	if s.watchProvider != nil {
+	// N-02-1 / A-06-3 修复：创建文件成功后走统一热重载链路（优先 applyReload 回调），使新服务立即可见
+	if s.reloadCallback != nil {
+		s.triggerReload()
+	} else if s.watchProvider != nil {
 		if err := s.watchProvider.ReloadConfig(); err != nil {
 			// 刷新失败不影响创建结果，仅记录日志
 			slog.Warn("failed to reload discovery after service creation", "name", req.Name, "error", err)
-		} else if wp, ok := s.watchProvider.(*CoreWatchProvider); ok && wp.Discovery != nil {
-			// 将新的 Discovery 传播到 stateProvider 等所有 providers，
-			// 为新发现的服务创建状态机（SetDiscovery 内部处理）
-			s.UpdateDiscovery(wp.Discovery)
+		} else if wp, ok := s.watchProvider.(*CoreWatchProvider); ok {
+			if disc, _ := wp.snapshot(); disc != nil {
+				// 将新的 Discovery 传播到 stateProvider 等所有 providers，
+				// 为新发现的服务创建状态机（SetDiscovery 内部处理）
+				s.UpdateDiscovery(disc)
+			}
 		}
 	}
 
@@ -544,7 +563,7 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.WriteFile(configPath, data, 0644); err != nil {
+	if err := atomicWriteFile(configPath, data, 0644); err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to write service config: %v", err))
 		return
 	}
@@ -727,20 +746,20 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 	}
 	if req.Restart != nil {
 		r := map[string]any{"policy": req.Restart.Policy}
-		if req.Restart.BackoffMs != 0 {
-			r["backoff_ms"] = req.Restart.BackoffMs
+		if req.Restart.BackoffMs != nil {
+			r["backoff_ms"] = *req.Restart.BackoffMs
 		}
-		if req.Restart.MaxBackoffMs != 0 {
-			r["max_backoff_ms"] = req.Restart.MaxBackoffMs
+		if req.Restart.MaxBackoffMs != nil {
+			r["max_backoff_ms"] = *req.Restart.MaxBackoffMs
 		}
-		if req.Restart.Multiplier != 0 {
-			r["multiplier"] = req.Restart.Multiplier
+		if req.Restart.Multiplier != nil {
+			r["multiplier"] = *req.Restart.Multiplier
 		}
-		if req.Restart.MaxRetries != 0 {
-			r["max_retries"] = req.Restart.MaxRetries
+		if req.Restart.MaxRetries != nil {
+			r["max_retries"] = *req.Restart.MaxRetries
 		}
-		if req.Restart.ResetAfterSeconds != 0 {
-			r["reset_after_seconds"] = req.Restart.ResetAfterSeconds
+		if req.Restart.ResetAfterSeconds != nil {
+			r["reset_after_seconds"] = *req.Restart.ResetAfterSeconds
 		}
 		cfg["restart"] = r
 	}

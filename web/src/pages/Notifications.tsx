@@ -68,7 +68,7 @@ const EMPTY_FILTER: NotificationFilter = { unreadOnly: false, level: '', kind: '
 export default function NotificationsPage() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const urlTopic = searchParams.get('topic')
 
   const [filter, setFilter] = useState<NotificationFilter>(EMPTY_FILTER)
@@ -82,7 +82,7 @@ export default function NotificationsPage() {
   // 服务下拉复用 GET /api/services（与全局导航同一 queryKey）
   const { data: servicesData } = useQuery({
     queryKey: ['services-list'],
-    queryFn: () => apiGet<{ services: Array<{ name: string; status: string }> }>('/api/services'),
+    queryFn: () => apiGet<{ services: Array<{ name: string; status: string }> }>('/api/services', undefined, true),
     refetchInterval: 60_000,
   })
   const services = useMemo(() => servicesData?.services ?? [], [servicesData])
@@ -134,7 +134,8 @@ export default function NotificationsPage() {
       markTopicRead(selectedId).then(invalidateAll).catch(() => { /* 静默 */ })
     }
     setSelectedId(id)
-  }, [selectedId, invalidateAll])
+    setSearchParams({ topic: id }, { replace: true })
+  }, [selectedId, invalidateAll, urlTopic, navigate, setSearchParams])
 
   // 卸载兜底：展开详情后直接离开页面/路由切换时补标已读，避免红点滞留。
   const selectedIdRef = useRef(selectedId)

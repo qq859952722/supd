@@ -72,7 +72,7 @@ func TestGetSettings(t *testing.T) {
 		settings: &config.Settings{AuthMode: "always_token", AuthToken: "secret", LogLevel: "info"},
 		envFiles: []string{"env/00-base.yaml"},
 		extDirs:  []string{"extensions"},
-		defaults: config.DefaultRestart{Restart: config.RestartConfig{MaxRetries: 3}},
+		defaults: config.DefaultRestart{Restart: config.RestartConfig{MaxRetries: config.IntPtr(3)}},
 	}
 	server := newSettingsTestServer(t, fp)
 	resp := doAPICall(t, server, http.MethodGet, "/api/settings", nil)
@@ -89,7 +89,7 @@ func TestGetSettings(t *testing.T) {
 	if out.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want info", out.LogLevel)
 	}
-	if out.Defaults == nil || out.Defaults.Restart.MaxRetries != 3 {
+	if out.Defaults == nil || out.Defaults.Restart.MaxRetries == nil || *out.Defaults.Restart.MaxRetries != 3 {
 		t.Errorf("Defaults not propagated: %+v", out.Defaults)
 	}
 
@@ -108,7 +108,7 @@ func TestUpdateSettings(t *testing.T) {
 		Settings:      config.Settings{LogLevel: "debug"},
 		EnvFiles:      []string{"env/00-base.yaml"},
 		ExtensionDirs: []string{"extensions"},
-		Defaults:      &config.DefaultRestart{Restart: config.RestartConfig{MaxRetries: 5}},
+		Defaults:      &config.DefaultRestart{Restart: config.RestartConfig{MaxRetries: config.IntPtr(5)}},
 	})
 	resp := doAPICall(t, server, http.MethodPut, "/api/settings", body)
 	if resp.Code != http.StatusOK {

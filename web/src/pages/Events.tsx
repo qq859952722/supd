@@ -36,6 +36,7 @@ export default function EventsPage() {
   const [events, setEvents] = useState<EventItem[]>([])
   const [selectedTypes, setSelectedTypes] = useState<Set<string>>(new Set())
   const [isStreaming, setIsStreaming] = useState(true)
+  const [hasReceivedFirstBatch, setHasReceivedFirstBatch] = useState(false)
   const [since, setSince] = useState('')
   const [connectionError, setConnectionError] = useState(false)
   // F-02-001: 503 SERVICE_BUSY 友好提示状态
@@ -45,11 +46,12 @@ export default function EventsPage() {
   const sinceRef = useRef<string | undefined>(since)
   sinceRef.current = since
 
-  // E-EXP-002 / G-03-002 修复：持续长轮询循环，30s 超时无事件后自动续连；
-  // 切换筛选条件或卸载时立即 abort 旧连接，标签页隐藏时暂停长轮询。
+  // E-EXP-002 / G-03-002 / E-EX-04 修复：首次以 wait=0 立即拉取历史缓冲避免 30s 空等，
+  // 随后进入 30s 持续长轮询循环；切换筛选条件或卸载时立即 abort 旧连接。
   useEffect(() => {
     if (!isStreaming) return
     let cancelled = false
+    let isFirst = true
 
     const loop = async () => {
       while (!cancelled) {
@@ -61,9 +63,10 @@ export default function EventsPage() {
         abortRef.current = controller
         try {
           const params: Record<string, string | number | boolean | undefined> = {
-            wait: 30,
+            wait: isFirst ? 0 : 30,
             limit: 50,
           }
+          isFirst = false
           if (sinceRef.current) {
             params.since = sinceRef.current
           }
@@ -78,6 +81,7 @@ export default function EventsPage() {
           )
           if (cancelled) break
 
+          setHasReceivedFirstBatch(true)
           setConnectionError(false)
           setServiceBusy(false)
           if (resp.data && resp.data.length > 0) {
@@ -169,7 +173,7 @@ export default function EventsPage() {
         {filteredEvents.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-12 text-sm text-[var(--color-text-secondary)]">
             <Radio className="h-8 w-8 mb-2 text-[var(--color-text-tertiary)]" />
-            <p>{t.events.empty}</p>
+            <p>{!hasReceivedFirstBatch && isStreaming ? '正在加载事件...' : t.events.empty}</p>
           </div>
         ) : (
           filteredEvents.map((event) => (

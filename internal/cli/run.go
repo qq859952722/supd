@@ -205,6 +205,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 			supdLifecycleTrigger.OnPreStart(ctx)
 		},
 	}
+	var orphanGuardRef *guard.OrphanGuard
+	bsCfg.OnServiceCrashRestart = func(serviceName string) {
+		if orphanGuardRef != nil {
+			go orphanGuardRef.CleanupForService(context.Background(), serviceName)
+		}
+	}
 	// R-03-001 修复：Docker bind mount 挂载宿主机 ./etc:/etc/supd 会遮盖镜像预置的 /etc/supd/runtimes/tjs 符号链接，
 	// 启动前若宿主机/容器存在 /usr/local/bin/tjs 且 <baseDir>/runtimes/tjs 缺失，则自动补建软链接（只读挂载时静默跳过）。
 	ensureBuiltinTjsLink(dir)
@@ -406,6 +412,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	})
 
 	apiServer.SetGuardEngines(snapEngine, orphanGuard, storageGuard)
+	orphanGuardRef = orphanGuard
 	vsysProvider.GetOrphanCounts = orphanGuard.OrphansByVirtualSystem
 	vsysProvider.OnBeforeSystemDelete = func(sysName string) {
 		orphanGuard.CleanupForSystem(context.Background(), sysName)
@@ -413,6 +420,16 @@ func runRun(cmd *cobra.Command, args []string) error {
 	svcOperator.OnAfterServiceStop = func(svcName string) {
 		orphanGuard.CleanupForService(context.Background(), svcName)
 		orphanGuard.NotifyLifecycleEvent("service_stop:" + svcName)
+	}
+	svcOperator.OnServiceCrashRestart = func(svcName string) {
+		go orphanGuard.CleanupForService(context.Background(), svcName)
+	}
+	// G-05-1 修复：为 Bootstrap 注入依赖恢复通知回调，使 autostart 服务就绪及崩溃重启恢复也能唤醒下游 pending
+	if svcOperator.DependencyCoordinator != nil {
+		depCoord := svcOperator.DependencyCoordinator
+		bootstrap.SetOnServiceDependable(func(name string) {
+			depCoord.OnServiceDependable(ctx, name)
+		})
 	}
 	orphanGuard.Start(ctx)
 	defer orphanGuard.Stop()
@@ -457,15 +474,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 	sigHandler.StartReloadOnly()
 	defer sigHandler.Stop()
 
-	// REQ-F-012: PID1 模式或启用 Subreaper 孤儿守护时启动僵尸进程回收（含 10s 周期 poll 兜底）
-	// P1-006: 使用 ZombieReaper 结构体，支持 Stop 方法，与 SignalHandler 设计一致
-	if (core.IsPID1() && !runNoPID1) || cfg.Settings.OrphanGuard.Mode == "enabled" {
-		reaper := system.NewZombieReaper()
-		reaper.SetManagedPIDCheck(func(pid int) bool {
-			return result.ProcessMgr.HasPID(pid) || core.IsManagedPID(pid)
-		})
+	// REQ-F-012 / A-13-1 / A-13-2 修复：无条件创建 ZombieReaper（Stop 幂等），
+	// 启动条件以 (IsPID1 && !noPID1) || orphanGuard.IsActive() 为单点真相源，并支持热重载动态启用。
+	reaper := system.NewZombieReaper()
+	reaper.SetManagedPIDCheck(func(pid int) bool {
+		return result.ProcessMgr.HasPID(pid) || core.IsManagedPID(pid)
+	})
+	defer reaper.Stop()
+	if (core.IsPID1() && !runNoPID1) || orphanGuard.IsActive() {
 		reaper.Start()
-		defer reaper.Stop()
 	}
 
 	// 构建 ShutdownCoordinator
@@ -519,8 +536,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// N-04-01/N-04-02: 传入 lifecycle triggers、cron scheduler、event ring 以便热重载后同步更新
 	// N-04-001: 传入 apiServer 以便热重载后更新 providers 的 Discovery 引用
 	reloadMgr := watch.NewReloadManager(watch.NewDiscovery(dir, logDir, cfg.ExtensionDirs...))
+	apiServer.SetReloadManager(reloadMgr)
+	svcOperator.ReloadManager = reloadMgr
+	apiServer.SetReloadCallback(func(source string) *api.ReloadCallbackResult {
+		return applyReload(result, dir, logDir, reloadMgr,
+			serviceLifecycleTrigger, supdLifecycleTrigger,
+			cronScheduler, eventRing, source, apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+	})
 	go handleWatcherEvents(result.Watcher, reloadMgr, result, dir, logDir,
-		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord)
+		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
 
 	infof("supd 运行中 (按 Ctrl+C 停止)")
 
@@ -533,7 +557,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			// N-04-001: 同时更新 API Server providers 的 Discovery 引用
 			applyReload(result, dir, logDir, reloadMgr,
 				serviceLifecycleTrigger, supdLifecycleTrigger,
-				cronScheduler, eventRing, "sighup", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord)
+				cronScheduler, eventRing, "sighup", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
 		case <-ctx.Done():
 			infof("收到退出信号或服务器停止，开始退出...")
 			goto shutdown
@@ -755,6 +779,8 @@ func handleWatcherEvents(
 	opRegistry *extension.OperationRegistry,
 	opGateway extension.RunGateway,
 	shutdownCoord *core.ShutdownCoordinator,
+	orphanGuard *guard.OrphanGuard,
+	reaper *system.ZombieReaper,
 ) {
 	if watcher == nil {
 		return
@@ -763,7 +789,7 @@ func handleWatcherEvents(
 	for range eventCh {
 		applyReload(result, baseDir, logDir, reloadMgr,
 			serviceLifecycleTrigger, supdLifecycleTrigger,
-			cronScheduler, eventRing, "watcher", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord)
+			cronScheduler, eventRing, "watcher", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
 	}
 }
 
@@ -809,19 +835,23 @@ func applyReload(
 	opRegistry *extension.OperationRegistry,
 	opGateway extension.RunGateway,
 	shutdownCoord *core.ShutdownCoordinator,
-) {
+	orphanGuard *guard.OrphanGuard,
+	reaper *system.ZombieReaper,
+) *api.ReloadCallbackResult {
 	applyReloadMu.Lock()
 	defer applyReloadMu.Unlock()
 
 	slog.Info("检测到配置变更，执行热重载", "source", source)
 	oldDiscovery := result.Discovery
 	var newCfg *config.Config
+	var cfgLoadErr error
 	extensionDirs := []string(nil)
 	if result.Config != nil {
 		extensionDirs = result.Config.ExtensionDirs
 		cfgPath := filepath.Join(baseDir, "config.yaml")
 		loaded, cfgErr := config.LoadConfig(cfgPath)
 		if cfgErr != nil {
+			cfgLoadErr = cfgErr
 			slog.Warn("config.yaml 加载失败，保留当前全局配置", "error", cfgErr)
 		} else {
 			newCfg = loaded
@@ -844,7 +874,11 @@ func applyReload(
 	if result.Config != nil {
 		cfgPath := filepath.Join(baseDir, "config.yaml")
 		if newCfg == nil {
-			reloadResult.Errors = append(reloadResult.Errors, fmt.Errorf("config.yaml load failed"))
+			if cfgLoadErr != nil {
+				reloadResult.Errors = append(reloadResult.Errors, fmt.Errorf("config.yaml load failed: %w", cfgLoadErr))
+			} else {
+				reloadResult.Errors = append(reloadResult.Errors, fmt.Errorf("config.yaml load failed"))
+			}
 		} else {
 			cfgResult := reloadMgr.ReloadConfig(cfgPath, result.Config, newCfg)
 			reloadResult.ImmediateChanges = append(reloadResult.ImmediateChanges, cfgResult.ImmediateChanges...)
@@ -853,6 +887,10 @@ func applyReload(
 			result.Config = newCfg
 			if apiServer != nil {
 				apiServer.UpdateConfig(newCfg)
+			}
+			// A-13-2 修复：若热重载启用了孤儿治理，幂等启动 ZombieReaper（切回 disabled 不可 Stop，Linux subreaper 不可逆）
+			if reaper != nil && orphanGuard != nil && orphanGuard.IsActive() {
+				reaper.Start()
 			}
 			if dispatcher != nil {
 				dispatcher.SetGlobalEnvFiles(newCfg.EnvFiles)
@@ -951,6 +989,29 @@ func applyReload(
 				"errors": errMsgs,
 			})
 		}
+	}
+
+	errDetails := make([]map[string]string, 0, len(newDiscovery.Errors)+len(reloadResult.Errors))
+	for _, de := range newDiscovery.Errors {
+		errDetails = append(errDetails, map[string]string{
+			"path":    de.Path,
+			"message": de.Message,
+		})
+	}
+	if len(errDetails) == 0 && len(reloadResult.Errors) > 0 {
+		for _, re := range reloadResult.Errors {
+			errDetails = append(errDetails, map[string]string{
+				"path":    "config.yaml",
+				"message": re.Error(),
+			})
+		}
+	}
+	return &api.ReloadCallbackResult{
+		Discovery:        newDiscovery,
+		ImmediateChanges: len(reloadResult.ImmediateChanges),
+		PendingChanges:   len(reloadResult.PendingChanges),
+		ErrorCount:       len(errDetails),
+		ErrorDetails:     errDetails,
 	}
 }
 

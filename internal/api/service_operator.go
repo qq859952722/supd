@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -52,6 +53,8 @@ type CoreServiceOperator struct {
 	LifecycleLocks        *core.LifecycleLocks
 	DependencyCoordinator *core.DependencyCoordinator
 	OnAfterServiceStop    func(serviceName string)
+	OnServiceCrashRestart func(serviceName string)
+	ReloadManager         *watch.ReloadManager
 }
 
 // SetNotifySink 注入服务 stdout ::notify:: 接收点（节点 08）。在服务启动/重启创建
@@ -284,6 +287,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	svcLogger, loggerErr := logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
 	if loggerErr != nil {
 		slog.Error("create service logger failed", "service", name, "error", loggerErr)
+		core.DrainProcessPipes(proc)
 	} else {
 		svcLogger.SetNotifySink(o.notifySink)
 		svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
@@ -328,11 +332,27 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 			checker, cerr := core.NewReadinessCheckerWithIsolation(svcConfig.Readiness, workdir, env, serviceRoot, launchRes.Isolation)
 			if cerr != nil {
 				slog.Error("create readiness checker failed", "service", name, "error", cerr)
+				// C-04-2 修复：readiness 创建失败时取消 svcCancel、杀进程组、注销、关日志并提前返回，不启动 supervisor
+				o.cancelFuncsMu.Lock()
+				delete(o.cancelFuncs, name)
+				o.cancelFuncsMu.Unlock()
+				svcCancel()
 				sm.Transition(core.EventReadinessTimeout)
+				if kerr := proc.KillProcessGroup(); kerr != nil {
+					slog.Warn("KillProcessGroup failed after readiness checker creation error", "service", name, "error", kerr)
+				}
+				o.ProcessMgr.Unregister(name)
+				o.closeLogger(name)
+				return fmt.Errorf("readiness checker for %s: %w", name, cerr)
 			} else {
 				go o.runReadinessCheck(svcCtx, name, svcConfig.Readiness, sm, proc, engine, checker)
 			}
 		}
+	}
+
+	// A-06-2 修复：服务启动/重启后清除该服务的待生效变更标记
+	if o.ReloadManager != nil {
+		o.ReloadManager.ClearPendingChanges(name)
 	}
 
 	// 记录服务启动历史
@@ -526,14 +546,28 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 				checker, cerr := core.NewReadinessCheckerWithIsolation(entry.Config.Readiness, workdir, env, filepath.Dir(entry.ConfigPath), isolation)
 				if cerr != nil {
 					slog.Error("create readiness checker failed on restart", "service", n, "error", cerr)
+					// C-04-2 修复：重启路径同样取消新 supervisor、杀进程组并注销清理
+					o.cancelFuncsMu.Lock()
+					if cancel, exists := o.cancelFuncs[n]; exists {
+						cancel()
+						delete(o.cancelFuncs, n)
+					}
+					o.cancelFuncsMu.Unlock()
 					s.Transition(core.EventReadinessTimeout)
+					if kerr := p.KillProcessGroup(); kerr != nil {
+						slog.Warn("KillProcessGroup failed after readiness checker creation error on restart", "service", n, "error", kerr)
+					}
+					o.ProcessMgr.Unregister(n)
+					o.closeLogger(n)
+					return cerr
 				} else {
 					go o.runReadinessCheck(rCtx, n, entry.Config.Readiness, s, p, engine, checker)
 				}
 			}
 			return nil
 		},
-		Source: "api",
+		OnCrashRestart: o.OnServiceCrashRestart,
+		Source:         "api",
 	}
 
 	core.RunSupervisor(ctx, name, svcEntry, sm, proc, engine, callbacks)
@@ -554,6 +588,7 @@ func (o *CoreServiceOperator) rebuildLogger(name string, newProc *core.Process, 
 	newLogger, loggerErr := logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
 	if loggerErr != nil {
 		slog.Error("create service logger failed on restart", "service", name, "error", loggerErr)
+		core.DrainProcessPipes(newProc)
 	} else {
 		newLogger.SetNotifySink(o.notifySink)
 		newLogger.Start(newProc.StdoutPipe(), newProc.StderrPipe())
@@ -752,11 +787,18 @@ func (o *CoreServiceOperator) ForceStopService(name string) error {
 	}
 	o.stateMachinesMu.RUnlock()
 
-	// 向进程组发送 SIGKILL
-	_ = syscall.Kill(-proc.PID(), syscall.SIGKILL)
+	// 向进程组发送 SIGKILL（A-07-1：记录非 ESRCH 错误并对等待加有界超时，防 D 状态挂死生命周期锁）
+	if err := proc.KillProcessGroup(); err != nil && !stderrors.Is(err, syscall.ESRCH) {
+		slog.Warn("ForceStopService KillProcessGroup failed", "service", name, "pid", proc.PID(), "error", err)
+	}
 
-	// 等待进程退出
-	<-proc.Done()
+	waitTimeout := 10 * time.Second
+	select {
+	case <-proc.Done():
+	case <-time.After(waitTimeout):
+		slog.Error("ForceStopService timed out waiting for process exit", "service", name, "pid", proc.PID(), "timeout", waitTimeout)
+		return fmt.Errorf("force stop service %s timed out after %v (process pid %d still alive)", name, waitTimeout, proc.PID())
+	}
 
 	o.ProcessMgr.Unregister(name)
 	o.closeLogger(name)

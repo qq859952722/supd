@@ -64,7 +64,7 @@ function NavItem({
       <Icon className="h-3.5 w-3.5 xl:h-4 xl:w-4 shrink-0" />
       <span>{label}</span>
       {badge != null && badge > 0 && (
-        <span className="ml-0.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-500">
+        <span className="ml-0.5 rounded-full bg-[var(--color-surface-warning)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--color-text-warning)]">
           {badge}
         </span>
       )}
@@ -157,6 +157,7 @@ function AppLayout() {
       extension_name: string
       action_id?: string
       service_name?: string
+      result_msg?: string
       state: string
       progress?: number
       started_at: string
@@ -195,9 +196,12 @@ function AppLayout() {
 
   // S-07: 运行中任务数据 — 从 API 获取真实数据
   // E-08-001/F-04-001 修复：保留原始任务状态（timeout/canceled/killed），不再坍缩为 failed
+  // E-08-01 修复：补齐 serviceName 与 resultMsg 透传，支持服务级作用域跳转与失败原因展示
   const runningTasks: Array<{
     id: string
     extensionName: string
+    serviceName?: string
+    resultMsg?: string
     action: string
     startedAt: number
     progress?: number
@@ -206,6 +210,8 @@ function AppLayout() {
   }> = (runningRuns ?? []).map((run) => ({
     id: run.run_id,
     extensionName: run.extension_name,
+    serviceName: run.service_name,
+    resultMsg: run.result_msg,
     action: run.action_id ?? '',
     startedAt: new Date(run.started_at).getTime(),
     progress: run.progress,
@@ -228,17 +234,18 @@ function AppLayout() {
     [queryClient],
   )
 
-  // E-07-001: 全局搜索 — §2.9.7 支持服务名、扩展名、文件名、事件内容
+  // E-07-001 / E-07-01: 全局搜索 — 保留服务作用域 service，避免同名扩展跳转串线
   const handleSearch = useCallback((query: string): Array<{
     id: string
     type: 'service' | 'extension' | 'file' | 'event'
     name: string
+    service?: string
     path?: string
     description?: string
   }> => {
     if (!query.trim()) return []
     const q = query.trim().toLowerCase()
-    const results: Array<{ id: string; type: 'service' | 'extension' | 'file' | 'event'; name: string; path?: string; description?: string }> = []
+    const results: Array<{ id: string; type: 'service' | 'extension' | 'file' | 'event'; name: string; service?: string; path?: string; description?: string }> = []
     // 搜索服务
     for (const svc of servicesData?.services ?? []) {
       if (svc.name.toLowerCase().includes(q)) {
@@ -249,9 +256,10 @@ function AppLayout() {
     for (const ext of extensionsData ?? []) {
       if (ext.name.toLowerCase().includes(q)) {
         results.push({
-          id: ext.name,
+          id: `${ext.service ?? 'global'}:${ext.name}`,
           type: 'extension',
           name: ext.name,
+          service: ext.service,
           description: ext.service ? `${ext.service} 的扩展` : (ext.description ?? '全局扩展'),
         })
       }
@@ -282,11 +290,14 @@ function AppLayout() {
     return results
   }, [servicesData, extensionsData, filesTreeData, eventsSearchData])
 
-  const handleSelectSearch = useCallback((item: { id: string; type: string; name: string; path?: string }) => {
+  const handleSelectSearch = useCallback((item: { id: string; type: string; name: string; service?: string; path?: string }) => {
     if (item.type === 'service') {
       navigate(`/services/${encodeURIComponent(item.id)}`)
     } else if (item.type === 'extension') {
-      navigate(`/extensions/${encodeURIComponent(item.id)}`)
+      const target = item.service
+        ? `/extensions/${encodeURIComponent(item.name)}?service=${encodeURIComponent(item.service)}`
+        : `/extensions/${encodeURIComponent(item.name)}`
+      navigate(target)
     } else if (item.type === 'file') {
       // 跳转到文件页并选中文件路径
       navigate(`/files?path=${encodeURIComponent(item.path ?? item.id)}`)

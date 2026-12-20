@@ -65,14 +65,19 @@ func startAllServices(client *APIClient) error {
 	}
 
 	services := response.Services
+	var failed int
 	for _, svc := range services {
 		name, _ := svc["name"].(string)
 		if name == "" {
 			continue
 		}
 		if err := startService(client, name); err != nil {
+			failed++
 			infof("  启动 %s 失败: %v", name, err)
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d 个服务启动失败", failed)
 	}
 	return nil
 }

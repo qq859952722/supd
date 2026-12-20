@@ -234,9 +234,9 @@ func TestStartAllServices_Success(t *testing.T) {
 	defer server.Close()
 
 	client := NewAPIClient(server.URL, "")
-	// startAllServices 在单个服务失败时不应返回错误（继续启动其他服务）
-	if err := startAllServices(client); err != nil {
-		t.Errorf("startAllServices 不应返回错误: %v", err)
+	// WP7-005 修复：单个服务失败时继续启动其他服务，但最终应返回汇总错误（非零退出码）
+	if err := startAllServices(client); err == nil {
+		t.Errorf("startAllServices 存在失败服务时应返回错误")
 	}
 	if startedCount != 3 {
 		t.Errorf("应尝试启动 3 个服务，实际 %d", startedCount)
@@ -384,9 +384,9 @@ func TestStopAllServices_PartialFailure(t *testing.T) {
 	defer server.Close()
 
 	client := NewAPIClient(server.URL, "")
-	// 部分失败时不应返回错误（继续停止其他服务）
-	if err := stopAllServices(client); err != nil {
-		t.Errorf("部分失败不应返回错误: %v", err)
+	// WP7-005 修复：部分失败时继续停止其他服务，但最终应返回汇总错误（非零退出码）
+	if err := stopAllServices(client); err == nil {
+		t.Errorf("部分失败时应返回汇总错误")
 	}
 }
 

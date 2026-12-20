@@ -70,7 +70,7 @@ export function Services() {
   // E-01-001 修复：添加 isLoading 分支，首次加载显示骨架屏
   const { data, isLoading, isError } = useQuery({
     queryKey: ['services-list'],
-    queryFn: () => apiGet<ServicesResponse>('/api/services'),
+    queryFn: () => apiGet<ServicesResponse>('/api/services', undefined, true),
     refetchInterval: 5_000, // G-03: 服务列表短轮询 5s（降低高频请求压力）
   })
 

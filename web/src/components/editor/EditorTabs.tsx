@@ -63,8 +63,8 @@ export function EditorTabs() {
         const result = await apiPut<FileWriteResponse>('/api/files?path=' + encodeURIComponent(tab.path), { content }, true)
         markTabSaved(tabId)
         toast.success(result.reload_state === 'queued' ? `已保存，配置正在重新加载：${tab.name}` : `已保存：${tab.name}`)
-      } catch {
-        toast.error(`保存失败：${tab.name}`)
+      } catch (err: unknown) {
+        toast.error(getErrorMessage(err, `保存失败：${tab.name}`), { duration: 6000 })
       }
     },
     [updateTabContent, markTabSaved],

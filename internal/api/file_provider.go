@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/errors"
 )
 
 // --- FileProvider 适配器 ---
@@ -48,7 +49,7 @@ func (p *OsFileProvider) buildTree(dir string) ([]FileTreeNode, error) {
 		return nil, err
 	}
 
-	var nodes []FileTreeNode
+	nodes := make([]FileTreeNode, 0, len(entries))
 	for _, entry := range entries {
 		entryPath := filepath.Join(dir, entry.Name())
 		if p.PathValidator != nil && p.PathValidator.tierOf(entryPath) == tierForbidden {
@@ -93,56 +94,17 @@ func (p *OsFileProvider) CreateFile(path string, content []byte) error {
 // 保证 fsnotify 观察到的是完整 rename 事件而非多次 write 抖动。
 // 步骤：保留原权限 → 临时文件写入+fsync → rename → 目录 fsync。
 func (p *OsFileProvider) atomicWrite(path string, content []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create parent directory: %w", err)
-	}
-
-	// 保留目标文件原有权限（新建文件默认 0644）
+	// 保留目标文件原有权限（新建文件默认 0644）；config.yaml 含明文 auth_token 强制收紧为 0600
 	perm := os.FileMode(0644)
 	if info, err := os.Stat(path); err == nil {
 		perm = info.Mode().Perm()
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("stat target file: %w", err)
 	}
-
-	// 临时文件名前缀 .supd-tmp-，被 watcher.forwardEvents 过滤，避免触发误重载
-	tmp, err := os.CreateTemp(dir, ".supd-tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temporary file: %w", err)
+	if p.BaseDir != "" && filepath.Clean(path) == filepath.Clean(filepath.Join(p.BaseDir, "config.yaml")) {
+		perm = 0600
 	}
-	tmpPath := tmp.Name()
-	closed := false
-	defer func() {
-		if !closed {
-			_ = tmp.Close()
-		}
-		_ = os.Remove(tmpPath)
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		return fmt.Errorf("set temporary file permissions: %w", err)
-	}
-	if _, err := tmp.Write(content); err != nil {
-		return fmt.Errorf("write temporary file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync temporary file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		closed = true
-		return fmt.Errorf("close temporary file: %w", err)
-	}
-	closed = true
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace target file: %w", err)
-	}
-
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return atomicWriteFile(path, content, perm)
 }
 
 func (p *OsFileProvider) CreateDir(path string) error {
@@ -203,7 +165,7 @@ func (p *OsFileProvider) MoveFile(oldPath, newPath string) error {
 
 func (p *OsFileProvider) FileHistory(path string) ([]FileVersion, error) {
 	if p.HistoryDir == "" {
-		return nil, nil
+		return []FileVersion{}, nil
 	}
 
 	relPath, err := filepath.Rel(p.BaseDir, path)
@@ -215,12 +177,12 @@ func (p *OsFileProvider) FileHistory(path string) ([]FileVersion, error) {
 	entries, err := os.ReadDir(histDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return []FileVersion{}, nil
 		}
 		return nil, err
 	}
 
-	var versions []FileVersion
+	versions := make([]FileVersion, 0, len(entries))
 	for _, entry := range entries {
 		info, err := entry.Info()
 		if err != nil {
@@ -261,10 +223,32 @@ func (p *OsFileProvider) RollbackFile(path string, version int) error {
 
 	data, err := os.ReadFile(histFile)
 	if err != nil {
-		return fmt.Errorf("history version %d not found: %w", version, err)
+		if os.IsNotExist(err) {
+			return errors.NewServiceError(errors.ErrFileNotFound, fmt.Sprintf("history version %d not found", version))
+		}
+		return fmt.Errorf("history version %d read failed: %w", version, err)
 	}
 
 	return p.atomicWrite(path, data)
+}
+
+// extractYAMLErrorLine 从 yaml 错误信息中提取行号（如 "yaml: line 5: ..."），供 C-03-1 结构化位置返回。
+func extractYAMLErrorLine(msg string) int {
+	idx := strings.Index(msg, "line ")
+	if idx < 0 {
+		return 0
+	}
+	rest := msg[idx+5:]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	var line int
+	_, _ = fmt.Sscanf(rest[:end], "%d", &line)
+	return line
 }
 
 func (p *OsFileProvider) ValidateFile(path string, content []byte) ([]ValidationError, error) {
@@ -274,18 +258,14 @@ func (p *OsFileProvider) ValidateFile(path string, content []byte) ([]Validation
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".yaml", ".yml":
-		// I-01-001 修复：移除内层 `var errs []ValidationError`，避免遮蔽外层变量
 		// Safe parse check
 		var raw any
 		if err := config.SafeUnmarshal(content, &raw, config.DefaultSafeYAMLOptions); err != nil {
-			errs = append(errs, ValidationError{Message: err.Error()})
+			errs = append(errs, ValidationError{Line: extractYAMLErrorLine(err.Error()), Message: err.Error()})
 		}
-		// BUG-01 修复：原实现对 map[string]any 调用 StrictUnmarshal，
-		// KnownFields(true) 对 map 无效（map 接受任意字段），无法检测未知字段。
-		// 改为根据文件 basename 推断配置类型，用对应 struct 严格校验。
 		if len(errs) == 0 {
 			if strictErr := strictValidateByFileName(path, content); strictErr != nil {
-				errs = append(errs, ValidationError{Message: strictErr.Error()})
+				errs = append(errs, ValidationError{Line: extractYAMLErrorLine(strictErr.Error()), Message: strictErr.Error()})
 			}
 		}
 	default:
@@ -293,6 +273,17 @@ func (p *OsFileProvider) ValidateFile(path string, content []byte) ([]Validation
 	}
 
 	return errs, nil
+}
+
+// isServiceLevelExtensionPath 判断 meta.yaml 是否位于 services/<svc>/extensions/<ext>/ 层级下（K-02-1）。
+func isServiceLevelExtensionPath(path string) bool {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(path)), "/")
+	for i := 0; i+3 < len(parts); i++ {
+		if parts[i] == "services" && parts[i+2] == "extensions" {
+			return true
+		}
+	}
+	return false
 }
 
 // strictValidateByFileName 根据文件 basename 推断配置类型，对已知配置文件用对应
@@ -313,7 +304,11 @@ func strictValidateByFileName(path string, content []byte) error {
 			return err
 		}
 		config.SetExtensionDefaults(&em)
-		return config.ValidateExtension(&em)
+		if err := config.ValidateExtension(&em); err != nil {
+			return err
+		}
+		// K-02-1 修复：文件编辑器与 validate 入口同步执行扩展作用域校验
+		return config.ValidateExtensionForScope(&em, isServiceLevelExtensionPath(path))
 	case "env.yaml":
 		var ef config.EnvFile
 		return config.StrictUnmarshal(content, &ef, config.DefaultSafeYAMLOptions)
@@ -382,7 +377,7 @@ func (p *OsFileProvider) saveHistory(path string) {
 	// O-05-002 修复：读取配置替代硬编码 50
 	maxVersions := p.MaxVersions
 	if maxVersions <= 0 {
-		maxVersions = 50 // 默认值（兜底，正常应从配置传入）
+		maxVersions = config.DefaultFileHistoryVersions
 	}
 	// 重新读取目录（含刚写入的新版本），超限时删除最旧版本
 	if entries, err := os.ReadDir(histDir); err == nil && len(entries) > maxVersions {

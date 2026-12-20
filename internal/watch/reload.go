@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
@@ -28,9 +29,9 @@ type ReloadResult struct {
 }
 
 // ReloadManager 配置热重载管理器
-// REQ-F-027: 管理配置变更的分类和待生效变更的追踪
-// 方法由调用方在同一个 goroutine 中串行调用，不需要并发保护
+// REQ-F-027 / A-06-2: 使用 mu sync.RWMutex 保护 pendingChanges，支持 API 层并发读取与清理
 type ReloadManager struct {
+	mu             sync.RWMutex
 	discovery      *Discovery
 	pendingChanges map[string]*PendingChange // key=服务名或"global"
 }
@@ -69,7 +70,35 @@ func (rm *ReloadManager) Reload(oldResult, newResult *DiscoveryResult) *ReloadRe
 	// 4. 对比服务级扩展配置
 	rm.compareServiceExtensions(oldResult, newResult, result)
 
+	// 5. 对比虚拟系统配置（system.yaml → 绑定该虚拟系统的服务标记待生效，A-06-1）
+	rm.compareSystems(oldResult, newResult, result)
+
 	return result
+}
+
+// compareSystems 对比虚拟系统配置变更，对绑定该系统的未删服务生成待生效变更（A-06-1）。
+func (rm *ReloadManager) compareSystems(oldResult, newResult *DiscoveryResult, result *ReloadResult) {
+	if oldResult == nil || newResult == nil {
+		return
+	}
+	oldSystems := oldResult.SystemsSnapshot()
+	newSystems := newResult.SystemsSnapshot()
+	for sysName, oldSys := range oldSystems {
+		newSys, exists := newSystems[sysName]
+		if !exists || oldSys == nil || newSys == nil || newSys.Config == nil {
+			continue
+		}
+		changes := ClassifyChange(newSys.ConfigPath, oldSys.Config, newSys.Config)
+		if len(changes) == 0 {
+			continue
+		}
+		for svcName, svc := range newResult.Services {
+			if svc == nil || svc.Config == nil || svc.Config.System != sysName {
+				continue
+			}
+			rm.processChanges(svcName, changes, result)
+		}
+	}
 }
 
 // compareConfig 对比全局配置变更
@@ -142,6 +171,36 @@ func (rm *ReloadManager) compareGlobalExtensions(oldResult, newResult *Discovery
 			// 全局扩展的变更归属到 "global" 键
 			rm.processChanges("global", changes, result)
 		}
+		rm.compareExtensionEnv("global", oldExt, newExt, result)
+	}
+}
+
+func (rm *ReloadManager) compareExtensionEnv(scopeKey string, oldExt, newExt *ExtensionEntry, result *ReloadResult) {
+	if oldExt == nil || newExt == nil {
+		return
+	}
+	if newExt.EnvPath == "" && oldExt.EnvPath == "" {
+		return
+	}
+	envPath := newExt.EnvPath
+	if envPath == "" {
+		envPath = oldExt.EnvPath
+	}
+	oldContent := oldExt.EnvContent
+	if oldContent == nil && oldExt.EnvPath != "" {
+		oldContent = readFileIfExists(oldExt.EnvPath)
+	}
+	newContent := newExt.EnvContent
+	if newContent == nil && newExt.EnvPath != "" {
+		newContent = readFileIfExists(newExt.EnvPath)
+	}
+	if oldExt.EnvPath != newExt.EnvPath || !bytes.Equal(oldContent, newContent) {
+		rm.processChanges(scopeKey, []ClassifiedChange{{
+			File:     envPath,
+			Category: CategoryNextRun,
+			Fields:   []string{"env"},
+			Detail:   "扩展环境变量已更新，下次运行生效",
+		}}, result)
 	}
 }
 
@@ -164,6 +223,7 @@ func (rm *ReloadManager) compareServiceExtensions(oldResult, newResult *Discover
 			if len(changes) > 0 {
 				rm.processChanges(svcName, changes, result)
 			}
+			rm.compareExtensionEnv(svcName, oldExt, newExt, result)
 		}
 	}
 }
@@ -201,18 +261,40 @@ func (rm *ReloadManager) processChanges(serviceName string, changes []Classified
 		}
 		result.PendingChanges = append(result.PendingChanges, pc)
 
-		// 同时更新 ReloadManager 内部的 pendingChanges 缓存
+		// 同时更新 ReloadManager 内部的 pendingChanges 缓存（加锁 + 按 File+Category+Fields 去重，A-06-2）
+		rm.mu.Lock()
 		if existing, ok := rm.pendingChanges[key]; ok {
-			existing.Changes = append(existing.Changes, pendingChanges...)
+			existing.Changes = mergeUniqueChanges(existing.Changes, pendingChanges)
 			existing.DetectedAt = time.Now()
 		} else {
+			copied := append([]ClassifiedChange(nil), pendingChanges...)
 			rm.pendingChanges[key] = &PendingChange{
 				ServiceName: serviceName,
-				Changes:     pendingChanges,
+				Changes:     copied,
 				DetectedAt:  time.Now(),
 			}
 		}
+		rm.mu.Unlock()
 	}
+}
+
+func mergeUniqueChanges(existing, incoming []ClassifiedChange) []ClassifiedChange {
+	seen := make(map[string]struct{}, len(existing))
+	changeKey := func(c ClassifiedChange) string {
+		return fmt.Sprintf("%s|%s|%v", c.File, c.Category, c.Fields)
+	}
+	for _, c := range existing {
+		seen[changeKey(c)] = struct{}{}
+	}
+	out := append([]ClassifiedChange(nil), existing...)
+	for _, c := range incoming {
+		k := changeKey(c)
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // GetPendingChanges 获取指定服务的待生效变更
@@ -224,8 +306,15 @@ func (rm *ReloadManager) GetPendingChanges(serviceName string) []PendingChange {
 		key = "global"
 	}
 
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
 	if pc, ok := rm.pendingChanges[key]; ok {
-		return []PendingChange{*pc}
+		cp := PendingChange{
+			ServiceName: pc.ServiceName,
+			Changes:     append([]ClassifiedChange(nil), pc.Changes...),
+			DetectedAt:  pc.DetectedAt,
+		}
+		return []PendingChange{cp}
 	}
 	return nil
 }
@@ -237,7 +326,9 @@ func (rm *ReloadManager) ClearPendingChanges(serviceName string) {
 	if key == "" {
 		key = "global"
 	}
+	rm.mu.Lock()
 	delete(rm.pendingChanges, key)
+	rm.mu.Unlock()
 }
 
 // ReloadConfig 对比全局配置变更的便捷方法

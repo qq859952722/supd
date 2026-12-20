@@ -65,17 +65,30 @@ function TaskItem({
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
           <a
-            href={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}` : `/extensions/${encodeURIComponent(task.extensionName)}`}
+            href={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
             className="text-sm font-medium text-[var(--color-text-primary)] hover:text-[var(--color-brand-primary)] truncate"
           >
             {task.extensionName}
           </a>
+          {task.serviceName && (
+            <span className="text-xs text-[var(--color-text-tertiary)]">({task.serviceName})</span>
+          )}
           <span className="text-xs text-[var(--color-text-tertiary)]">{task.action}</span>
         </div>
-        {task.resultMsg && (task.status === 'failed' || task.status === 'timeout' || task.status === 'killed') && (
-          <p className="mt-0.5 text-xs text-[var(--color-text-error)] truncate" title={task.resultMsg}>
-            {task.resultMsg}
-          </p>
+        {(task.status === 'failed' || task.status === 'timeout' || task.status === 'killed') && (
+          <div className="mt-0.5 flex items-center gap-2 text-xs">
+            {task.resultMsg && (
+              <p className="text-[var(--color-text-error)] truncate" title={task.resultMsg}>
+                {task.resultMsg}
+              </p>
+            )}
+            <a
+              href={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
+              className="shrink-0 text-[var(--color-brand-primary)] hover:underline"
+            >
+              查看日志
+            </a>
+          </div>
         )}
         <div className="mt-1 flex items-center gap-2">
           {/* 进度条 */}
@@ -115,6 +128,8 @@ interface BottomDrawerProps {
 export function BottomDrawer({ tasks = [], onCancelTask }: BottomDrawerProps) {
   const [isExpanded, setIsExpanded] = useState(false)
   const [visibleTasks, setVisibleTasks] = useState<RunningTask[]>(tasks)
+  // E-EX-06 修复：记录用户手动关闭时的任务 ID，避免 3s 轮询反复把已完成任务重开
+  const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set())
 
   // 60秒淡出已完成任务
   useEffect(() => {
@@ -122,11 +137,12 @@ export function BottomDrawer({ tasks = [], onCancelTask }: BottomDrawerProps) {
     const active = tasks.filter((task) => {
       // running/pending 视为活跃任务，常驻显示
       if (task.status === 'running' || task.status === 'pending') return true
+      if (dismissedIds.has(task.id)) return false
       if (task.completedAt && now - task.completedAt < FADE_OUT_MS) return true
       return false
     })
     setVisibleTasks(active)
-  }, [tasks])
+  }, [tasks, dismissedIds])
 
   // 定时清理已淡出任务
   useEffect(() => {
@@ -183,7 +199,14 @@ export function BottomDrawer({ tasks = [], onCancelTask }: BottomDrawerProps) {
         {runningCount === 0 && (
           <button
             type="button"
-            onClick={() => setVisibleTasks([])}
+            onClick={() => {
+              setDismissedIds((prev) => {
+                const next = new Set(prev)
+                visibleTasks.forEach((t) => next.add(t.id))
+                return next
+              })
+              setVisibleTasks([])
+            }}
             className="ml-3 rounded p-1 text-[var(--color-text-tertiary)] hover:bg-[var(--color-surface-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
             title="关闭状态栏"
           >

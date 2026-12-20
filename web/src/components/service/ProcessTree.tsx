@@ -103,7 +103,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
 
   const { data, refetch, isLoading } = useQuery({
     queryKey: ['service-processes', serviceName],
-    queryFn: () => apiGet<ProcessesResponse>(`/api/services/${encodeURIComponent(serviceName)}/processes`),
+    queryFn: () => apiGet<ProcessesResponse>(`/api/services/${encodeURIComponent(serviceName)}/processes`, undefined, true),
     refetchInterval: isAutoRefresh ? 10_000 : false,
     enabled: isAutoRefresh,
   })
@@ -212,7 +212,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
       <Card className="border-amber-500/40">
         <CardHeader>
           <div className="flex items-center justify-between">
-            <CardTitle className="flex items-center gap-2 text-sm text-amber-500">
+            <CardTitle className="flex items-center gap-2 text-sm text-[var(--color-text-warning)]">
               <ShieldAlert className="h-4 w-4" />
               检测到 {escapedOrphans.length} 个脱离进程组的关联孤儿进程
             </CardTitle>

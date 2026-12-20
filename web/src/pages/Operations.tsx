@@ -74,7 +74,7 @@ export default function OperationsPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   // 通知中心"查看关联执行"跳转入口：/operations?execution=<id> 直接打开对应详情抽屉
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const urlExecution = searchParams.get('execution')
 
   // 操作卡片
@@ -203,11 +203,19 @@ export default function OperationsPage() {
 
   const runningId = runMutation.isPending ? (runMutation.variables?.id ?? null) : null
 
-  // 抽屉（URL 参数联动：/operations?execution=<id> 响应打开/切换对应详情）
-  const [selectedId, setSelectedId] = useState<string | null>(urlExecution)
+  // 抽屉（URL 参数双向联动：/operations?execution=<id>）
+  const [selectedId, setSelectedIdState] = useState<string | null>(urlExecution)
+  const setSelectedId = (id: string | null) => {
+    setSelectedIdState(id)
+    if (id) {
+      setSearchParams({ execution: id }, { replace: true })
+    } else if (searchParams.has('execution')) {
+      setSearchParams({}, { replace: true })
+    }
+  }
   useEffect(() => {
     if (urlExecution) {
-      setSelectedId(urlExecution)
+      setSelectedIdState(urlExecution)
     }
   }, [urlExecution])
   const { data: execDetail, isError: execDetailError } = useQuery({

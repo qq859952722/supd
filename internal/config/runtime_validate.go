@@ -123,12 +123,16 @@ func detectAliasCycles(registry *RuntimeRegistry) {
 				break
 			}
 			if visited[cur.Path] {
-				// 检测到循环：构造链路信息便于用户定位
-				slog.Warn("runtime alias cycle detected, please review runtime configuration",
-					"alias", alias,
-					"path", entry.Path,
-					"cycle_node", cur.Path,
-				)
+				// K-03-1 修复：标记循环别名不可用并经 warnRuntimeOnce 去重告警
+				entry.Available = false
+				entry.UnavailableReason = "alias_cycle"
+				if warnRuntimeOnce(entry) {
+					slog.Warn("runtime alias cycle detected, please review runtime configuration",
+						"alias", alias,
+						"path", entry.Path,
+						"cycle_node", cur.Path,
+					)
+				}
 				break
 			}
 			visited[cur.Path] = true

@@ -331,17 +331,23 @@ func shouldSkipDir(baseDir, path string) bool {
 	if strings.HasPrefix(base, ".") {
 		return true
 	}
-	// 跳过已知运行时数据目录
-	switch base {
-	case "data", "bin", "logs", "history", "cache", "tmp", "temp", "run":
-		return true
-	}
-	// 严格跳过 systems/<name>/rootfs 整个子树，防止数千个发行版目录耗尽 inotify watch
+	// 跳过已知运行时数据目录（A-08-1：豁免实体目录本身，避免误伤名为 data/logs/bin 等的合法服务/扩展/系统）
 	if rel, err := filepath.Rel(baseDir, path); err == nil {
 		parts := strings.Split(rel, string(filepath.Separator))
+		// 严格跳过 systems/<name>/rootfs 整个子树，防止数千个发行版目录耗尽 inotify watch
 		if len(parts) >= 3 && parts[0] == "systems" && parts[2] == "rootfs" {
 			return true
 		}
+		// 实体目录白名单层级：services/<name>、extensions/<name>、systems/<name>、services/<svc>/extensions/<name>
+		isEntityDir := (len(parts) == 2 && (parts[0] == "services" || parts[0] == "extensions" || parts[0] == "systems")) ||
+			(len(parts) == 4 && parts[0] == "services" && parts[2] == "extensions")
+		if isEntityDir {
+			return false
+		}
+	}
+	switch base {
+	case "data", "bin", "logs", "history", "cache", "tmp", "temp", "run":
+		return true
 	}
 	return false
 }

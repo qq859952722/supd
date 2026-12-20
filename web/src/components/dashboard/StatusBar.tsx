@@ -56,9 +56,9 @@ export function StatusBar() {
     refetchInterval: 10_000,
   })
 
-  // P-03-01: 获取服务列表用于健康度聚合（silent 避免错误 toast 干扰）
+  // P-03-01: 获取服务列表用于健康度聚合（复用 services-list 缓存）
   const { data: servicesData, isError: servicesError } = useQuery({
-    queryKey: ['status-bar-services'],
+    queryKey: ['services-list'],
     queryFn: () => apiGet<ServicesResponse>('/api/services', undefined, true),
     refetchInterval: 5_000,
   })
@@ -112,7 +112,7 @@ export function StatusBar() {
           onClick={() => navigate('/orphans')}
           className="ml-auto flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-[var(--color-surface-hover)]"
         >
-          <ShieldAlert className={`h-3.5 w-3.5 ${(data.orphan_count ?? 0) > 0 ? 'text-amber-500' : 'text-[var(--color-text-success)]'}`} />
+          <ShieldAlert className={`h-3.5 w-3.5 ${(data.orphan_count ?? 0) > 0 ? 'text-[var(--color-text-warning)]' : 'text-[var(--color-text-success)]'}`} />
           <Badge variant={(data.orphan_count ?? 0) > 0 ? 'warning' : 'success'}>
             {(data.orphan_count ?? 0) > 0
               ? `孤儿进程: ${data.orphan_count}`

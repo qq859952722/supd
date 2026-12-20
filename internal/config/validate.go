@@ -122,17 +122,20 @@ func ValidateConfig(cfg *Config) error {
 	if !validPolicies[d.Policy] {
 		return fmt.Errorf("defaults.restart.policy: invalid value %q, must be one of: always, on-failure, never", d.Policy)
 	}
-	if d.BackoffMs <= 0 {
-		return fmt.Errorf("defaults.restart.backoff_ms: must be positive, got %d", d.BackoffMs)
+	if d.BackoffMs != nil && *d.BackoffMs <= 0 {
+		return fmt.Errorf("defaults.restart.backoff_ms: must be positive, got %d", *d.BackoffMs)
 	}
-	if d.MaxBackoffMs < d.BackoffMs {
-		return fmt.Errorf("defaults.restart.max_backoff_ms (%d) must be >= backoff_ms (%d)", d.MaxBackoffMs, d.BackoffMs)
+	if d.BackoffMs != nil && d.MaxBackoffMs != nil && *d.MaxBackoffMs < *d.BackoffMs {
+		return fmt.Errorf("defaults.restart.max_backoff_ms (%d) must be >= backoff_ms (%d)", *d.MaxBackoffMs, *d.BackoffMs)
 	}
-	if d.Multiplier <= 0 {
-		return fmt.Errorf("defaults.restart.multiplier: must be positive, got %d", d.Multiplier)
+	if d.Multiplier != nil && *d.Multiplier < 1 {
+		return fmt.Errorf("defaults.restart.multiplier: must be >= 1, got %d", *d.Multiplier)
 	}
-	if d.ResetAfterSeconds < 0 {
-		return fmt.Errorf("defaults.restart.reset_after_seconds: must be non-negative, got %d", d.ResetAfterSeconds)
+	if d.MaxRetries != nil && *d.MaxRetries < 0 {
+		return fmt.Errorf("defaults.restart.max_retries: must be non-negative, got %d", *d.MaxRetries)
+	}
+	if d.ResetAfterSeconds != nil && *d.ResetAfterSeconds < 0 {
+		return fmt.Errorf("defaults.restart.reset_after_seconds: must be non-negative, got %d", *d.ResetAfterSeconds)
 	}
 
 	// runtimes 键名校验：不允许空键或包含特殊字符

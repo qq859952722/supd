@@ -268,23 +268,23 @@ func validateRestart(r *RestartConfig) error {
 	if !validRestartPolicies[r.Policy] {
 		return fmt.Errorf("restart.policy: invalid value %q, must be one of: always, on-failure, never", r.Policy)
 	}
-	if r.BackoffMs < 0 {
-		return fmt.Errorf("restart.backoff_ms: must be non-negative, got %d", r.BackoffMs)
+	if r.BackoffMs != nil && *r.BackoffMs < 0 {
+		return fmt.Errorf("restart.backoff_ms: must be non-negative, got %d", *r.BackoffMs)
 	}
-	if r.MaxBackoffMs < 0 {
-		return fmt.Errorf("restart.max_backoff_ms: must be non-negative, got %d", r.MaxBackoffMs)
+	if r.MaxBackoffMs != nil && *r.MaxBackoffMs < 0 {
+		return fmt.Errorf("restart.max_backoff_ms: must be non-negative, got %d", *r.MaxBackoffMs)
 	}
-	if r.BackoffMs > 0 && r.MaxBackoffMs > 0 && r.MaxBackoffMs < r.BackoffMs {
-		return fmt.Errorf("restart.max_backoff_ms (%d) must be >= backoff_ms (%d)", r.MaxBackoffMs, r.BackoffMs)
+	if r.BackoffMs != nil && r.MaxBackoffMs != nil && *r.BackoffMs > 0 && *r.MaxBackoffMs > 0 && *r.MaxBackoffMs < *r.BackoffMs {
+		return fmt.Errorf("restart.max_backoff_ms (%d) must be >= backoff_ms (%d)", *r.MaxBackoffMs, *r.BackoffMs)
 	}
-	if r.Multiplier < 0 {
-		return fmt.Errorf("restart.multiplier: must be non-negative, got %d", r.Multiplier)
+	if r.Multiplier != nil && *r.Multiplier < 1 {
+		return fmt.Errorf("restart.multiplier: must be >= 1, got %d", *r.Multiplier)
 	}
-	if r.MaxRetries < 0 {
-		return fmt.Errorf("restart.max_retries: must be non-negative, got %d", r.MaxRetries)
+	if r.MaxRetries != nil && *r.MaxRetries < 0 {
+		return fmt.Errorf("restart.max_retries: must be non-negative, got %d", *r.MaxRetries)
 	}
-	if r.ResetAfterSeconds < 0 {
-		return fmt.Errorf("restart.reset_after_seconds: must be non-negative, got %d", r.ResetAfterSeconds)
+	if r.ResetAfterSeconds != nil && *r.ResetAfterSeconds < 0 {
+		return fmt.Errorf("restart.reset_after_seconds: must be non-negative, got %d", *r.ResetAfterSeconds)
 	}
 	return nil
 }

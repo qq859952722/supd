@@ -64,7 +64,7 @@ export function ExtensionTasks() {
   const scheduled = extensions.filter(e => e.enabled && (e.trigger_type === 'on_schedule'))
 
   const isLoading = extLoading && runsLoading
-  const isError = extError && runsError
+  const isError = extError || runsError
 
   return (
     <Card>

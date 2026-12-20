@@ -51,8 +51,8 @@ func TestShouldRestart_OnFailure(t *testing.T) {
 		{"exit 137", 137, false, 0, true},
 		{"killed by SIGKILL (not SIGTERM/SIGINT)", 0, true, syscall.SIGKILL, true},
 		{"killed by SIGUSR1", 0, true, syscall.SIGUSR1, true},
-		{"killed by SIGTERM (manual stop)", 0, true, syscall.SIGTERM, false},
-		{"killed by SIGINT (manual stop)", 0, true, syscall.SIGINT, false},
+		{"killed by SIGTERM (external signal triggers restart)", 0, true, syscall.SIGTERM, true},
+		{"killed by SIGINT (external signal triggers restart)", 0, true, syscall.SIGINT, true},
 		{"not signaled exit 0", 0, false, 0, false},
 	}
 	for _, tt := range tests {

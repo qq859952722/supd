@@ -1,6 +1,8 @@
 package watch
 
 import (
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +26,7 @@ type ExtensionEntry struct {
 	Name        string                // 扩展名
 	ConfigPath  string                // meta.yaml 路径
 	EnvPath     string                // env.yaml 路径（可选）
+	EnvContent  []byte                // env.yaml 扫描时刻内容快照（A-06-4）
 	Meta        *config.ExtensionMeta // 解析后的配置（meta.yaml 解析失败时为 nil）
 	ParseError  string                // meta.yaml 解析失败时的错误信息（Meta 为 nil 时填充）
 	ServiceName string                // 服务级扩展所属的服务名，全局扩展为空
@@ -138,8 +141,24 @@ func (d *Discovery) Scan() *DiscoveryResult {
 	d.discoverGlobalExtensions(result)
 	d.discoverRuntimes(result)
 	d.validateSystemReferences(result)
+	d.warnMissingDependencies(result)
 
 	return result
+}
+
+// warnMissingDependencies 对 depends_on 引用不存在的服务输出 WARN（K-01-2，不记 DiscoveryError 以保持 reload 契约）。
+func (d *Discovery) warnMissingDependencies(result *DiscoveryResult) {
+	for svcName, svc := range result.Services {
+		if svc == nil || svc.Config == nil {
+			continue
+		}
+		for _, dep := range svc.Config.DependsOn {
+			if _, ok := result.Services[dep]; !ok {
+				slog.Warn("service depends_on references non-existent service",
+					"service", svcName, "dependency", dep, "config", svc.ConfigPath)
+			}
+		}
+	}
 }
 
 // discoverSystems 扫描 baseDir/systems/ 发现虚拟系统。
@@ -278,6 +297,10 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 
 		// REQ-F-025: 调用 config.LoadService() 解析
 		cfg, err := config.LoadService(configPath)
+		if err == nil && cfg.Name != "" && cfg.Name != svcName {
+			// K-01-1 裁决 3A：service.yaml name 与目录名强校验一致（对齐 system.yaml）
+			err = fmt.Errorf("service.yaml name %q does not match directory name %q", cfg.Name, svcName)
+		}
 		if err != nil {
 			result.Errors = append(result.Errors, DiscoveryError{
 				Path:    configPath,
@@ -357,6 +380,10 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 		}
 
 		meta, err := config.LoadExtension(metaPath)
+		if err == nil && meta.Name != "" && meta.Name != extName {
+			// K-01-1 裁决 3A：meta.yaml name 与目录名强校验一致（对齐 system.yaml）
+			err = fmt.Errorf("meta.yaml name %q does not match directory name %q", meta.Name, extName)
+		}
 		if err == nil {
 			err = config.ValidateExtensionForScope(meta, false)
 		}
@@ -393,6 +420,9 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 		envPath := filepath.Join(extSubDir, "env.yaml")
 		if _, err := os.Stat(envPath); err == nil {
 			extEntry.EnvPath = envPath
+			if content, rerr := os.ReadFile(envPath); rerr == nil {
+				extEntry.EnvContent = content
+			}
 		}
 
 		result.GlobalExts[extName] = extEntry
@@ -483,6 +513,10 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 		}
 
 		meta, err := config.LoadExtension(metaPath)
+		if err == nil && meta.Name != "" && meta.Name != extName {
+			// K-01-1 裁决 3A：meta.yaml name 与目录名强校验一致（对齐 system.yaml）
+			err = fmt.Errorf("meta.yaml name %q does not match directory name %q", meta.Name, extName)
+		}
 		if err == nil {
 			err = config.ValidateExtensionForScope(meta, true)
 		}
@@ -518,6 +552,9 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 		envPath := filepath.Join(extSubDir, "env.yaml")
 		if _, err := os.Stat(envPath); err == nil {
 			extEntry.EnvPath = envPath
+			if content, rerr := os.ReadFile(envPath); rerr == nil {
+				extEntry.EnvContent = content
+			}
 		}
 
 		svcEntry.Extensions[extName] = extEntry

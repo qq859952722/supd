@@ -7,6 +7,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -115,10 +116,11 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// D-04-01: 读取前检查文件大小，防止 os.ReadFile 全量读入大文件导致 OOM
+	// D-04-01 / H-04-001: 读取前检查文件大小；不向客户端回显服务端绝对路径
 	info, err := os.Stat(validatedPath)
 	if err != nil {
-		respondError(w, errors.ErrFileNotFound, err.Error())
+		slog.Debug("read file stat failed", "path", validatedPath, "error", err)
+		respondError(w, errors.ErrFileNotFound, "file not found")
 		return
 	}
 	if info.Size() > MaxReadFileSize {
@@ -128,7 +130,8 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 
 	content, err := s.fileProvider.ReadFile(validatedPath)
 	if err != nil {
-		respondError(w, errors.ErrFileNotFound, err.Error())
+		slog.Debug("read file failed", "path", validatedPath, "error", err)
+		respondError(w, errors.ErrFileNotFound, "failed to read file")
 		return
 	}
 
@@ -390,8 +393,13 @@ func (s *Server) handleRollbackFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Version <= 0 {
+		respondError(w, errors.ErrInvalidRequest, "version must be positive")
+		return
+	}
+
 	if err := s.fileProvider.RollbackFile(validatedPath, req.Version); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -544,12 +552,14 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// 父目录可能不存在，先 CreateFile 的等价路径：通过 fileProvider 创建父目录
 		if mkdirErr := os.MkdirAll(filepath.Dir(destPath), 0755); mkdirErr != nil {
-			respondError(w, errors.ErrInternal, "failed to prepare upload directory: "+mkdirErr.Error())
+			slog.Warn("prepare upload directory failed", "path", destPath, "error", mkdirErr)
+			respondError(w, errors.ErrInternal, "failed to prepare upload directory")
 			return
 		}
 		tmpFile, err = os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
-			respondError(w, errors.ErrInternal, "failed to create temp file: "+err.Error())
+			slog.Warn("create upload temp file failed", "path", tmpPath, "error", err)
+			respondError(w, errors.ErrInternal, "failed to create upload temporary file")
 			return
 		}
 	}
@@ -560,12 +570,14 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	closeErr := tmpFile.Close()
 	if closeErr != nil {
 		os.Remove(tmpPath)
-		respondError(w, errors.ErrInternal, "failed to flush uploaded file: "+closeErr.Error())
+		slog.Warn("flush uploaded file failed", "path", tmpPath, "error", closeErr)
+		respondError(w, errors.ErrInternal, "failed to flush uploaded file")
 		return
 	}
 	if copyErr != nil {
 		os.Remove(tmpPath)
-		respondError(w, errors.ErrInternal, "failed to write uploaded file: "+copyErr.Error())
+		slog.Warn("write uploaded file failed", "path", tmpPath, "error", copyErr)
+		respondError(w, errors.ErrInternal, "failed to write uploaded file")
 		return
 	}
 	if written > int64(MaxUploadSize) {
@@ -577,7 +589,8 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	// 原子重命名到目标路径
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		os.Remove(tmpPath)
-		respondError(w, errors.ErrFilePermission, "failed to finalize upload: "+err.Error())
+		slog.Warn("finalize upload failed", "path", destPath, "error", err)
+		respondError(w, errors.ErrFilePermission, "failed to finalize upload")
 		return
 	}
 

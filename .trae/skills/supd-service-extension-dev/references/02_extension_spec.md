@@ -71,6 +71,8 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 
 > **启动期运行时保障（自 v0.1.2）**：系统在服务与扩展启动前已完成 `config.yaml` 声明运行时及扫描运行时的预加载，因此在 `pre_start` 阶段（`supd_lifecycle` 与 `service_lifecycle`）即可直接使用 `runtime: tjs` 等配置运行时。
 
+> **作用域与命名空间隔离**：全局扩展与服务级扩展允许同名，服务级扩展在 API/CLI 中必须显式指定 `?service=<svc>`（或 `--service <svc>`），全局写/运行端点拒绝越权操作服务级扩展。扩展启用或继承虚拟系统时自动注入只读 `SUPD_VIRTUAL_SYSTEM=<sys>`；失败重试记录附带只读 `retry_attempt` 字段标识重试序号。
+
 > **actions 字段约束**：
 > - `actions[].id` 必填，且在整个 actions 列表中唯一（重复 id 校验报错）。
 > - `actions[].label` 必填（不能为空字符串）。

@@ -47,6 +47,8 @@ type Server struct {
 	snapEngine            *guard.ProcessSnapshotEngine
 	orphanGuard           *guard.OrphanGuard
 	storageGuard          *guard.StorageGuard
+	reloadManager         *watch.ReloadManager
+	reloadCallback        func(source string) *ReloadCallbackResult
 	eventRing             *EventRingBuffer
 	longPollLimiter      *LongPollLimiter
 	pathValidator        *PathValidator
@@ -99,6 +101,9 @@ func (s *Server) SetProviders(
 	s.taskProvider = taskProvider
 	s.cronProvider = cronProvider
 	s.settingsProvider = settingsProvider
+	if csp, ok := settingsProvider.(*ConfigSettingsProvider); ok && csp.OnConfigUpdated == nil {
+		csp.OnConfigUpdated = s.UpdateConfig
+	}
 	s.runtimeProvider = runtimeProvider
 	s.systemProvider = systemProvider
 	s.fileProvider = fileProvider
@@ -179,13 +184,11 @@ func (s *Server) setupMiddleware() {
 				return st.AuthMode, st.AuthToken, st.LocalNetworks
 			}
 		}
-		if s.config != nil {
-			s.httpServerMu.RLock()
-			cfg := s.config
-			s.httpServerMu.RUnlock()
-			if cfg != nil {
-				return cfg.Settings.AuthMode, cfg.Settings.AuthToken, cfg.Settings.LocalNetworks
-			}
+		s.httpServerMu.RLock()
+		cfg := s.config
+		s.httpServerMu.RUnlock()
+		if cfg != nil {
+			return cfg.Settings.AuthMode, cfg.Settings.AuthToken, cfg.Settings.LocalNetworks
 		}
 		return "", "", nil
 	}))
@@ -258,6 +261,25 @@ func (s *Server) SetGuardEngines(snap *guard.ProcessSnapshotEngine, orphan *guar
 	s.snapEngine = snap
 	s.orphanGuard = orphan
 	s.storageGuard = storage
+}
+
+// ReloadCallbackResult 统一热重载回调结果（A-06-3）。
+type ReloadCallbackResult struct {
+	Discovery        *watch.DiscoveryResult
+	ImmediateChanges int
+	PendingChanges   int
+	ErrorCount       int
+	ErrorDetails     []map[string]string
+}
+
+// SetReloadManager 注入热重载管理器，供服务详情页展示待生效变更（A-06-2）。
+func (s *Server) SetReloadManager(rm *watch.ReloadManager) {
+	s.reloadManager = rm
+}
+
+// SetReloadCallback 注入统一热重载回调，使 POST /api/reload 与服务写操作共用 applyReload 链路（A-06-3）。
+func (s *Server) SetReloadCallback(fn func(source string) *ReloadCallbackResult) {
+	s.reloadCallback = fn
 }
 
 // SettingsProvider 返回已注入的 SettingsProvider。
@@ -488,11 +510,11 @@ func (s *Server) setupRoutes() {
 		})
 	})
 
-	// N-01-001 修复：未知路由返回结构化JSON而非裸文本
+	// N-01-001 / WP7-004 修复：未知路由与方法不允许返回结构化 JSON，且严格遵守 26 错误码红线（复用 INVALID_REQUEST）
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusNotFound, map[string]any{
 			"error": map[string]any{
-				"code":    "NOT_FOUND",
+				"code":    string(errors.ErrInvalidRequest),
 				"message": "endpoint not found: " + r.URL.Path,
 			},
 		})
@@ -500,7 +522,7 @@ func (s *Server) setupRoutes() {
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{
 			"error": map[string]any{
-				"code":    "METHOD_NOT_ALLOWED",
+				"code":    string(errors.ErrInvalidRequest),
 				"message": fmt.Sprintf("method %s not allowed for %s", r.Method, r.URL.Path),
 			},
 		})

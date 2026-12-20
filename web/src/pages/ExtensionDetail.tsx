@@ -2,6 +2,7 @@
 // 4个标签页：概览、配置（可视化表单）、环境变量（可视化）、运行历史
 
 import { useParams, useNavigate, useSearchParams } from 'react-router'
+import YAML from 'yaml'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
@@ -23,6 +24,7 @@ import {
   type EnvEntry,
   parseEnvYaml,
   serializeEnvYaml,
+  validateEnvEntries,
   yamlStr,
   isSensitiveKey,
 } from '@/lib/env-yaml'
@@ -83,7 +85,7 @@ interface ExtensionAction {
   enabled?: boolean
 }
 
-function OverviewTab({ ext, name }: { ext: Record<string, unknown>; name: string }) {
+function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; name: string; service?: string }) {
   const queryClient = useQueryClient()
   const { runExtension } = useTaskToast()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
@@ -92,19 +94,28 @@ function OverviewTab({ ext, name }: { ext: Record<string, unknown>; name: string
 
   // 检查是否有 env.yaml（env_path 非空即认为有环境变量）
   const hasEnv = !!ext.env_path
+  const serviceQuery = service ? `?service=${encodeURIComponent(service)}` : ''
 
-  // E-02 修复：silent=true 避免与 onError 重复 toast，提取后端错误消息
+  // E-02 / E-EX-01 修复：携带 ?service= 作用域，避免全局端点误操作服务级扩展
   const toggleMutation = useMutation({
-    mutationFn: () => apiPut(`/api/extensions/${encodeURIComponent(name)}`, { enabled: !(String(ext.enabled) === 'true') }, true),
+    mutationFn: () =>
+      apiPut(
+        `/api/extensions/${encodeURIComponent(name)}${serviceQuery}`,
+        { enabled: !(String(ext.enabled) === 'true') },
+        true,
+      ),
     onSuccess: () => {
       toast.success('扩展状态已更新')
-      queryClient.invalidateQueries({ queryKey: ['extension', name] })
+      queryClient.invalidateQueries({ queryKey: ['extension', name, service ?? ''] })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '更新扩展状态失败')) },
   })
 
   const deleteMutation = useMutation({
-    mutationFn: () => apiDelete(`/api/extensions/${encodeURIComponent(name)}`, true),
+    mutationFn: () =>
+      service
+        ? apiDelete(`/api/services/${encodeURIComponent(service)}/extensions/${encodeURIComponent(name)}`, true)
+        : apiDelete(`/api/extensions/${encodeURIComponent(name)}`, true),
     onSuccess: () => {
       toast.success('扩展已删除')
       setShowDeleteDialog(false)
@@ -115,9 +126,9 @@ function OverviewTab({ ext, name }: { ext: Record<string, unknown>; name: string
   })
 
   const handleExport = async () => {
-    // REQ-2.12.1: 调用后端 export 端点下载 .tar.gz
+    // REQ-2.12.1 / E-EX-01: 调用后端 export 端点下载 .tar.gz（带 ?service= 作用域）
     try {
-      const url = `/api/extensions/${encodeURIComponent(name)}/export`
+      const url = `/api/extensions/${encodeURIComponent(name)}/export${serviceQuery}`
       const response = await apiFetchRaw(url)
       if (!response.ok) throw new Error(`导出失败: ${response.status}`)
       const blob = await response.blob()
@@ -215,7 +226,7 @@ function OverviewTab({ ext, name }: { ext: Record<string, unknown>; name: string
                     <Button
                       variant={action.button_style ?? 'default'}
                       size="sm"
-                      onClick={() => runExtension({ extensionName: name, action: action.id })}
+                      onClick={() => runExtension({ extensionName: name, action: action.id, serviceName: service })}
                     >
                       <Play className="h-4 w-4" />
                       {action.label ?? action.id}
@@ -240,7 +251,7 @@ function OverviewTab({ ext, name }: { ext: Record<string, unknown>; name: string
                 <Button
                   variant="primary"
                   size="sm"
-                  onClick={() => runExtension({ extensionName: name })}
+                  onClick={() => runExtension({ extensionName: name, serviceName: service })}
                 >
                   <Play className="h-4 w-4" />
                   {t.extension.run}
@@ -545,103 +556,129 @@ function parseExtConfig(yaml: string): ExtConfigForm {
   return form
 }
 
-// 序列化表单状态为 meta.yaml 文本
-function serializeExtConfig(form: ExtConfigForm): string {
-  const lines: string[] = []
-  lines.push(`name: ${yamlStr(form.name)}`)
-  if (form.version) lines.push(`version: ${yamlStr(form.version)}`)
-  if (form.description) lines.push(`description: ${yamlStr(form.description)}`)
-  lines.push(`enabled: ${form.enabled}`)
-  if (form.runtime) lines.push(`runtime: ${yamlStr(form.runtime)}`)
-  lines.push(`entry: ${yamlStr(form.entry)}`)
-  if (form.timeout_seconds) lines.push(`timeout_seconds: ${form.timeout_seconds}`)
-  // §2.2.13: User 模式（run_as）与 UID 模式（run_as_uid/run_as_gid/run_as_groups）互斥，由 identityMode 决定
-  if (form.identityMode === 'uid') {
-    const uid = parseInt(form.run_as_uid, 10)
-    if (!isNaN(uid) && uid > 0) lines.push(`run_as_uid: ${uid}`)
-    const gid = parseInt(form.run_as_gid, 10)
-    if (!isNaN(gid) && gid > 0) lines.push(`run_as_gid: ${gid}`)
-    const groups = form.run_as_groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
-    if (groups.length) {
-      lines.push('run_as_groups:')
-      for (const g of groups) lines.push(`  - ${g}`)
+// E-03-02 修复：基于 yaml.parseDocument 原地更新已建模字段，保留注释与未建模字段（system/mounts/inherit_service_env/ui.icon/retry 等）
+function serializeExtConfig(form: ExtConfigForm, baseYaml?: string): string {
+  try {
+    const doc = baseYaml && baseYaml.trim() ? YAML.parseDocument(baseYaml) : new YAML.Document({})
+    if (!doc.contents || !YAML.isMap(doc.contents)) {
+      doc.contents = doc.createNode({})
     }
-  } else {
-    if (form.run_as) lines.push(`run_as: ${yamlStr(form.run_as)}`)
-  }
-  if (form.concurrency) lines.push(`concurrency: ${yamlStr(form.concurrency)}`)
-
-  // ui
-  lines.push('ui:')
-  lines.push(`  show_logs: ${form.ui_show_logs}`)
-  lines.push(`  button_style: ${yamlStr(form.ui_button_style)}`)
-
-  // actions
-  if (form.actions.length > 0) {
-    lines.push('actions:')
-    for (const act of form.actions) {
-      lines.push(`  - id: ${yamlStr(act.id)}`)
-      if (act.label) lines.push(`    label: ${yamlStr(act.label)}`)
-      if (act.button_style) lines.push(`    button_style: ${yamlStr(act.button_style)}`)
-      if (act.operations.length > 0) {
-        lines.push('    operations:')
-        for (const op of act.operations) lines.push(`      - ${yamlStr(op)}`)
+    const setOrDel = (key: string, val: unknown) => {
+      if (val === undefined || val === '' || val === null) {
+        doc.delete(key)
+      } else {
+        doc.set(key, val)
       }
     }
-  }
+    doc.set('name', form.name)
+    setOrDel('version', form.version)
+    setOrDel('description', form.description)
+    doc.set('enabled', form.enabled)
+    setOrDel('runtime', form.runtime)
+    doc.set('entry', form.entry)
+    setOrDel('timeout_seconds', form.timeout_seconds || undefined)
 
-  // triggers
-  lines.push('triggers:')
-  lines.push(`  on_demand: ${form.triggers_on_demand}`)
-  if (form.triggers_on_schedule.length > 0) {
-    lines.push('  on_schedule:')
-    for (const s of form.triggers_on_schedule) {
-      lines.push(`    - cron: ${yamlStr(s.cron)}`)
-      lines.push(`      action: ${yamlStr(s.action)}`)
+    if (form.identityMode === 'uid') {
+      doc.delete('run_as')
+      const uid = parseInt(form.run_as_uid, 10)
+      setOrDel('run_as_uid', !isNaN(uid) && uid > 0 ? uid : undefined)
+      const gid = parseInt(form.run_as_gid, 10)
+      setOrDel('run_as_gid', !isNaN(gid) && gid > 0 ? gid : undefined)
+      const groups = form.run_as_groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
+      setOrDel('run_as_groups', groups.length > 0 ? groups : undefined)
+    } else {
+      doc.delete('run_as_uid')
+      doc.delete('run_as_gid')
+      doc.delete('run_as_groups')
+      setOrDel('run_as', form.run_as)
     }
-  }
-  if (form.triggers_service_lifecycle.length > 0) {
-    lines.push('  service_lifecycle:')
-    for (const s of form.triggers_service_lifecycle) {
-      lines.push(`    - event: ${yamlStr(s.event)}`)
-      lines.push(`      action: ${yamlStr(s.action)}`)
-    }
-  }
-  if (form.triggers_supd_lifecycle.length > 0) {
-    lines.push('  supd_lifecycle:')
-    for (const s of form.triggers_supd_lifecycle) {
-      lines.push(`    - event: ${yamlStr(s.event)}`)
-      lines.push(`      action: ${yamlStr(s.action)}`)
-    }
-  }
+    setOrDel('concurrency', form.concurrency)
 
-  return lines.join('\n') + '\n'
+    const existingUi = doc.get('ui', true)
+    const uiObj: Record<string, unknown> = existingUi && YAML.isMap(existingUi) ? existingUi.toJSON() : {}
+    uiObj.show_logs = form.ui_show_logs
+    uiObj.button_style = form.ui_button_style
+    doc.set('ui', uiObj)
+
+    if (form.actions.length > 0) {
+      doc.set('actions', form.actions.map((act) => ({
+        id: act.id,
+        ...(act.label ? { label: act.label } : {}),
+        ...(act.button_style ? { button_style: act.button_style } : {}),
+        ...(act.operations.length > 0 ? { operations: act.operations } : {}),
+      })))
+    } else {
+      doc.delete('actions')
+    }
+
+    const existingTrig = doc.get('triggers', true)
+    const trigObj: Record<string, unknown> = existingTrig && YAML.isMap(existingTrig) ? existingTrig.toJSON() : {}
+    trigObj.on_demand = form.triggers_on_demand
+    if (form.triggers_on_schedule.length > 0) {
+      const oldSched = Array.isArray(trigObj.on_schedule) ? trigObj.on_schedule as Array<Record<string, unknown>> : []
+      trigObj.on_schedule = form.triggers_on_schedule.map((s, idx) => ({
+        ...(oldSched[idx] ?? {}),
+        cron: s.cron,
+        action: s.action,
+      }))
+    } else {
+      delete trigObj.on_schedule
+    }
+    if (form.triggers_service_lifecycle.length > 0) {
+      trigObj.service_lifecycle = form.triggers_service_lifecycle.map((s) => ({ event: s.event, action: s.action }))
+    } else {
+      delete trigObj.service_lifecycle
+    }
+    if (form.triggers_supd_lifecycle.length > 0) {
+      trigObj.supd_lifecycle = form.triggers_supd_lifecycle.map((s) => ({ event: s.event, action: s.action }))
+    } else {
+      delete trigObj.supd_lifecycle
+    }
+    doc.set('triggers', trigObj)
+    return doc.toString()
+  } catch {
+    const lines: string[] = []
+    lines.push(`name: ${yamlStr(form.name)}`)
+    if (form.version) lines.push(`version: ${yamlStr(form.version)}`)
+    if (form.description) lines.push(`description: ${yamlStr(form.description)}`)
+    lines.push(`enabled: ${form.enabled}`)
+    if (form.runtime) lines.push(`runtime: ${yamlStr(form.runtime)}`)
+    lines.push(`entry: ${yamlStr(form.entry)}`)
+    return lines.join('\n') + '\n'
+  }
 }
 
-function ConfigTab({ name, configPath }: { name: string; configPath?: string }) {
+function ConfigTab({
+  name,
+  service,
+  configPath,
+  draftYaml,
+  onDraftChange,
+}: {
+  name: string
+  service?: string
+  configPath?: string
+  draftYaml: string | null
+  onDraftChange: (v: string) => void
+}) {
   const queryClient = useQueryClient()
-  const [yamlContent, setYamlContent] = useState('')
-  const [initialized, setInitialized] = useState(false)
   const [editMode, setEditMode] = useState<'visual' | 'yaml'>('visual')
 
-  // REQ-I-006: 通过统一文件接口读取 meta.yaml
-  const { data: fileContent, isLoading } = useQuery({
+  // REQ-I-006 / E-01-02: 读取 meta.yaml 并显式处理加载失败态
+  const { data: fileContent, isLoading, isError, refetch } = useQuery({
     queryKey: ['extension-config', name, configPath],
-    queryFn: () => apiGet<{ path: string; content: string }>('/api/files', { path: configPath }),
+    queryFn: () => apiGet<{ path: string; content: string }>('/api/files', { path: configPath }, true),
     enabled: !!configPath,
   })
 
   // 获取可用运行时列表（含内置 + 自定义）
   const { data: runtimesData } = useQuery({
     queryKey: ['runtimes'],
-    queryFn: () => apiGet<{ runtimes: Array<{ alias: string; available: boolean; source: string }> }>('/api/runtimes'),
+    queryFn: () => apiGet<{ runtimes: Array<{ alias: string; available: boolean; source: string }> }>('/api/runtimes', undefined, true),
   })
 
-  // 同步查询结果到本地state（仅初始化一次）
-  if (!initialized && fileContent) {
-    setYamlContent(fileContent.content)
-    setInitialized(true)
-  }
+  const yamlContent = draftYaml ?? fileContent?.content ?? ''
+  const setYamlContent = onDraftChange
 
   // 解析 YAML 为表单状态
   const form = useMemo(() => parseExtConfig(yamlContent), [yamlContent])
@@ -671,10 +708,10 @@ function ConfigTab({ name, configPath }: { name: string; configPath?: string }) 
     return opts
   }, [runtimesData, form.runtime])
 
-  // 更新表单字段
+  // 更新表单字段（透传当前 yamlContent 保留注释与未建模键）
   const updateForm = (patch: Partial<ExtConfigForm>) => {
     const newForm = { ...form, ...patch }
-    setYamlContent(serializeExtConfig(newForm))
+    setYamlContent(serializeExtConfig(newForm, yamlContent))
   }
 
   // REQ-2.11.4: 统一通过 PUT /api/files 保存文件
@@ -682,7 +719,8 @@ function ConfigTab({ name, configPath }: { name: string; configPath?: string }) 
     mutationFn: (newContent: string) => apiPut('/api/files?path=' + encodeURIComponent(configPath!), { content: newContent }, true),
     onSuccess: () => {
       toast.success('配置已保存')
-      queryClient.invalidateQueries({ queryKey: ['extension', name] })
+      queryClient.invalidateQueries({ queryKey: ['extension', name, service ?? ''] })
+      queryClient.invalidateQueries({ queryKey: ['extension-config', name, configPath] })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '保存配置失败')) },
   })
@@ -706,6 +744,19 @@ function ConfigTab({ name, configPath }: { name: string; configPath?: string }) 
         <CardContent className="py-8 flex items-center justify-center text-sm text-[var(--color-text-tertiary)]">
           <Loader2 className="h-4 w-4 animate-spin mr-2" />
           {t.common.loading}
+        </CardContent>
+      </Card>
+    )
+  }
+
+  // E-01-02 修复：meta.yaml 读取失败时明确展示错误态与重试按钮，禁止在空表单上误保存覆盖
+  if (isError) {
+    return (
+      <Card>
+        <CardContent className="py-8 flex flex-col items-center justify-center gap-3 text-sm text-[var(--color-text-error)]">
+          <AlertTriangle className="h-6 w-6" />
+          <span>读取配置文件失败，为防止覆盖原配置已禁用编辑</span>
+          <Button variant="default" size="sm" onClick={() => refetch()}>重试读取</Button>
         </CardContent>
       </Card>
     )
@@ -1167,8 +1218,15 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
     setEditMode(mode)
   }
 
-  // 保存：根据当前模式取对应内容
+  // 保存：根据当前模式取对应内容（E-03-04 校验重复环境变量键）
   const handleSave = () => {
+    if (editMode === 'visual') {
+      const dupErr = validateEnvEntries(editEntries)
+      if (dupErr) {
+        toast.error(dupErr)
+        return
+      }
+    }
     const content = editMode === 'visual' ? serializeEnvYaml(editEntries) : yamlContent
     saveMutation.mutate(content)
   }
@@ -1516,6 +1574,7 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
       const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
         `/api/extensions/runs/${encodeURIComponent(selectedRunId!)}/logs`,
         { since_pos: 0, wait: 'true' },
+        true,
       )
       return resp
     },
@@ -1670,7 +1729,13 @@ export default function ExtensionDetailPage() {
   const { name } = useParams<{ name: string }>()
   const [searchParams] = useSearchParams()
   const serviceParam = searchParams.get('service') || ''
+  const initialTab = searchParams.get('tab') || 'overview'
   const navigate = useNavigate()
+  // E-04-01 修复：页面级保留 ConfigTab 草稿，切换标签不丢失未保存修改
+  const [configDraft, setConfigDraft] = useState<string | null>(null)
+  useEffect(() => {
+    setConfigDraft(null)
+  }, [name, serviceParam])
 
   const { data: ext, isLoading: loadingExt, isError: errorExt } = useQuery({
     queryKey: ['extension', name, serviceParam],
@@ -1679,13 +1744,20 @@ export default function ExtensionDetailPage() {
         serviceParam
           ? `/api/extensions/${name}?service=${encodeURIComponent(serviceParam)}`
           : `/api/extensions/${name}`,
+        undefined,
+        true,
       ),
     enabled: !!name,
   })
 
   const { data: historyData, isLoading: loadingHistory } = useQuery({
-    queryKey: ['extension-runs', name],
-    queryFn: () => apiGet<TaskHistory[]>(`/api/extensions/runs`, { extension: name }),
+    queryKey: ['extension-runs', name, serviceParam],
+    queryFn: () =>
+      apiGet<TaskHistory[]>(
+        '/api/extensions/runs',
+        { extension_name: name, ...(serviceParam ? { service_name: serviceParam } : {}) },
+        true,
+      ),
     enabled: !!name,
     // 有运行中任务时每 2s 轮询，更新列表状态
     refetchInterval: (query) => {
@@ -1753,7 +1825,7 @@ export default function ExtensionDetailPage() {
       )}
 
       {/* 4标签页 */}
-      <Tabs defaultValue="overview">
+      <Tabs defaultValue={initialTab}>
         <TabsList>
           <TabsTrigger value="overview">{t.extension.tabOverview}</TabsTrigger>
           <TabsTrigger value="config">{t.extension.tabConfig}</TabsTrigger>
@@ -1762,11 +1834,17 @@ export default function ExtensionDetailPage() {
         </TabsList>
 
         <TabsContent value="overview">
-          {ext && <OverviewTab ext={ext} name={name} />}
+          {ext && <OverviewTab ext={ext} name={name} service={ext.service ? String(ext.service) : (serviceParam || undefined)} />}
         </TabsContent>
 
         <TabsContent value="config">
-          <ConfigTab name={name!} configPath={ext?.config_path ? String(ext.config_path) : undefined} />
+          <ConfigTab
+            name={name!}
+            service={ext?.service ? String(ext.service) : (serviceParam || undefined)}
+            configPath={ext?.config_path ? String(ext.config_path) : undefined}
+            draftYaml={configDraft}
+            onDraftChange={setConfigDraft}
+          />
         </TabsContent>
 
         <TabsContent value="env">

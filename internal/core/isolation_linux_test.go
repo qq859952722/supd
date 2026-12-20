@@ -348,3 +348,50 @@ func TestIsolationFdNotifyPidfileKillAndReadinessScript(t *testing.T) {
 		t.Fatal("expected isolated script readiness timeout error, got nil")
 	}
 }
+
+// TestIsolationReadOnlyHostSystem 验证 A11-01：ReadOnlyHostSystem 模式下服务自身目录可写，宿主系统目录只读
+func TestIsolationReadOnlyHostSystem(t *testing.T) {
+	if !nsenter.CheckCapSysAdmin() {
+		t.Skip("requires CAP_SYS_ADMIN (run inside unshare -rm or privileged container)")
+	}
+	helperBin := buildStaticHelper(t)
+
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "ro-host-svc")
+	if err := os.MkdirAll(svcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	svcWriteTarget := filepath.Join(svcDir, "writable.txt")
+	hostROTarget := "/etc/supd-ro-host-test-should-fail"
+
+	svcEntry := &watch.ServiceEntry{
+		Name:       "ro-host-svc",
+		ConfigPath: filepath.Join(svcDir, "service.yaml"),
+		Config: &config.ServiceConfig{
+			Name:               "ro-host-svc",
+			Version:            "1.0.0",
+			Command:            config.CommandArgs{helperBin, "inspect", svcWriteTarget, hostROTarget},
+			ReadOnlyHostSystem: true,
+		},
+	}
+
+	res, err := LaunchServiceProcess(ServiceLaunchOptions{
+		BaseDir:      baseDir,
+		ServiceEntry: svcEntry,
+	})
+	if err != nil {
+		t.Fatalf("LaunchServiceProcess ReadOnlyHostSystem failed: %v", err)
+	}
+	outBytes, _ := io.ReadAll(res.Process.StdoutPipe())
+	errBytes, _ := io.ReadAll(res.Process.StderrPipe())
+	exitCode, _, _ := res.Process.Wait()
+	if exitCode != 0 {
+		t.Fatalf("ReadOnlyHostSystem exit=%d stdout=%q stderr=%q", exitCode, outBytes, errBytes)
+	}
+	if !strings.Contains(string(outBytes), "RO_BLOCKED=true") {
+		t.Errorf("expected RO_BLOCKED=true in stdout, got %q", outBytes)
+	}
+	if data, err := os.ReadFile(svcWriteTarget); err != nil || string(data) != "ok-from-ns" {
+		t.Errorf("expected service dir writable, got data=%q err=%v", data, err)
+	}
+}

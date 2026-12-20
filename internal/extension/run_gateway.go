@@ -347,3 +347,10 @@ func (g *runGateway) OnRunTerminal(runID string, fn func(result TerminalResult))
 	g.callbacks[runID] = fn
 	g.mu.Unlock()
 }
+
+// OffRunTerminal 注销尚未触发的终态回调（A-09-01）。
+func (g *runGateway) OffRunTerminal(runID string) {
+	g.mu.Lock()
+	delete(g.callbacks, runID)
+	g.mu.Unlock()
+}

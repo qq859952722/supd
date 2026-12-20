@@ -12,7 +12,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiPut } from '@/lib/api-client'
 import { toast } from '@/components/ui/Toast'
 import { getErrorMessage } from '@/lib/error-utils'
-import { entriesToEnvFileJson, isSensitiveKey } from '@/lib/env-yaml'
+import { entriesToEnvFileJson, isSensitiveKey, validateEnvEntries } from '@/lib/env-yaml'
 
 interface EnvEntry {
   key: string
@@ -79,6 +79,19 @@ function EnvSection({
   })
 
   const handleSave = () => {
+    const validEntries = editEntries.filter((e) => e.key.trim() !== '')
+    const validationErr = validateEnvEntries(
+      validEntries.map((e) => ({
+        key: e.key,
+        value: e.value,
+        enabled: e.enabled !== false,
+        hint: e.hint ?? '',
+      })),
+    )
+    if (validationErr) {
+      toast.error(validationErr)
+      return
+    }
     saveMutation.mutate(editEntries)
   }
 

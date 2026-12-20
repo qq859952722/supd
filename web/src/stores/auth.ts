@@ -51,3 +51,16 @@ export const useAuthStore = create<AuthState>((set) => {
     setShowLoginDialog: (show: boolean) => set({ showLoginDialog: show }),
   }
 })
+
+// J-03-1 修复：监听跨页签 storage 事件，同步登录/登出/Token 轮换状态
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key !== TOKEN_KEY) return
+    const nextToken = e.newValue
+    useAuthStore.setState({
+      token: nextToken,
+      isAuthenticated: nextToken !== null,
+      showLoginDialog: nextToken === null,
+    })
+  })
+}

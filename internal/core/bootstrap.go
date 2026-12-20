@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
@@ -42,6 +43,8 @@ type BootstrapConfig struct {
 	OnServiceFailure func(ctx context.Context, serviceName string, exitCode, signal, restartCount, servicePID int)
 	// supd_lifecycle:pre_start — supd 启动前触发（Step 9，在 startAutostartServices 之前）
 	OnSupdPreStart func(ctx context.Context)
+	// OnServiceCrashRestart 崩溃重启换代后回调，供孤儿治理清扫旧世代残留（WP3 裁决-1）
+	OnServiceCrashRestart func(serviceName string)
 }
 
 // BootstrapResult 启动结果
@@ -73,6 +76,25 @@ type Bootstrap struct {
 	loggersMu        sync.RWMutex
 	restartEnginesMu sync.RWMutex
 	cancelFuncsMu    sync.RWMutex
+	aborted          atomic.Bool
+	dependableMu     sync.RWMutex
+	onDependable     func(string)
+}
+
+// SetOnServiceDependable 线程安全注入依赖恢复通知回调（G-05-1），供 checkReadiness 与 superviseService 统一调用。
+func (b *Bootstrap) SetOnServiceDependable(fn func(string)) {
+	b.dependableMu.Lock()
+	b.onDependable = fn
+	b.dependableMu.Unlock()
+}
+
+func (b *Bootstrap) notifyDependable(name string) {
+	b.dependableMu.RLock()
+	fn := b.onDependable
+	b.dependableMu.RUnlock()
+	if fn != nil {
+		fn(name)
+	}
 }
 
 // NewBootstrap 创建启动管理器
@@ -332,22 +354,21 @@ func (b *Bootstrap) startAutostartServices(ctx context.Context) error {
 			continue
 		}
 
-		// 同层并行启动
+		// 同层并行启动（C-04-1 修复：startService 启动成功后立即持锁注册，中断时置 aborted 并等待本层 goroutine 收口）
 		type startResult struct {
-			name       string
-			err        error
-			proc       *Process
-			logger     *logging.ServiceLogger
-			engine     *RestartEngine
-			cancelFunc context.CancelFunc
+			name string
+			err  error
 		}
 		resultCh := make(chan startResult, len(autostartSvcs))
+		var layerWg sync.WaitGroup
 
 		for _, name := range autostartSvcs {
+			layerWg.Add(1)
 			go func(n string) {
+				defer layerWg.Done()
 				svcEntry := result.Discovery.Services[n]
-				proc, logger, engine, cancelFunc, err := b.startService(ctx, n, svcEntry)
-				resultCh <- startResult{name: n, err: err, proc: proc, logger: logger, engine: engine, cancelFunc: cancelFunc}
+				_, _, _, _, err := b.startService(ctx, n, svcEntry)
+				resultCh <- startResult{name: n, err: err}
 			}(name)
 		}
 
@@ -356,34 +377,18 @@ func (b *Bootstrap) startAutostartServices(ctx context.Context) error {
 		for i := 0; i < len(autostartSvcs); i++ {
 			select {
 			case sr := <-resultCh:
-				// 在主 goroutine 中写入所有 map，避免 concurrent map writes
-				// B-01-RACE 修复：写 map 时加锁，防止与 supervisor goroutine 读取竞态
-				if sr.proc != nil {
-					result.ProcessMgr.Register(sr.name, sr.proc)
-				}
-				if sr.logger != nil {
-					b.loggersMu.Lock()
-					result.Loggers[sr.name] = sr.logger
-					b.loggersMu.Unlock()
-				}
-				if sr.engine != nil {
-					b.restartEnginesMu.Lock()
-					result.RestartEngines[sr.name] = sr.engine
-					b.restartEnginesMu.Unlock()
-				}
-				if sr.cancelFunc != nil {
-					b.cancelFuncsMu.Lock()
-					result.CancelFuncs[sr.name] = sr.cancelFunc
-					b.cancelFuncsMu.Unlock()
-				}
 				if sr.err != nil {
 					slog.Error("failed to start service",
 						"service", sr.name, "error", sr.err)
 				}
 			case <-ctx.Done():
+				b.aborted.Store(true)
+				layerWg.Wait()
 				return ctx.Err()
 			case <-b.stopCh:
-				// REQ-F-033: 启动中收到 SIGTERM/SIGINT 时，立即停止拉起剩余服务
+				// REQ-F-033: 启动中收到 SIGTERM/SIGINT 时，立即停止拉起剩余服务并等待本层收口交 Cleanup 回收
+				b.aborted.Store(true)
+				layerWg.Wait()
 				return fmt.Errorf("startup interrupted by signal")
 			}
 		}
@@ -401,6 +406,10 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 	result := b.result
 	svcConfig := svcEntry.Config
 	sm := result.StateMachines[name]
+
+	if b.aborted.Load() || ctx.Err() != nil {
+		return nil, nil, nil, nil, context.Canceled
+	}
 
 	// 状态转移: pending → starting
 	// REQ-F-004: 规则1 pending→starting，所有 depends_on 服务进入 ready 后触发
@@ -464,6 +473,19 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 		}
 	}
 
+	// C-04-1 修复：若启动过程中已收到中断信号，立即自清理而不进入注册/监督流程
+	if b.aborted.Load() || ctx.Err() != nil {
+		if preChecker != nil {
+			preChecker.Close()
+		}
+		_ = proc.KillProcessGroup()
+		DrainProcessPipes(proc)
+		return nil, nil, nil, nil, context.Canceled
+	}
+
+	// C-04-1 修复：立即注册进程，确保后续任何时刻中断都能被 Cleanup 统一回收
+	result.ProcessMgr.Register(name, proc)
+
 	// 状态转移: starting → up
 	// REQ-F-004: 规则2 starting→up，进程启动后立即进入
 	sm.Transition(EventProcessStarted)
@@ -481,22 +503,29 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 	if err != nil {
 		slog.Error("create service logger failed",
 			"service", name, "error", err)
+		// C-04-3 修复：logger 创建失败时启动轻量排水协程，防止子进程写满 64KB 管道缓冲阻塞
+		DrainProcessPipes(proc)
 	} else {
 		svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
+		b.loggersMu.Lock()
+		result.Loggers[name] = svcLogger
+		b.loggersMu.Unlock()
 	}
 
-	// REQ-F-008: 创建重启策略引擎
-	// 引擎返回给主 goroutine 注册到 map，避免并发写 map
+	// REQ-F-008: 创建并立即注册重启策略引擎
 	engine := BuildRestartEngine(b.result.Config, svcConfig)
 	if svcConfig.Readiness == nil {
 		engine.RecordStart()
 	}
+	b.restartEnginesMu.Lock()
+	result.RestartEngines[name] = engine
+	b.restartEnginesMu.Unlock()
 
 	// 启动 supervisor goroutine：等待进程退出+自动重启
-	// REQ-F-006: 每个服务一个专属 Wait goroutine（避免僵尸进程）
-	// REQ-F-008: 进程意外退出时按 restart policy 自动重启
-	// 使用 cancel context 支持停止退避等待中的服务
 	svcCtx, svcCancel := context.WithCancel(context.Background())
+	b.cancelFuncsMu.Lock()
+	result.CancelFuncs[name] = svcCancel
+	b.cancelFuncsMu.Unlock()
 	go b.superviseService(svcCtx, name, svcEntry, sm, proc, engine)
 
 	// readiness 检查
@@ -564,6 +593,7 @@ func (b *Bootstrap) checkReadiness(
 			// REQ-F-004: 规则3 up→ready，readiness检查通过
 			sm.Transition(EventReadinessPassed)
 			engine.RecordStart()
+			b.notifyDependable(name)
 			if b.cfg.OnServicePostReady != nil {
 				b.cfg.OnServicePostReady(ctx, name, proc.PID())
 			}
@@ -697,43 +727,43 @@ func BuildRestartEngine(cfg *config.Config, svcConfig *config.ServiceConfig) *Re
 		if d.Policy != "" {
 			policy = RestartPolicy(d.Policy)
 		}
-		if d.BackoffMs != 0 {
-			backoffMs = d.BackoffMs
+		if d.BackoffMs != nil {
+			backoffMs = *d.BackoffMs
 		}
-		if d.MaxBackoffMs != 0 {
-			maxBackoffMs = d.MaxBackoffMs
+		if d.MaxBackoffMs != nil {
+			maxBackoffMs = *d.MaxBackoffMs
 		}
-		if d.Multiplier != 0 {
-			multiplier = d.Multiplier
+		if d.Multiplier != nil {
+			multiplier = *d.Multiplier
 		}
-		if d.MaxRetries != 0 {
-			maxRetries = d.MaxRetries
+		if d.MaxRetries != nil {
+			maxRetries = *d.MaxRetries
 		}
-		if d.ResetAfterSeconds != 0 {
-			resetAfterSeconds = d.ResetAfterSeconds
+		if d.ResetAfterSeconds != nil {
+			resetAfterSeconds = *d.ResetAfterSeconds
 		}
 	}
 
-	// 服务级配置覆盖全局默认
+	// 服务级配置覆盖全局默认（A-02-1：按指针非 nil 判断，允许显式 0 覆盖）
 	if svcConfig.Restart != nil {
 		r := svcConfig.Restart
 		if r.Policy != "" {
 			policy = RestartPolicy(r.Policy)
 		}
-		if r.BackoffMs != 0 {
-			backoffMs = r.BackoffMs
+		if r.BackoffMs != nil {
+			backoffMs = *r.BackoffMs
 		}
-		if r.MaxBackoffMs != 0 {
-			maxBackoffMs = r.MaxBackoffMs
+		if r.MaxBackoffMs != nil {
+			maxBackoffMs = *r.MaxBackoffMs
 		}
-		if r.Multiplier != 0 {
-			multiplier = r.Multiplier
+		if r.Multiplier != nil {
+			multiplier = *r.Multiplier
 		}
-		if r.MaxRetries != 0 {
-			maxRetries = r.MaxRetries
+		if r.MaxRetries != nil {
+			maxRetries = *r.MaxRetries
 		}
-		if r.ResetAfterSeconds != 0 {
-			resetAfterSeconds = r.ResetAfterSeconds
+		if r.ResetAfterSeconds != nil {
+			resetAfterSeconds = *r.ResetAfterSeconds
 		}
 	}
 
@@ -799,6 +829,10 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 			// 返回旧 ctx：bootstrap 的 readiness 用 supervisor 自己的 ctx（与原行为一致）
 			return ctx
 		},
+		OnDependable: func(_ context.Context, n string) {
+			b.notifyDependable(n)
+		},
+		OnCrashRestart: b.cfg.OnServiceCrashRestart,
 		RunReadiness: func(rCtx context.Context, n string, entry *watch.ServiceEntry,
 			s *StateMachine, p *Process, pre ReadinessChecker) error {
 			// 构建工作目录、环境变量与可选隔离规格
@@ -846,6 +880,7 @@ func (b *Bootstrap) rebuildLogger(name string, newProc *Process, maxSizeMB, maxF
 	if loggerErr != nil {
 		slog.Error("create service logger failed on restart",
 			"service", name, "error", loggerErr)
+		DrainProcessPipes(newProc)
 	} else {
 		newLogger.Start(newProc.StdoutPipe(), newProc.StderrPipe())
 		b.result.Loggers[name] = newLogger

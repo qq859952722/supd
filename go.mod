@@ -1,7 +1,7 @@
 module github.com/supdorg/supd
 
-// REQ-C-012: Go 1.25+
-go 1.25.0
+// REQ-C-012: Go 1.26+
+go 1.26.12
 
 require (
 	github.com/fsnotify/fsnotify v1.10.1

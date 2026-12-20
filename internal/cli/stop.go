@@ -64,14 +64,19 @@ func stopAllServices(client *APIClient) error {
 	}
 
 	services := response.Services
+	var failed int
 	for _, svc := range services {
 		name, _ := svc["name"].(string)
 		if name == "" {
 			continue
 		}
 		if err := stopService(client, name); err != nil {
+			failed++
 			infof("  停止 %s 失败: %v", name, err)
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d 个服务停止失败", failed)
 	}
 	return nil
 }

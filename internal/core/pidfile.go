@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -21,11 +22,38 @@ import (
 
 // pidFileRecord PID 文件记录
 type pidFileRecord struct {
-	Name      string   `json:"name"`
-	PID       int      `json:"pid"`
-	PGID      int      `json:"pgid"`
-	Command   []string `json:"command"`
-	StartTime int64    `json:"start_time"` // Unix 时间戳（秒）
+	Name           string   `json:"name"`
+	PID            int      `json:"pid"`
+	PGID           int      `json:"pgid"`
+	Command        []string `json:"command"`
+	StartTime      int64    `json:"start_time"`                 // Unix 时间戳（秒）
+	StartTimeTicks int64    `json:"start_time_ticks,omitempty"` // /proc/<pid>/stat 字段 22（A-13-3 防 PID 复用）
+}
+
+// readProcStartTimeTicks 读取 /proc/<pid>/stat 第 22 字段（进程启动时钟滴答数）。
+func readProcStartTimeTicks(pid int) (int64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, false
+	}
+	raw := string(data)
+	rparen := strings.LastIndexByte(raw, ')')
+	if rparen < 0 || rparen+2 >= len(raw) {
+		return 0, false
+	}
+	// ')' 之后第 1 个字段是 state（stat 第 3 字段），第 22 字段对应下标 19
+	fields := strings.Fields(raw[rparen+2:])
+	if len(fields) < 20 {
+		return 0, false
+	}
+	ticks, err := strconv.ParseInt(fields[19], 10, 64)
+	if err != nil || ticks <= 0 {
+		return 0, false
+	}
+	return ticks, true
 }
 
 // pidFilePath 返回服务的 PID 文件路径
@@ -40,12 +68,14 @@ func writePIDFile(baseDir, name string, proc *Process) error {
 		return fmt.Errorf("create pidfile dir: %w", err)
 	}
 
+	ticks, _ := readProcStartTimeTicks(proc.PID())
 	rec := pidFileRecord{
-		Name:      name,
-		PID:       proc.PID(),
-		PGID:      proc.PGID(),
-		Command:   proc.Command(),
-		StartTime: proc.StartTime().Unix(),
+		Name:           name,
+		PID:            proc.PID(),
+		PGID:           proc.PGID(),
+		Command:        proc.Command(),
+		StartTime:      proc.StartTime().Unix(),
+		StartTimeTicks: ticks,
 	}
 
 	data, err := json.Marshal(rec)
@@ -102,6 +132,14 @@ func ReapOrphans(baseDir string) []string {
 			// 进程已退出，清理过期 PID 文件
 			_ = os.Remove(path)
 			continue
+		}
+
+		// 验证启动时间戳 ticks（A-13-3 防 PID 复用；旧 PID 文件为 0 时向后兼容跳过）
+		if rec.StartTimeTicks > 0 {
+			if curTicks, ok := readProcStartTimeTicks(rec.PID); ok && curTicks != rec.StartTimeTicks {
+				_ = os.Remove(path)
+				continue
+			}
 		}
 
 		// 验证命令行匹配（防止 PID 复用）

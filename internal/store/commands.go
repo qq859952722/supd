@@ -276,6 +276,56 @@ func ensureDefaultTopic(tx *sql.Tx, kind, sourceName string) (string, error) {
 	return id, nil
 }
 
+// TryAppendToOperationTopic 在单写者事务内校验操作 Topic 存在且未关闭后追加通知，完全非阻塞（A-10-01）。
+// 消除 stdout reader goroutine 中的同步 DB 查询，同时消除查后关闭的 TOCTOU。
+func (s *Store) TryAppendToOperationTopic(executionID string, in NotificationInput, onLate func()) bool {
+	c := &command{result: make(chan error, 1), bumpSeq: true}
+	c.run = func(db *sql.DB) error {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		ok := false
+		defer func() {
+			if !ok {
+				_ = tx.Rollback()
+			}
+		}()
+		var topicID string
+		var closedAt sql.NullInt64
+		err = tx.QueryRow(
+			`SELECT id, closed_at FROM notification_topic WHERE kind = 'operation' AND execution_id = ? AND deleted_at IS NULL`,
+			executionID,
+		).Scan(&topicID, &closedAt)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				if onLate != nil {
+					onLate()
+				}
+				return nil
+			}
+			return err
+		}
+		if closedAt.Valid {
+			if onLate != nil {
+				onLate()
+			}
+			return nil
+		}
+		in.TopicID = topicID
+		if err := appendInTx(tx, in); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			ok = false
+			return err
+		}
+		ok = true
+		return nil
+	}
+	return s.writer.tryEnqueue(c)
+}
+
 // TryAppendToDefaultTopic 默认 Topic 上追加通知（不存在则同一事务内创建），非阻塞。
 // 队列满返回 false（丢弃并计数）；kind=source 命中已存在或新建的默认 Topic 后，
 // 在同一事务内追加 in（in.TopicID 由本方法覆盖为默认 Topic id）。

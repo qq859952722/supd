@@ -123,12 +123,12 @@ func (c *APIClient) PostJSON(path string, body any, result any) error {
 		return fmt.Errorf("supd 未运行")
 	}
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		return parseAPIError(resp.StatusCode, bodyBytes)
 	}
 
-	if result != nil {
+	if result != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
 			return fmt.Errorf("解析响应失败: %w", err)
 		}
@@ -144,12 +144,16 @@ func (c *APIClient) PutJSON(path string, body any, result any) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return fmt.Errorf("supd 未运行")
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		return parseAPIError(resp.StatusCode, bodyBytes)
 	}
 
-	if result != nil {
+	if result != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
 			return fmt.Errorf("解析响应失败: %w", err)
 		}

@@ -98,6 +98,7 @@ type StorageGuard struct {
 	lastWriteBytes   map[string]uint64
 	lastScanTime     map[string]time.Time
 	quotaAlerted     map[string]bool
+	stopping         map[string]bool // A15-01/02：防爆盘停服防重入标记
 	lastPartFreeMB   float64
 	partAlertLevel   string
 
@@ -118,6 +119,7 @@ func NewStorageGuard(baseDir, logDir string, cfg config.StorageGuardConfig, snap
 		lastWriteBytes: make(map[string]uint64),
 		lastScanTime:   make(map[string]time.Time),
 		quotaAlerted:   make(map[string]bool),
+		stopping:       make(map[string]bool),
 		partAlertLevel: "ok",
 		stopCh:         make(chan struct{}),
 		stopped:        make(chan struct{}),
@@ -237,9 +239,8 @@ func (sg *StorageGuard) tickCheck(ctx context.Context) {
 		cooldown = 15 * time.Minute
 	}
 
-	var toScan []ServiceMeta
-	now := time.Now()
-	sg.mu.Lock()
+	// A15-03 修复：先在锁外读取各进程 /proc/<pid>/io 写字节数，避免持 sg.mu 做磁盘/proc I/O
+	curWrites := make(map[string]uint64, len(services))
 	for name, sm := range services {
 		var curWrite uint64
 		if sm.PID > 0 {
@@ -247,6 +248,14 @@ func (sg *StorageGuard) tickCheck(ctx context.Context) {
 				curWrite += readProcWriteBytes(pid)
 			}
 		}
+		curWrites[name] = curWrite
+	}
+
+	var toScan []ServiceMeta
+	now := time.Now()
+	sg.mu.Lock()
+	for name, sm := range services {
+		curWrite := curWrites[name]
 		prevWrite := sg.lastWriteBytes[name]
 		var delta uint64
 		if curWrite >= prevWrite {
@@ -418,7 +427,6 @@ func (sg *StorageGuard) RefreshService(serviceName string) ([]ServiceStorageEntr
 
 func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta) ServiceStorageEntry {
 	sg.scanMu.Lock()
-	defer sg.scanMu.Unlock()
 
 	dir := sm.ServiceDir
 	if dir == "" {
@@ -488,21 +496,41 @@ func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta) ServiceStorageEnt
 	} else {
 		delete(sg.quotaAlerted, sm.Name)
 	}
+	// A15-01 修复：将停服执行与告警去重解耦——只要超限且配置 stop 且服务处于运行态即触发停服（per-service stopping 防重入）
+	isRunning := sm.PID > 0 || sm.State == "starting" || sm.State == "up" || sm.State == "ready"
+	shouldStop := exceeded && action == "stop" && sg.hooks.OnStopService != nil && isRunning && !sg.stopping[sm.Name]
+	if shouldStop {
+		sg.stopping[sm.Name] = true
+	}
 	sg.mu.Unlock()
 
 	sg.saveCacheToDisk()
+	// A15-02 修复：释放 scanMu 后再执行耗时的 OnStopService，避免停服阻塞其他目录扫描与刷新 API
+	sg.scanMu.Unlock()
 
-	// 超配额处理（去重告警；显式配置 stop 时自动优雅停服止血）
-	if exceeded && !alreadyAlerted {
+	var stopErr error
+	if shouldStop {
+		defer func() {
+			sg.mu.Lock()
+			delete(sg.stopping, sm.Name)
+			sg.mu.Unlock()
+		}()
+		stopErr = sg.hooks.OnStopService(sm.Name)
+		if stopErr != nil {
+			slog.Warn("防爆盘自动停服失败", "service", sm.Name, "error", stopErr)
+		}
+	}
+
+	// 超配额通知与事件（首次超限或新触发了自动停服时发送）
+	if exceeded && (!alreadyAlerted || shouldStop) {
 		topDesc := ""
 		if len(topSubdirs) > 0 {
 			topDesc = fmt.Sprintf("，最大目录: %s (%.1f MB)", topSubdirs[0].Name, topSubdirs[0].SizeMB)
 		}
 		msg := fmt.Sprintf("服务 %s 目录空间超限：已用 %.1f MB / 配额 %d MB%s", sm.Name, allocMB, quota, topDesc)
-		if action == "stop" && sg.hooks.OnStopService != nil {
-			if err := sg.hooks.OnStopService(sm.Name); err != nil {
-				slog.Warn("防爆盘自动停服失败", "service", sm.Name, "error", err)
-				msg += fmt.Sprintf("（自动停服失败: %v）", err)
+		if shouldStop {
+			if stopErr != nil {
+				msg += fmt.Sprintf("（自动停服失败: %v）", stopErr)
 			} else {
 				msg += "（已按 on_disk_exceeded=stop 自动优雅停服止血）"
 			}

@@ -118,14 +118,32 @@ func (r *ZombieReaper) Start() {
 	go func() {
 		defer close(r.stopped)
 		// P1-003 加固：10s ticker 作为 SIGCHLD 丢失的兜底
-		// 极端情况下信号被其他库截获或 kernel 合并丢失时，仍能定期回收
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
+		// A-13-4 优化：对高频 SIGCHLD 做 100ms 防抖合并，避免扩展高频退出时重复扫描
+		var debounceTimer *time.Timer
+		var debounceCh <-chan time.Time
+		stopDebounce := func() {
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+				debounceTimer = nil
+				debounceCh = nil
+			}
+		}
+		defer stopDebounce()
 		for {
 			select {
 			case <-r.sigChld:
+				if debounceTimer == nil {
+					debounceTimer = time.NewTimer(100 * time.Millisecond)
+					debounceCh = debounceTimer.C
+				}
+			case <-debounceCh:
+				debounceTimer = nil
+				debounceCh = nil
 				r.reap()
 			case <-ticker.C:
+				stopDebounce()
 				r.reap()
 			case <-r.stopCh:
 				signal.Stop(r.sigChld)
@@ -166,26 +184,35 @@ func (r *ZombieReaper) reap() {
 	reapUnmanagedZombies(fn)
 }
 
-// reapUnmanagedZombies 扫描 /proc 中父进程为当前进程的僵尸子进程，
+// reapUnmanagedZombies 扫描父进程为当前进程的僵尸子进程，
+// 优先经 /proc/<myPID>/task/*/children O(children) 获取直属子进程（A-13-4），失败时回退全扫 /proc。
 // 仅对非受管孤儿子进程调用 Wait4(pid, WNOHANG)，防止抢收 exec.Cmd.Wait() 正在等待的受管进程。
 func reapUnmanagedZombies(isManaged func(pid int) bool) {
 	myPID := os.Getpid()
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return
+	candidatePIDs, ok := listDirectChildPIDs(myPID)
+	if !ok {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return
+		}
+		candidatePIDs = make([]int, 0, len(entries))
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			pid, err := strconv.Atoi(entry.Name())
+			if err != nil || pid <= 0 || pid == myPID {
+				continue
+			}
+			candidatePIDs = append(candidatePIDs, pid)
+		}
 	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
+
+	for _, pid := range candidatePIDs {
+		if pid <= 0 || pid == myPID || isManaged(pid) {
 			continue
 		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 || pid == myPID {
-			continue
-		}
-		if isManaged(pid) {
-			continue
-		}
-		statBytes, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
 		if err != nil {
 			continue
 		}
@@ -209,6 +236,37 @@ func reapUnmanagedZombies(isManaged func(pid int) bool) {
 			slog.Debug("回收非受管僵尸孤儿进程", "pid", wpid, "status", status)
 		}
 	}
+}
+
+// listDirectChildPIDs 读取 /proc/<myPID>/task/*/children 获取直属子进程 PID 列表（Linux 3.5+ CONFIG_PROC_CHILDREN）。
+func listDirectChildPIDs(myPID int) ([]int, bool) {
+	taskDir := filepath.Join("/proc", strconv.Itoa(myPID), "task")
+	tasks, err := os.ReadDir(taskDir)
+	if err != nil || len(tasks) == 0 {
+		return nil, false
+	}
+	seen := make(map[int]struct{})
+	var pids []int
+	readable := false
+	for _, t := range tasks {
+		data, err := os.ReadFile(filepath.Join(taskDir, t.Name(), "children"))
+		if err != nil {
+			continue
+		}
+		readable = true
+		for _, tok := range strings.Fields(string(data)) {
+			if pid, err := strconv.Atoi(tok); err == nil && pid > 0 {
+				if _, dup := seen[pid]; !dup {
+					seen[pid] = struct{}{}
+					pids = append(pids, pid)
+				}
+			}
+		}
+	}
+	if !readable {
+		return nil, false
+	}
+	return pids, true
 }
 
 // reapZombies 回收所有已结束的子进程（WNOHANG 非阻塞）

@@ -61,9 +61,9 @@ function ProgressBar({ value, color }: { value: number; color: string }) {
 }
 
 export function SystemResourcesPanel() {
-  // E-01-001: silent=true 避免轮询错误时弹出 toast，由内联错误横幅提示
+  // E-01-001: silent=true 避免轮询错误时弹出 toast，由内联错误横幅提示；复用 supd-status 缓存
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['system-status'],
+    queryKey: ['supd-status'],
     queryFn: () => apiGet<SystemStatus>('/api/system/status', undefined, true),
     refetchInterval: 10_000, // REQ-2.9.11: 资源采集 10s
   })

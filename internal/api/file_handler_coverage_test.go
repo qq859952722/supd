@@ -285,11 +285,11 @@ func TestFileHistoryAndRollback(t *testing.T) {
 		t.Errorf("after rollback content = %q, want %q", string(got), "seed")
 	}
 
-	// 回滚不存在的版本 → 500
+	// 回滚不存在的版本 → 404 FILE_NOT_FOUND（C-02-1 修复）
 	rbBody2, _ := json.Marshal(map[string]int{"version": 999})
 	resp = doAPICall(t, server, http.MethodPost, "/api/files/rollback?path="+rel, rbBody2)
-	if resp.Code != http.StatusInternalServerError {
-		t.Errorf("rollback missing version: expected 500, got %d (body: %s)", resp.Code, resp.Body.String())
+	if resp.Code != http.StatusNotFound {
+		t.Errorf("rollback missing version: expected 404, got %d (body: %s)", resp.Code, resp.Body.String())
 	}
 
 	// 缺 path → 400

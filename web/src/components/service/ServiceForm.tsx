@@ -6,6 +6,7 @@ import { useState, useMemo, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiGet } from '@/lib/api-client'
 import { z } from 'zod'
+import YAML from 'yaml'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
@@ -93,237 +94,59 @@ export interface ServiceFormProps {
 
 // ===== YAML 序列化/解析工具 =====
 
-/** 将字符串转为 YAML 安全格式 */
-function yamlStr(s: string): string {
-  if (s === '' || /[\s#:{}\[\],&*!|>'"%@`]/.test(s) || /^\d/.test(s) || /^(true|false|null|yes|no|on|off)$/i.test(s)) {
-    return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-  }
-  return s
-}
+/** 序列化 ServiceConfig 为 YAML 字符串（传入 originalYaml 时无损保留注释与未建模字段） */
+export function serializeServiceConfig(config: ServiceConfig, originalYaml?: string): string {
+  const managedKeys: Array<keyof ServiceConfig> = [
+    'name', 'version', 'description', 'icon', 'autostart',
+    'command', 'runtime', 'system', 'readonly_host_system', 'mounts',
+    'user', 'group', 'uid', 'gid', 'groups', 'workdir',
+    'depends_on', 'tags', 'max_dir_size_mb', 'on_disk_exceeded', 'orphan_policy',
+    'readiness', 'restart', 'stop', 'logging', 'signals',
+  ]
 
-/** 解析 YAML 标量值 */
-function parseYamlValue(value: string): string | number | boolean | string[] {
-  const v = value.trim()
-  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-    return v.slice(1, -1)
-  }
-  if (v === 'true') return true
-  if (v === 'false') return false
-  if (/^-?\d+$/.test(v)) return parseInt(v, 10)
-  if (/^-?\d+\.\d+$/.test(v)) return parseFloat(v)
-  if (v.startsWith('[') && v.endsWith(']')) {
-    const inner = v.slice(1, -1).trim()
-    if (!inner) return []
-    return inner.split(',').map((s) => String(parseYamlValue(s.trim())))
-  }
-  return v
-}
-
-/** 序列化 ServiceConfig 为 YAML 字符串 */
-export function serializeServiceConfig(config: ServiceConfig): string {
-  const lines: string[] = []
-
-  lines.push(`name: ${yamlStr(config.name)}`)
-  if (config.version) lines.push(`version: ${yamlStr(config.version)}`)
-  if (config.description) lines.push(`description: ${yamlStr(config.description)}`)
-  if (config.icon) lines.push(`icon: ${yamlStr(config.icon)}`)
-  if (config.autostart !== undefined) lines.push(`autostart: ${config.autostart}`)
-
-  if (config.command?.length) {
-    lines.push('command:')
-    for (const c of config.command) lines.push(`  - ${yamlStr(c)}`)
+  const cleaned: Record<string, unknown> = {}
+  for (const key of managedKeys) {
+    const val = config[key]
+    if (val === undefined || val === '') continue
+    if (Array.isArray(val) && val.length === 0) continue
+    if (key === 'readonly_host_system' && !val) continue
+    if (key === 'max_dir_size_mb' && (typeof val !== 'number' || val <= 0)) continue
+    cleaned[key] = val
   }
 
-  if (config.runtime) lines.push(`runtime: ${yamlStr(config.runtime)}`)
-  if (config.system) lines.push(`system: ${yamlStr(config.system)}`)
-  if (config.readonly_host_system) lines.push('readonly_host_system: true')
-  if (config.mounts?.length) {
-    lines.push('mounts:')
-    for (const m of config.mounts) lines.push(`  - ${yamlStr(m)}`)
-  }
-  if (config.user) lines.push(`user: ${yamlStr(config.user)}`)
-  if (config.group) lines.push(`group: ${yamlStr(config.group)}`)
-  if (config.uid) lines.push(`uid: ${config.uid}`)
-  if (config.gid) lines.push(`gid: ${config.gid}`)
-  if (config.groups?.length) {
-    lines.push('groups:')
-    for (const g of config.groups) lines.push(`  - ${g}`)
-  }
-  if (config.workdir) lines.push(`workdir: ${yamlStr(config.workdir)}`)
-
-  if (config.depends_on?.length) {
-    lines.push('depends_on:')
-    for (const d of config.depends_on) lines.push(`  - ${yamlStr(d)}`)
-  }
-  if (config.tags?.length) {
-    lines.push('tags:')
-    for (const tag of config.tags) lines.push(`  - ${yamlStr(tag)}`)
-  }
-  if (config.max_dir_size_mb !== undefined && config.max_dir_size_mb > 0) {
-    lines.push(`max_dir_size_mb: ${config.max_dir_size_mb}`)
-  }
-  if (config.on_disk_exceeded) {
-    lines.push(`on_disk_exceeded: ${yamlStr(config.on_disk_exceeded)}`)
-  }
-  if (config.orphan_policy) {
-    lines.push(`orphan_policy: ${yamlStr(config.orphan_policy)}`)
-  }
-
-  if (config.readiness) {
-    const r = config.readiness
-    lines.push('readiness:')
-    lines.push(`  type: ${r.type}`)
-    if (r.fd !== undefined) lines.push(`  fd: ${r.fd}`)
-    if (r.port !== undefined) lines.push(`  port: ${r.port}`)
-    if (r.url) lines.push(`  url: ${yamlStr(r.url)}`)
-    if (r.expected_status !== undefined) lines.push(`  expected_status: ${r.expected_status}`)
-    if (r.check?.length) {
-      lines.push('  check:')
-      for (const c of r.check) lines.push(`    - ${yamlStr(c)}`)
+  if (originalYaml && originalYaml.trim() && !originalYaml.trim().startsWith('{')) {
+    try {
+      const doc = YAML.parseDocument(originalYaml)
+      if (!doc.errors.length && doc.contents && typeof doc.contents === 'object') {
+        for (const key of managedKeys) {
+          if (key in cleaned) {
+            doc.set(key, cleaned[key])
+          } else {
+            doc.delete(key)
+          }
+        }
+        return doc.toString({ indent: 2 })
+      }
+    } catch {
+      // 回退到干净序列化
     }
-    if (r.interval_seconds !== undefined) lines.push(`  interval_seconds: ${r.interval_seconds}`)
-    if (r.timeout_seconds !== undefined) lines.push(`  timeout_seconds: ${r.timeout_seconds}`)
   }
 
-  if (config.restart) {
-    const r = config.restart
-    lines.push('restart:')
-    lines.push(`  policy: ${r.policy}`)
-    if (r.backoff_ms !== undefined) lines.push(`  backoff_ms: ${r.backoff_ms}`)
-    if (r.max_backoff_ms !== undefined) lines.push(`  max_backoff_ms: ${r.max_backoff_ms}`)
-    if (r.multiplier !== undefined) lines.push(`  multiplier: ${r.multiplier}`)
-    if (r.max_retries !== undefined) lines.push(`  max_retries: ${r.max_retries}`)
-    if (r.reset_after_seconds !== undefined) lines.push(`  reset_after_seconds: ${r.reset_after_seconds}`)
-  }
-
-  if (config.stop) {
-    const s = config.stop
-    lines.push('stop:')
-    if (s.grace_seconds !== undefined) lines.push(`  grace_seconds: ${s.grace_seconds}`)
-    if (s.timeout_seconds !== undefined) lines.push(`  timeout_seconds: ${s.timeout_seconds}`)
-  }
-
-  if (config.logging) {
-    const l = config.logging
-    lines.push('logging:')
-    if (l.enabled !== undefined) lines.push(`  enabled: ${l.enabled}`)
-    if (l.max_size_mb !== undefined) lines.push(`  max_size_mb: ${l.max_size_mb}`)
-    if (l.max_files !== undefined) lines.push(`  max_files: ${l.max_files}`)
-  }
-
-  if (config.signals) {
-    const s = config.signals
-    lines.push('signals:')
-    if (s.reload) lines.push(`  reload: ${yamlStr(s.reload)}`)
-    if (s.rotate_logs) lines.push(`  rotate_logs: ${yamlStr(s.rotate_logs)}`)
-    if (s.graceful_quit) lines.push(`  graceful_quit: ${yamlStr(s.graceful_quit)}`)
-  }
-
-  return lines.join('\n') + '\n'
+  return YAML.stringify(cleaned, { indent: 2 })
 }
 
-/** 解析 service.yaml 字符串为 Partial<ServiceConfig> */
+/** 解析 service.yaml 字符串为 Partial<ServiceConfig>（基于完整 YAML 解析器，正确处理含 # 的引号值与复杂嵌套） */
 export function parseServiceYaml(yaml: string): Partial<ServiceConfig> {
-  const result: Record<string, unknown> = {}
-  const lines = yaml.split('\n')
-  let i = 0
-
-  while (i < lines.length) {
-    const raw = lines[i]
-    if (!raw) { i++; continue }
-    const hashIdx = raw.indexOf('#')
-    const line = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw
-    const trimmed = line.trim()
-
-    if (!trimmed) { i++; continue }
-    // 只处理顶层（无缩进）
-    if (line.startsWith(' ') || line.startsWith('\t')) { i++; continue }
-
-    const colonIdx = trimmed.indexOf(':')
-    if (colonIdx < 0) { i++; continue }
-
-    const key = trimmed.slice(0, colonIdx).trim()
-    const value = trimmed.slice(colonIdx + 1).trim()
-
-    if (value) {
-      result[key] = parseYamlValue(value)
-      i++
-    } else {
-      // 收集缩进行
-      const blockLines: string[] = []
-      i++
-      while (i < lines.length) {
-        const bLine = lines[i]
-        if (!bLine) { i++; continue }
-        if (bLine.trim() === '' || bLine.trim().startsWith('#')) { i++; continue }
-        if (bLine.startsWith(' ') || bLine.startsWith('\t')) {
-          blockLines.push(bLine)
-          i++
-        } else {
-          break
-        }
-      }
-
-      const firstBlock = blockLines[0]
-      if (firstBlock && firstBlock.trim().startsWith('-')) {
-        result[key] = blockLines.map((l) => parseYamlValue(l.trim().replace(/^-\s*/, '')))
-      } else {
-        result[key] = parseNestedObject(blockLines)
-      }
+  if (!yaml.trim()) return {}
+  try {
+    const parsed = YAML.parse(yaml)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Partial<ServiceConfig>
     }
+  } catch {
+    // 忽略语法错误，回退为空对象
   }
-
-  return result as unknown as Partial<ServiceConfig>
-}
-
-/** 解析嵌套对象（readiness/restart/stop/logging/signals） */
-function parseNestedObject(lines: string[]): Record<string, unknown> {
-  const obj: Record<string, unknown> = {}
-  let i = 0
-
-  while (i < lines.length) {
-    const raw = lines[i]
-    if (!raw) { i++; continue }
-    const hashIdx = raw.indexOf('#')
-    const line = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw
-    const trimmed = line.trim()
-
-    if (!trimmed) { i++; continue }
-
-    const colonIdx = trimmed.indexOf(':')
-    if (colonIdx < 0) { i++; continue }
-
-    const key = trimmed.slice(0, colonIdx).trim()
-    const value = trimmed.slice(colonIdx + 1).trim()
-
-    if (value) {
-      obj[key] = parseYamlValue(value)
-      i++
-    } else {
-      // 子数组（如 readiness.check）
-      const currentIndent = line.length - line.trimStart().length
-      const subBlock: string[] = []
-      i++
-      while (i < lines.length) {
-        const sLine = lines[i]
-        if (!sLine) { i++; continue }
-        if (sLine.trim() === '') { i++; continue }
-        const sIndent = sLine.length - sLine.trimStart().length
-        if (sIndent > currentIndent) {
-          subBlock.push(sLine)
-          i++
-        } else {
-          break
-        }
-      }
-      const firstSub = subBlock[0]
-      if (firstSub && firstSub.trim().startsWith('-')) {
-        obj[key] = subBlock.map((l) => parseYamlValue(l.trim().replace(/^-\s*/, '')))
-      }
-    }
-  }
-
-  return obj
+  return {}
 }
 
 // ===== 表单状态 =====
@@ -1034,20 +857,20 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
         ) : (
           <>
             <div className="grid grid-cols-2 gap-3">
-              <Field label="UID" hint="直接指定数字 uid" error={errors.uid}>
+              <Field label="UID" hint="直接指定非负数字 uid；留空则继承 supd 启动用户（通常为 root）" error={errors.uid}>
                 <Input
                   type="number"
                   value={form.uid}
                   onChange={(e) => set('uid', e.target.value)}
-                  placeholder="1000"
+                  placeholder="留空=继承 supd（如 1000）"
                 />
               </Field>
-              <Field label="GID" hint="留空则等于 UID">
+              <Field label="GID" hint="留空则等于 UID（UID 也为空时继承 supd）">
                 <Input
                   type="number"
                   value={form.gid}
                   onChange={(e) => set('gid', e.target.value)}
-                  placeholder="1000"
+                  placeholder="留空=等于 UID"
                 />
               </Field>
             </div>

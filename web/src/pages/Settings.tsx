@@ -94,8 +94,9 @@ function ReloadConfigButton() {
       }
       // 刷新所有相关查询
       queryClient.invalidateQueries({ queryKey: ['settings'] })
-      queryClient.invalidateQueries({ queryKey: ['services'] })
+      queryClient.invalidateQueries({ queryKey: ['services-list'] })
       queryClient.invalidateQueries({ queryKey: ['extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['supd-status'] })
     },
     onError: (err: unknown) => {
       toast.error(getErrorMessage(err, '配置重载失败'))
@@ -134,8 +135,8 @@ export default function SettingsPage() {
 
   // 系统状态（用于"关于"区块）
   const { data: systemStatus } = useQuery({
-    queryKey: ['system-status'],
-    queryFn: () => apiGet<{ version: string; start_time: string; uptime_seconds: number; http_listen: string; auth_mode: string; work_dir: string }>('/api/system/status'),
+    queryKey: ['supd-status'],
+    queryFn: () => apiGet<{ version: string; start_time: string; uptime_seconds: number; http_listen: string; auth_mode: string; work_dir: string }>('/api/system/status', undefined, true),
   })
 
   if (data && !initialized) {
@@ -146,9 +147,8 @@ export default function SettingsPage() {
   const saveMutation = useMutation({
     mutationFn: (settings: Partial<SettingsData>) => apiPut('/api/settings', settings, true),
     onSuccess: () => {
-      // REQ-2.9.10: 某些字段改动需重启 supd，保存时提示
-      // E-03-001 修复：auth_mode / local_networks 已由 DynamicAuthMiddleware 动态生效，无需重启 supd
-      const needsRestart = ['http_listen', 'log_level', 'log_max_size_mb', 'log_max_files'].some(
+      // REQ-2.9.10: 仅 http_listen 与 extension_dirs 改动需重启 supd，其余字段热生效
+      const needsRestart = ['http_listen', 'extension_dirs'].some(
         (k) => JSON.stringify((formState as Record<string, unknown>)[k]) !== JSON.stringify((data as unknown as Record<string, unknown> | undefined)?.[k])
       )
       if (needsRestart) {
@@ -811,6 +811,50 @@ export default function SettingsPage() {
                     }
                   />
                 </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">二次确认延迟（秒，过滤短命子进程）</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={300}
+                    value={formState.orphan_guard?.confirm_seconds ?? 5}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), confirm_seconds: Number(e.target.value) || 0 },
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">SIGTERM→SIGKILL 升级超时（秒）</label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={300}
+                    value={formState.orphan_guard?.kill_timeout_seconds ?? 5}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), kill_timeout_seconds: Number(e.target.value) || 5 },
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">孤儿数量上限熔断（0 = 不限）</label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={formState.orphan_guard?.max_orphan_count ?? 0}
+                    onChange={(e) =>
+                      setFormState((prev) => ({
+                        ...prev,
+                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_orphan_count: Number(e.target.value) || 0 },
+                      }))
+                    }
+                  />
+                </div>
               </div>
 
               <div className="flex flex-wrap gap-6 pt-1">
@@ -862,6 +906,12 @@ export default function SettingsPage() {
                   }
                   placeholder="dbus-daemon, gpg-agent"
                 />
+              </div>
+              <div className="flex justify-end pt-2">
+                <Button variant="primary" size="sm" onClick={handleSave} disabled={isSaving}>
+                  <Save className="h-3.5 w-3.5" />
+                  {isSaving ? '保存中...' : '保存孤儿治理配置'}
+                </Button>
               </div>
             </CardContent>
           </Card>
@@ -964,6 +1014,12 @@ export default function SettingsPage() {
                     }
                   />
                 </div>
+              </div>
+              <div className="flex justify-end pt-2">
+                <Button variant="primary" size="sm" onClick={handleSave} disabled={isSaving}>
+                  <Save className="h-3.5 w-3.5" />
+                  {isSaving ? '保存中...' : '保存空间防爆盘配置'}
+                </Button>
               </div>
             </CardContent>
           </Card>

@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"go.yaml.in/yaml/v4"
+	"github.com/supdorg/supd/internal/config"
 )
 
 // REQ-F-039: token 子命令组 — Token 管理
@@ -117,7 +117,7 @@ func extractAuthToken(data string) string {
 		} `yaml:"settings"`
 		AuthToken string `yaml:"auth_token"`
 	}
-	if err := yaml.Unmarshal([]byte(data), &parsed); err != nil {
+	if err := config.SafeUnmarshal([]byte(data), &parsed, config.DefaultSafeYAMLOptions); err != nil {
 		return ""
 	}
 	if parsed.Settings.AuthToken != "" {

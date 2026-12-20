@@ -28,8 +28,3 @@ export interface UpdateVirtualSystemRequest {
   env: Record<string, string>
   mounts: string[]
 }
-
-export interface CloneVirtualSystemRequest {
-  target_name: string
-  description?: string
-}

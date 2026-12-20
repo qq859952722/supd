@@ -68,15 +68,11 @@ func runRuntimesList(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, rt := range resp.Runtimes {
-		marker := ""
-		if rt.Alias == resp.Default {
-			marker = " (default)"
-		}
 		status := ""
 		if !rt.Available {
 			status = " [unavailable]"
 		}
-		fmt.Printf("%-20s %-40s %s%s%s\n", rt.Alias, rt.Path, rt.Source, marker, status)
+		fmt.Printf("%-20s %-40s %s%s\n", rt.Alias, rt.Path, rt.Source, status)
 	}
 	return nil
 }
@@ -94,10 +90,10 @@ func runRuntimesInstall(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// P-02-02 修复：从 /api/settings/runtimes 获取当前 runtimes 配置（扁平 map[string]string）
+	// P-02-02 / WP7-008 修复：GET 失败必须中止，禁止置空 map 后 PUT 覆盖清空已有 runtimes
 	runtimesMap := make(map[string]string)
 	if err := client.GetJSON("/api/settings/runtimes", &runtimesMap); err != nil {
-		runtimesMap = make(map[string]string)
+		return fmt.Errorf("获取当前运行时配置失败: %w", err)
 	}
 	if runtimesMap == nil {
 		runtimesMap = make(map[string]string)

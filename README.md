@@ -67,7 +67,7 @@ supd run --workdir /etc/supd
 
 ### 方式三：源码编译
 
-需要预先安装 `Go >= 1.25` 和 `Node.js 20+ + pnpm`。
+需要预先安装 `Go >= 1.26` 和 `Node.js 20+ + pnpm`。
 
 ```bash
 # 获取源码
@@ -275,8 +275,8 @@ docker pull ghcr.io/qq859952722/supd:latest
 docker pull ghcr.io/qq859952722/supd:debian
 
 # 或指定具体版本
-docker pull ghcr.io/qq859952722/supd:v0.3.1
-docker pull ghcr.io/qq859952722/supd:v0.3.1-debian
+docker pull ghcr.io/qq859952722/supd:v0.3.2
+docker pull ghcr.io/qq859952722/supd:v0.3.2-debian
 ```
 
 **镜像标签对照表**：
@@ -305,9 +305,10 @@ docker compose logs -f supd
 # 准备宿主机持久化目录
 mkdir -p /opt/supd/etc /opt/supd/logs
 
-# 启动监督器（首次启动若缺少 config.yaml 会自动初始化）
+# 启动监督器（首次启动若缺少 config.yaml 会自动初始化；启用 SYS_ADMIN/虚拟系统或挂载 root 属主目录时需 --user 0:0）
 docker run -d \
   --name supd \
+  --user 0:0 \
   --restart unless-stopped \
   --network host \
   --cap-add SYS_PTRACE \
@@ -354,9 +355,9 @@ docker run -d --stop-grace-period 30s ...
 
 | 项目 | 说明 |
 |------|------|
-| 当前版本 | `v0.3.1` |
+| 当前版本 | `v0.3.2` |
 | 平台支持 | Linux amd64 / Linux arm64 |
-| 后端语言 | Go 1.25+ |
+| 后端语言 | Go 1.26+ |
 | 前端技术栈 | React 19 + TypeScript + Vite + Tailwind CSS 4 |
 | 镜像运行时 | Alpine 3.20 + 内置 tjs (txiki.js) |
 | 架构约束 | SQLite（仅通知/操作持久化，`<baseDir>/data/supd.db`）、无 WebSocket（长轮询）、单二进制 |

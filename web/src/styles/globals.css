@@ -114,9 +114,9 @@
   --color-text-tertiary: #64748b; /* E-06-01 修复：提升浅色模式对比度至 WCAG AA (>= 4.5:1) */
   --color-text-inverse: #f8fafc;
   --color-text-error: #dc2626;
-  --color-text-success: #16a34a;
-  --color-text-warning: #d97706;
-  --color-text-info: #0891b2;
+  --color-text-success: #15803d;
+  --color-text-warning: #b45309;
+  --color-text-info: #0e7490;
 
   --color-border-primary: #e2e8f0;
   --color-border-secondary: #cbd5e1;
@@ -125,13 +125,16 @@
 
   --color-brand-primary: #0891b2;
   --color-brand-primary-hover: #06b6d4;
+  --color-brand-hover: #06b6d4;
   --color-brand-primary-active: #0e7490;
   --color-brand-secondary: #155e75;
 
-  --color-accent-warning: #d97706;
-  --color-accent-warning-hover: #f59e0b;
+  --color-accent-warning: #b45309;
+  --color-accent-warning-hover: #d97706;
+  --color-warning: #b45309;
   --color-accent-danger: #dc2626;
   --color-accent-danger-hover: #ef4444;
+  --color-status-danger: #dc2626;
 
   --color-btn-primary-bg: #0891b2;
   --color-btn-primary-text: #ffffff;

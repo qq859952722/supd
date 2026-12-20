@@ -63,6 +63,8 @@ type RunResult struct {
 	TriggerType string `json:"trigger_type"`
 	// ServiceName 服务级扩展所属服务名
 	ServiceName string `json:"service_name"`
+	// RetryAttempt 定时任务重试序号（0=首次执行，>=1=第 N 次重试；A-05-03 裁决 6bA）
+	RetryAttempt int `json:"retry_attempt,omitempty"`
 }
 
 // IsSuccess 判断任务是否成功完成

@@ -446,9 +446,14 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 	maxSize := int64(MaxUploadSize) // O-05-002: 使用常量
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
 
-	// 解析 multipart 表单
+	// 解析 multipart 表单（D-06-1 修复：仅 *http.MaxBytesError 返 413，非 multipart 返 400）
 	if err := r.ParseMultipartForm(maxSize); err != nil {
-		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("upload too large or invalid: %v", err))
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
+		} else {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
+		}
 		return
 	}
 
@@ -574,9 +579,14 @@ func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
 	maxSize := int64(MaxUploadSize) // O-05-002: 使用常量
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
 
-	// 解析 multipart 表单
+	// 解析 multipart 表单（D-06-1 修复：仅 *http.MaxBytesError 返 413，非 multipart 返 400）
 	if err := r.ParseMultipartForm(maxSize); err != nil {
-		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("upload too large or invalid: %v", err))
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			respondError(w, errors.ErrFileTooLarge, "upload exceeds maximum size limit")
+		} else {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid multipart upload: %v", err))
+		}
 		return
 	}
 

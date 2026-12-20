@@ -186,6 +186,40 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req DispatchRequest) []*RunRe
 		return nil
 	}
 
+	// A-05-01 修复：supd_lifecycle 分两阶段执行，对齐 §2.2.12「先全局后服务级」顺序且全局扩展仅执行一次，
+	// 避免全局扩展被复制进每个服务组并行触发并在共享 tracker 下互相取消。
+	if req.EventType == "supd_lifecycle" {
+		var globalExts []matchedExtension
+		serviceExtsByName := make(map[string][]matchedExtension)
+		for _, m := range matched {
+			if m.serviceName == "" {
+				globalExts = append(globalExts, m)
+			} else {
+				serviceExtsByName[m.serviceName] = append(serviceExtsByName[m.serviceName], m)
+			}
+		}
+		var allResults []*RunResult
+		if len(globalExts) > 0 {
+			allResults = append(allResults, d.executeForService(ctx, "", globalExts, req)...)
+		}
+		if len(serviceExtsByName) > 0 {
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			for svcName, exts := range serviceExtsByName {
+				wg.Add(1)
+				go func(svc string, extensions []matchedExtension) {
+					defer wg.Done()
+					results := d.executeForService(ctx, svc, extensions, req)
+					mu.Lock()
+					allResults = append(allResults, results...)
+					mu.Unlock()
+				}(svcName, exts)
+			}
+			wg.Wait()
+		}
+		return allResults
+	}
+
 	// Step 2: 按服务分组
 	serviceGroups := groupByService(matched)
 
@@ -504,6 +538,30 @@ func (d *Dispatcher) executeForService(ctx context.Context, serviceName string, 
 // J-02-001 修复：接入 REQ-F-015 4层 env 合并逻辑
 // A-03-001 修复：添加 progressCb 参数，支持 on_demand 调用的实时进度回调
 func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.ExtensionMeta, tc TriggerContext, actionID string, progressCb ProgressCallback) (*RunResult, error) {
+	// 生成 runID（与 executor.Execute 内部逻辑一致）
+	runID := tc.RunID
+	if runID == "" {
+		runID = uuid.New().String()
+		tc.RunID = runID
+	}
+
+	// B-05-01 修复：关机 draining 期间拒绝非生命周期类新扩展任务，防止挤占关机等待预算
+	if d.concurrencyMgr.IsDraining() && tc.EventType != "supd_lifecycle" && tc.EventType != "service_lifecycle" {
+		now := time.Now()
+		return &RunResult{
+			RunID:         runID,
+			ExtensionName: meta.Name,
+			ActionID:      actionID,
+			State:         TaskCanceled,
+			StartedAt:     now,
+			FinishedAt:    now,
+			TriggerType:   tc.EventType,
+			ServiceName:   tc.ServiceName,
+			ResultLevel:   "warning",
+			ResultMsg:     "supd is draining; new extension run rejected",
+		}, nil
+	}
+
 	// 解析并发策略（默认 replace）
 	concurrencyStr := meta.Concurrency
 	if concurrencyStr == "" {
@@ -520,13 +578,6 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 	// 获取该扩展+action 的追踪器
 	// serviceName 来自 tc.ServiceName：服务级扩展为服务名，全局扩展为空字符串（哨兵值）
 	tracker := d.concurrencyMgr.GetTracker(tc.ServiceName, meta.Name, actionID, cfg.Policy, cfg.DebounceMs)
-
-	// 生成 runID（与 executor.Execute 内部逻辑一致）
-	runID := tc.RunID
-	if runID == "" {
-		runID = uuid.New().String()
-		tc.RunID = runID
-	}
 
 	// J-02-001: 构建合并后的环境变量（REQ-F-015 4层合并）
 	mergedEnvSlice := d.buildMergedEnv(tc)

@@ -295,11 +295,11 @@ func TestRunLogs_Success(t *testing.T) {
 	resetCommandGlobals(t)
 	_, mux := newCLITestServer(t)
 	mux.HandleFunc("/api/services/svc1/logs", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("lines") != "100" {
-			t.Errorf("期望 lines=100, 得到 %s", r.URL.Query().Get("lines"))
+		if r.URL.Query().Get("since") != "0" {
+			t.Errorf("期望 since=0, 得到 %s", r.URL.Query().Get("since"))
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("line1\nline2\n"))
+		_, _ = w.Write([]byte(`{"data":[{"content":"line1"},{"content":"line2"}],"next_since":12}`))
 	})
 
 	if err := runLogs(nil, []string{"svc1"}); err != nil {

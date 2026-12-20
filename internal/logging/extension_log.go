@@ -23,18 +23,78 @@ type ExtensionLogConfig struct {
 	LogRootDir string
 }
 
+// extensionLogMaxBytes 规格 §2.2.16 与 AGENTS §3.2 锁定：单次扩展运行日志硬上限 10MB
+const extensionLogMaxBytes int64 = 10 * 1024 * 1024
+
+const extensionLogTruncateMarker = "[日志超过 10MB，已截断]\n"
+
+// boundedTruncatingWriter 单次扩展运行日志有界截断 writer（A-03-01）：
+// 累计写入达到 maxBytes 时追加截断标记并停止落盘，后续 Write 返回 (len(p), nil) 避免刷 WARN。
+type boundedTruncatingWriter struct {
+	writer    *LogWriter
+	maxBytes  int64
+	written   int64
+	truncated bool
+}
+
+func newBoundedTruncatingWriter(logPath string, maxBytes int64) (*boundedTruncatingWriter, error) {
+	w, err := NewLogWriter(logPath)
+	if err != nil {
+		return nil, err
+	}
+	var existing int64
+	if info, statErr := os.Stat(logPath); statErr == nil {
+		existing = info.Size()
+	}
+	return &boundedTruncatingWriter{
+		writer:    w,
+		maxBytes:  maxBytes,
+		written:   existing,
+		truncated: existing >= maxBytes,
+	}, nil
+}
+
+func (b *boundedTruncatingWriter) Write(p []byte) (int, error) {
+	if b.truncated {
+		return len(p), nil
+	}
+	if b.written+int64(len(p)) > b.maxBytes {
+		remaining := b.maxBytes - b.written
+		if remaining > 0 {
+			if _, err := b.writer.Write(p[:remaining]); err != nil {
+				return 0, err
+			}
+			b.written += remaining
+		}
+		_, _ = b.writer.Write([]byte(extensionLogTruncateMarker))
+		b.truncated = true
+		return len(p), nil
+	}
+	n, err := b.writer.Write(p)
+	b.written += int64(n)
+	return n, err
+}
+
+func (b *boundedTruncatingWriter) Close() error {
+	return b.writer.Close()
+}
+
+func (b *boundedTruncatingWriter) Path() string {
+	return b.writer.Path()
+}
+
 // ExtensionLogger 扩展运行日志器
 // REQ-F-010: 服务级扩展输出写入对应服务日志目录，前缀 [ext:<ext-name>]
 // 全局扩展输出写入 /var/log/supd/extensions/<ext-name>/<run_id>.log
 // 服务级扩展额外写入独立扩展日志文件（extensions/<ext>/<run_id>.log），用于 GetRunLogs 读取
 // REQ-C-003: 文件写互斥为唯一允许的 mutex
-// G-01 修复：主 writer 接入 RotatingLogWriter，使 §2.2.16 "扩展运行日志上限 10MB 硬编码" 生效
+// A-03-01 修复：主 writer 改用 10MB 有界截断 writer，对齐规格 §2.2.16「截断 + 尾部标记」
 type ExtensionLogger struct {
-	mu         sync.Mutex
-	writer     *RotatingLogWriter // 主日志 writer（服务级=服务日志，全局级=扩展日志），带 10MB 轮转
-	svcWriter  *LogWriter         // 服务级扩展的服务日志 writer（同时写入两个文件；服务日志由 ServiceLogger 负责轮转）
-	extName    string
-	isSvcLvl   bool
+	mu        sync.Mutex
+	writer    *boundedTruncatingWriter // 主日志 writer（10MB 硬上限截断）
+	svcWriter *LogWriter               // 服务级扩展的服务日志 writer（不受 run 截断影响）
+	extName   string
+	isSvcLvl  bool
 }
 
 // NewExtensionLogger 创建扩展日志器
@@ -57,10 +117,8 @@ func NewExtensionLogger(cfg ExtensionLogConfig) (*ExtensionLogger, error) {
 		return nil, err
 	}
 
-	// G-01 修复：主 writer 接入 RotatingLogWriter，应用 §2.2.16 "扩展运行日志上限 10MB 硬编码"
-	// maxSizeMB=10（10MB 硬上限），maxFiles=5（与 NewRotatingLogWriter 默认值一致，保留最近 5 个归档）
-	// 保持 O_APPEND 模式（RotatingLogWriter 内部使用 LogWriter，以 O_APPEND 打开，跨 supd 重启保留历史）
-	writer, err := NewRotatingLogWriter(logPath, 10, 5)
+	// A-03-01 修复：§2.2.16 要求单次运行日志超 10MB 截断并追加 [日志超过 10MB，已截断]
+	writer, err := newBoundedTruncatingWriter(logPath, extensionLogMaxBytes)
 	if err != nil {
 		return nil, err
 	}

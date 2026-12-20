@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -63,16 +64,50 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		cfgPath = getConfigPath()
 	}
 
-	result := doValidate(cfgPath)
+	// WP7-010 修复：若传入的是单文件 service.yaml/meta.yaml/system.yaml，按对应配置类型分流校验，
+	// 避免误按主 config.yaml 校验给出虚假的“校验通过 + 缺少 settings 字段”。
+	var result ValidateResult
+	var extraCount int
+	base := strings.ToLower(filepath.Base(cfgPath))
+	switch base {
+	case "service.yaml":
+		result = ValidateResult{File: cfgPath, Valid: true}
+		if _, loadErr := config.LoadService(cfgPath); loadErr != nil {
+			result.Valid = false
+			result.Errors = append(result.Errors, loadErr.Error())
+		}
+	case "meta.yaml":
+		result = ValidateResult{File: cfgPath, Valid: true}
+		meta, loadErr := config.LoadExtension(cfgPath)
+		if loadErr != nil {
+			result.Valid = false
+			result.Errors = append(result.Errors, loadErr.Error())
+		} else {
+			isSvcLevel := strings.Contains(filepath.ToSlash(filepath.Clean(cfgPath)), "/services/")
+			if scopeErr := config.ValidateExtensionForScope(meta, isSvcLevel); scopeErr != nil {
+				result.Valid = false
+				result.Errors = append(result.Errors, scopeErr.Error())
+			}
+		}
+	case "system.yaml":
+		result = ValidateResult{File: cfgPath, Valid: true}
+		expectedName := filepath.Base(filepath.Dir(cfgPath))
+		if _, loadErr := config.LoadSystem(cfgPath, expectedName); loadErr != nil {
+			result.Valid = false
+			result.Errors = append(result.Errors, loadErr.Error())
+		}
+	default:
+		result = doValidate(cfgPath)
 
-	// P-02-02: 校验 services 和 extensions 配置文件
-	workDir := filepath.Dir(cfgPath)
-	var extensionDirs []string
-	if cfg, loadErr := config.LoadConfig(cfgPath); loadErr == nil {
-		extensionDirs = cfg.ExtensionDirs
+		// P-02-02: 校验 services 和 extensions 配置文件
+		workDir := filepath.Dir(cfgPath)
+		var extensionDirs []string
+		if cfg, loadErr := config.LoadConfig(cfgPath); loadErr == nil {
+			extensionDirs = cfg.ExtensionDirs
+		}
+		extraCount = validateServicesAndExtensionsAt(workDir, extensionDirs, &result)
+		result.Valid = len(result.Errors) == 0
 	}
-	extraCount := validateServicesAndExtensionsAt(workDir, extensionDirs, &result)
-	result.Valid = len(result.Errors) == 0
 
 	if format == OutputJSON {
 		if err := writeJSON(outputWriter(cmd), result); err != nil {

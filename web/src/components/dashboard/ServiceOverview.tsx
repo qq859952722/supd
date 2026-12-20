@@ -11,30 +11,11 @@ import { IconRenderer } from '@/components/common/IconRenderer'
 import { useHTTPProbe, sortAndLimitPorts, type ProbedPortInfo } from '@/lib/http-probe'
 import { AlertTriangle } from 'lucide-react'
 import type { ServiceItem, ServicesResponse, ServiceState } from '@/types/service'
+import { stateVariantMap, formatUptime } from '@/lib/service-utils'
 
 // I-03-001 修复：ServiceState / ServiceItem / ServicesResponse 抽取到 @/types/service
 // 保留 re-export 以兼容现有 import { ServiceState } from '@/components/dashboard/ServiceOverview'
 export type { ServiceState } from '@/types/service'
-
-const stateVariantMap: Record<ServiceState, 'default' | 'info' | 'success' | 'warning' | 'danger' | 'secondary'> = {
-  pending: 'secondary',
-  starting: 'info',
-  up: 'success',
-  ready: 'success',
-  stopping: 'warning',
-  down: 'secondary',
-  failed: 'danger',
-}
-
-function formatUptime(seconds?: number): string {
-  if (seconds == null || seconds <= 0 || isNaN(seconds)) return '-'
-  const d = Math.floor(seconds / 86400)
-  const h = Math.floor((seconds % 86400) / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  if (d > 0) return `${d}天${h}时`
-  if (h > 0) return `${h}时${m}分`
-  return `${m}分`
-}
 
 export function ServiceOverview() {
   // E-01-001: silent=true 避免轮询错误时弹出 toast，由内联错误横幅提示

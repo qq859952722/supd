@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 
 	"github.com/supdorg/supd/internal/config"
@@ -108,16 +109,35 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	// F-01-006 修复：限制请求体大小，避免异常大请求消耗资源
 	r.Body = http.MaxBytesReader(w, r.Body, settingsMaxBodyBytes)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return
+	}
 
+	// B-06-2 + H-EX-01 修复：若为 ConfigSettingsProvider，在单一写锁内深拷贝基线做部分 JSON 合并并一次原子落盘
+	if csp, ok := s.settingsProvider.(*ConfigSettingsProvider); ok {
+		if err := csp.ApplySettingsJSON(bodyBytes); err != nil {
+			respondProviderError(w, err)
+			return
+		}
+		respondJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+
+	// 兼容自定义/Mock SettingsProvider：仍以当前 Settings 为基线做部分覆盖
 	var req SettingsUpdateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if cur := s.settingsProvider.GetSettings(); cur != nil {
+		req.Settings = *cur
+	}
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
 		return
 	}
 
 	// 1. 更新 Settings 字段
 	if err := s.settingsProvider.UpdateSettings(&req.Settings); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 	if updated := s.settingsProvider.GetSettings(); updated != nil {
@@ -129,11 +149,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-
 	// 2. 更新 env_files（如果请求中包含）
 	if req.EnvFiles != nil {
 		if err := s.settingsProvider.UpdateEnvFiles(req.EnvFiles); err != nil {
-			respondError(w, errors.ErrInternal, err.Error())
+			respondProviderError(w, err)
 			return
 		}
 	}
@@ -141,7 +160,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// 3. 更新 extension_dirs（如果请求中包含）
 	if req.ExtensionDirs != nil {
 		if err := s.settingsProvider.UpdateExtensionDirs(req.ExtensionDirs); err != nil {
-			respondError(w, errors.ErrInternal, err.Error())
+			respondProviderError(w, err)
 			return
 		}
 	}
@@ -149,7 +168,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// 4. 更新 defaults（如果请求中包含）
 	if req.Defaults != nil {
 		if err := s.settingsProvider.UpdateDefaults(*req.Defaults); err != nil {
-			respondError(w, errors.ErrInternal, err.Error())
+			respondProviderError(w, err)
 			return
 		}
 	}

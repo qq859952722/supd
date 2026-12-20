@@ -65,7 +65,7 @@ type ProcessInfo struct {
 // ProcessListResponse 进程列表响应（含关联脱离进程组的孤儿进程树）
 type ProcessListResponse struct {
 	Processes      []ProcessInfo             `json:"processes"`
-	EscapedOrphans []guard.OrphanProcessTree `json:"escaped_orphans,omitempty"`
+	EscapedOrphans []guard.OrphanProcessTree `json:"escaped_orphans"`
 }
 
 func summarizeProcesses(processes []ProcessInfo, totalMemoryBytes uint64) *ResourceResponse {
@@ -145,6 +145,7 @@ func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var resources *ResourceResponse
+	var treePIDs []int
 	if s.snapEngine != nil {
 		snap := s.snapEngine.Snapshot(false)
 		env := guard.DetectRuntimeEnv()
@@ -154,6 +155,10 @@ func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) 
 		}
 		agg := s.snapEngine.CollectServiceResources(snap, info.PID, info.PID, totalMemMB)
 		if agg.ProcessCount > 0 {
+			treePIDs = make([]int, 0, len(agg.Processes))
+			for _, p := range agg.Processes {
+				treePIDs = append(treePIDs, p.PID)
+			}
 			resources = &ResourceResponse{
 				CPUPercent:       agg.CPUPercent,
 				MemoryMB:         agg.MemoryMB,
@@ -183,7 +188,11 @@ func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) 
 			resources = summarizeProcessesWithSystemMemory(procs)
 		}
 	}
-	resources.Ports = collectProcessPorts(info.PID)
+	if len(treePIDs) > 0 {
+		resources.Ports = collectProcessPortsForPIDs(treePIDs)
+	} else {
+		resources.Ports = collectProcessPorts(info.PID)
+	}
 	if s.orphanGuard != nil {
 		escaped := s.orphanGuard.EscapedOrphansForService(name)
 		for _, o := range escaped {

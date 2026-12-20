@@ -219,7 +219,7 @@ export default function SystemsPage() {
                 {formatBytes(stats.totalBytes)}
               </p>
             </div>
-            <div className="h-8 w-8 rounded-lg bg-[var(--color-surface-secondary)] flex items-center justify-center text-sky-500 shrink-0">
+            <div className="h-8 w-8 rounded-lg bg-[var(--color-surface-secondary)] flex items-center justify-center text-[var(--color-text-info)] shrink-0">
               <HardDrive className="h-4 w-4" />
             </div>
           </CardContent>
@@ -230,7 +230,7 @@ export default function SystemsPage() {
               <p className="text-xs text-[var(--color-text-tertiary)] whitespace-nowrap">已绑定服务</p>
               <p className="text-xl font-bold text-[var(--color-text-primary)] mt-0.5 font-mono">{stats.boundServicesCount}</p>
             </div>
-            <div className="h-8 w-8 rounded-lg bg-[var(--color-surface-secondary)] flex items-center justify-center text-emerald-500 shrink-0">
+            <div className="h-8 w-8 rounded-lg bg-[var(--color-surface-secondary)] flex items-center justify-center text-[var(--color-text-success)] shrink-0">
               <Server className="h-4 w-4" />
             </div>
           </CardContent>
@@ -241,7 +241,7 @@ export default function SystemsPage() {
               <p className="text-xs text-[var(--color-text-tertiary)] whitespace-nowrap">只读根保护</p>
               <p className="text-xl font-bold text-[var(--color-text-primary)] mt-0.5 font-mono">{stats.readOnlyCount}</p>
             </div>
-            <div className="h-8 w-8 rounded-lg bg-[var(--color-surface-secondary)] flex items-center justify-center text-amber-500 shrink-0">
+            <div className="h-8 w-8 rounded-lg bg-[var(--color-surface-secondary)] flex items-center justify-center text-[var(--color-text-warning)] shrink-0">
               <Lock className="h-4 w-4" />
             </div>
           </CardContent>
@@ -326,7 +326,7 @@ export default function SystemsPage() {
                       title={`复制维护命令：supd sys shell ${sys.name}`}
                     >
                       {copiedCmd === sys.name ? (
-                        <Check className="h-3 w-3 text-emerald-500" />
+                        <Check className="h-3 w-3 text-[var(--color-text-success)]" />
                       ) : (
                         <Terminal className="h-3 w-3" />
                       )}
@@ -353,7 +353,7 @@ export default function SystemsPage() {
                     <button
                       type="button"
                       onClick={() => navigate(`/orphans?system=${encodeURIComponent(sys.name)}`)}
-                      className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-500 flex items-center justify-between hover:bg-amber-500/20 transition-colors"
+                      className="rounded border border-[var(--color-border-warning)] bg-[var(--color-surface-warning)] px-2.5 py-1 text-xs text-[var(--color-text-warning)] flex items-center justify-between hover:opacity-85 transition-opacity"
                     >
                       <span className="flex items-center gap-1.5">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -371,9 +371,9 @@ export default function SystemsPage() {
                     <div className="flex items-center gap-2.5 text-[11px] text-[var(--color-text-secondary)] whitespace-nowrap">
                       <span className="inline-flex items-center gap-1">
                         {sys.readonly ? (
-                          <Lock className="h-3 w-3 text-amber-500" />
+                          <Lock className="h-3 w-3 text-[var(--color-text-warning)]" />
                         ) : (
-                          <Unlock className="h-3 w-3 text-emerald-500" />
+                          <Unlock className="h-3 w-3 text-[var(--color-text-success)]" />
                         )}
                         {sys.readonly ? '只读' : '可写'}
                       </span>
@@ -976,7 +976,7 @@ function EditVirtualSystemDrawer({
                   />
                   <div>
                     <p className="text-sm font-medium text-[var(--color-text-primary)] flex items-center gap-1.5">
-                      <Lock className="h-3.5 w-3.5 text-amber-500" />
+                      <Lock className="h-3.5 w-3.5 text-[var(--color-text-warning)]" />
                       服务运行时只读挂载 RootFS（readonly）
                     </p>
                     <p className="text-xs text-[var(--color-text-tertiary)] mt-0.5">
@@ -995,7 +995,7 @@ function EditVirtualSystemDrawer({
                   />
                   <div>
                     <p className="text-sm font-medium text-[var(--color-text-primary)] flex items-center gap-1.5">
-                      <Globe className="h-3.5 w-3.5 text-sky-500" />
+                      <Globe className="h-3.5 w-3.5 text-[var(--color-text-info)]" />
                       自动继承宿主机网络配置（inherit_host_net_files）
                     </p>
                     <p className="text-xs text-[var(--color-text-tertiary)] mt-0.5">

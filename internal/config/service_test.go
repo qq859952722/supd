@@ -174,8 +174,8 @@ package:
 	if sc.Restart.Policy != "on-failure" {
 		t.Errorf("Restart.Policy = %q, want on-failure", sc.Restart.Policy)
 	}
-	if sc.Restart.BackoffMs != 2000 {
-		t.Errorf("Restart.BackoffMs = %d, want 2000", sc.Restart.BackoffMs)
+	if sc.Restart.BackoffMs == nil || *sc.Restart.BackoffMs != 2000 {
+		t.Errorf("Restart.BackoffMs = %v, want 2000", sc.Restart.BackoffMs)
 	}
 
 	// stop

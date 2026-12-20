@@ -452,24 +452,26 @@ func TestExtensionLogger_RotationOnLimit(t *testing.T) {
 	}
 	logger.Close()
 
-	// 验证 current 文件存在
+	// 验证 current 文件存在且被截断并附带规格 §2.2.16 截断标记（A-03-01）
 	extDir := filepath.Join(dir, "extensions", "backup")
 	currentPath := filepath.Join(extDir, "rot-test.log")
-	if _, err := os.Stat(currentPath); os.IsNotExist(err) {
-		t.Error("current log file should exist after rotation")
+	info, err := os.Stat(currentPath)
+	if err != nil {
+		t.Fatalf("current log file should exist after truncation: %v", err)
 	}
-
-	// 验证归档文件存在（轮转已触发）
-	archives := listArchiveFiles(extDir)
-	if len(archives) == 0 {
-		t.Error("expected at least 1 archive file after writing >10MB, got 0 (rotation not triggered)")
+	if info.Size() > extensionLogMaxBytes+int64(len(extensionLogTruncateMarker)) {
+		t.Errorf("log file size %d exceeds 10MB + marker", info.Size())
 	}
-
-	// 归档文件名格式应为 @<ISO8601>.s
-	for _, name := range archives {
-		if !strings.HasPrefix(name, "@") || !strings.HasSuffix(name, ".s") {
-			t.Errorf("archive file name should be @<ISO8601>.s, got %q", name)
-		}
+	content, err := os.ReadFile(currentPath)
+	if err != nil {
+		t.Fatalf("read log file failed: %v", err)
+	}
+	if !strings.HasSuffix(string(content), extensionLogTruncateMarker) {
+		t.Errorf("expected log file to end with %q", extensionLogTruncateMarker)
+	}
+	// 截断模式不生成轮转归档文件
+	if archives := listArchiveFiles(extDir); len(archives) != 0 {
+		t.Errorf("expected 0 archive files in truncation mode, got %d", len(archives))
 	}
 }
 

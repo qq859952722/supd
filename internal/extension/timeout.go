@@ -138,6 +138,12 @@ func (g *TimeoutGuard) Start(ctx context.Context) {
 				if err := g.process.KillProcessGroup(); err != nil {
 					slog.Warn("failed to send SIGKILL for hard limit", "error", err)
 				}
+				// WP2-EX-04 兜底：若子进程 setsid 脱离进程组，按主 PID 补发 SIGKILL
+				if pid := g.process.PID(); pid > 0 {
+					if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+						slog.Warn("fallback PID SIGKILL for hard limit failed", "pid", pid, "error", err)
+					}
+				}
 				return
 
 			case <-func() <-chan time.Time {
@@ -157,6 +163,11 @@ func (g *TimeoutGuard) Start(ctx context.Context) {
 
 					if err := g.process.KillProcessGroup(); err != nil {
 						slog.Warn("failed to send SIGKILL", "error", err)
+					}
+					if pid := g.process.PID(); pid > 0 {
+						if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+							slog.Warn("fallback PID SIGKILL failed", "pid", pid, "error", err)
+						}
 					}
 					return
 				}

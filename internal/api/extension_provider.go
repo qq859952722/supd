@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v4"
@@ -24,6 +25,7 @@ import (
 // --- ExtensionProvider 适配器 ---
 
 type CoreExtensionProvider struct {
+	mu         sync.RWMutex
 	Discovery  *watch.DiscoveryResult
 	Executor   *extension.Executor
 	Dispatcher *extension.Dispatcher // A-03-001 修复：on_demand 调用走 Dispatcher 路径，应用并发策略和 env 合并
@@ -34,29 +36,38 @@ type CoreExtensionProvider struct {
 	AppCtx context.Context
 }
 
-// SetDiscovery 热重载时更新 Discovery 引用
-// N-04-001 修复：providers 持有 Discovery 指针值拷贝，reload 后需要显式更新
+func (p *CoreExtensionProvider) getDiscovery() *watch.DiscoveryResult {
+	p.mu.RLock()
+	d := p.Discovery
+	p.mu.RUnlock()
+	return d
+}
+
+// SetDiscovery 热重载时并发安全更新 Discovery 引用（B-06-1）
 func (p *CoreExtensionProvider) SetDiscovery(d *watch.DiscoveryResult) {
 	if p == nil || d == nil {
 		return
 	}
+	p.mu.Lock()
 	p.Discovery = d
+	p.mu.Unlock()
 }
 
 func (p *CoreExtensionProvider) ListExtensions() []ExtensionInfo {
 	exts := make([]ExtensionInfo, 0)
+	disc := p.getDiscovery()
 	// D-05-02 修复：Discovery 为 nil 时返回空列表（热重载期间可能短暂为 nil）
-	if p.Discovery == nil {
+	if disc == nil {
 		return exts
 	}
 
 	// 全局扩展
-	for name, extEntry := range p.Discovery.GlobalExts {
+	for name, extEntry := range disc.GlobalExts {
 		exts = append(exts, p.extEntryToInfo(name, extEntry, ""))
 	}
 
 	// 服务级扩展
-	for _, svcEntry := range p.Discovery.Services {
+	for _, svcEntry := range disc.Services {
 		for extName, extEntry := range svcEntry.Extensions {
 			exts = append(exts, p.extEntryToInfo(extName, extEntry, svcEntry.Name))
 		}
@@ -133,12 +144,13 @@ func (p *CoreExtensionProvider) extEntryToInfo(name string, extEntry *watch.Exte
 }
 
 func (p *CoreExtensionProvider) GetExtension(name string) (*ExtensionInfo, bool) {
+	disc := p.getDiscovery()
 	// D-05-1 修复：Discovery 为 nil 时返回 nil, false（热重载期间可能短暂为 nil）
-	if p.Discovery == nil {
+	if disc == nil {
 		return nil, false
 	}
 	// 先搜索全局扩展
-	if extEntry, ok := p.Discovery.GlobalExts[name]; ok {
+	if extEntry, ok := disc.GlobalExts[name]; ok {
 		info := p.extEntryToInfo(name, extEntry, "")
 		return &info, true
 	}
@@ -146,7 +158,7 @@ func (p *CoreExtensionProvider) GetExtension(name string) (*ExtensionInfo, bool)
 	// 注意：当多个服务存在同名服务级扩展时，Go map 迭代顺序随机，返回首个匹配不确定。
 	// 服务级扩展操作应使用 GetExtensionForService 精确查找。本方法仅用于全局命名空间
 	// （GlobalExts 中扩展名唯一）或导入预览等"任意作用域存在即可"的检查。
-	for _, svcEntry := range p.Discovery.Services {
+	for _, svcEntry := range disc.Services {
 		if extEntry, ok := svcEntry.Extensions[name]; ok {
 			info := p.extEntryToInfo(name, extEntry, svcEntry.Name)
 			return &info, true
@@ -169,11 +181,12 @@ func (p *CoreExtensionProvider) GetExtensionForService(service, name string) (*E
 	if service == "" {
 		return p.GetExtension(name)
 	}
+	disc := p.getDiscovery()
 	// D-05-1 修复：Discovery 为 nil 时返回 nil, false（热重载期间可能短暂为 nil）
-	if p.Discovery == nil {
+	if disc == nil {
 		return nil, false
 	}
-	svcEntry, ok := p.Discovery.Services[service]
+	svcEntry, ok := disc.Services[service]
 	if !ok {
 		return nil, false
 	}
@@ -206,7 +219,7 @@ func (p *CoreExtensionProvider) CreateExtension(meta *config.ExtensionMeta, serv
 	if err != nil {
 		return fmt.Errorf("marshal extension meta: %w", err)
 	}
-	return os.WriteFile(filepath.Join(dir, "meta.yaml"), data, 0644)
+	return atomicWriteFile(filepath.Join(dir, "meta.yaml"), data, 0644)
 }
 
 func (p *CoreExtensionProvider) UpdateExtension(name string, meta *config.ExtensionMeta, service string) error {
@@ -214,7 +227,7 @@ func (p *CoreExtensionProvider) UpdateExtension(name string, meta *config.Extens
 	// 避免写入到错误服务的 meta.yaml（configPath 来自查找结果）。
 	info, ok := p.GetExtensionForService(service, name)
 	if !ok {
-		return fmt.Errorf("extension %s not found", name)
+		return errors.NewServiceError(errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 	}
 
 	configPath := info.ConfigPath
@@ -225,34 +238,70 @@ func (p *CoreExtensionProvider) UpdateExtension(name string, meta *config.Extens
 	if err != nil {
 		return fmt.Errorf("marshal extension meta: %w", err)
 	}
-	if err := os.WriteFile(configPath, data, 0644); err != nil {
+	if err := atomicWriteFile(configPath, data, 0644); err != nil {
 		return err
 	}
-	// 写入成功后立即更新 Discovery 内存缓存中该扩展的 Meta，避免 GET 扩展详情
-	// 命中旧缓存。watcher rescan 有 500ms 防抖延迟，期间 GET 会返回修改前的值，
-	// 表现为"编辑保存后关闭再打开仍是旧值"。watcher 下次 rescan 会从文件重新
-	// 解析并整体替换 Discovery，与此处更新最终一致。
+	// 写入成功后立即通过 COW 更新本 Provider 的 Discovery 内存快照，避免 GET 命中旧缓存
+	// 同时不原地改写共享 *watch.DiscoveryResult，消除跨锁竞态（B-06-1）。
 	p.refreshDiscoveryMeta(info.Service, name, meta)
 	return nil
 }
 
-// refreshDiscoveryMeta 更新 Discovery 内存中指定扩展的 Meta 指针，使后续 GET 立即反映 PUT 的修改。
-// 仅做即时填充，最终以 watcher 扫描结果为准（文件已写入，扫描结果与此处一致）。
+// refreshDiscoveryMeta 通过 COW 替换当前 Provider 的 Discovery 快照中指定扩展的 Meta 指针，
+// 避免原地修改共享 ExtensionEntry 与其他持有同一 Discovery 的 Provider 触发 Data Race（B-06-1）。
 func (p *CoreExtensionProvider) refreshDiscoveryMeta(service, name string, meta *config.ExtensionMeta) {
-	if p.Discovery == nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old := p.Discovery
+	if old == nil {
 		return
 	}
-	if service != "" {
-		if svc, ok := p.Discovery.Services[service]; ok {
-			if ext, ok := svc.Extensions[name]; ok {
-				ext.Meta = meta
-			}
-		}
-	} else {
-		if ext, ok := p.Discovery.GlobalExts[name]; ok {
-			ext.Meta = meta
-		}
+	next := &watch.DiscoveryResult{
+		Services:   old.Services,
+		GlobalExts: old.GlobalExts,
+		Systems:    old.SystemsSnapshot(),
+		Runtimes:   old.Runtimes,
+		Errors:     old.Errors,
 	}
+	if service != "" {
+		svc, ok := old.Services[service]
+		if !ok {
+			return
+		}
+		ext, ok := svc.Extensions[name]
+		if !ok {
+			return
+		}
+		nextSvcs := make(map[string]*watch.ServiceEntry, len(old.Services))
+		for k, v := range old.Services {
+			nextSvcs[k] = v
+		}
+		svcCopy := *svc
+		nextExts := make(map[string]*watch.ExtensionEntry, len(svc.Extensions))
+		for k, v := range svc.Extensions {
+			nextExts[k] = v
+		}
+		extCopy := *ext
+		extCopy.Meta = meta
+		nextExts[name] = &extCopy
+		svcCopy.Extensions = nextExts
+		nextSvcs[service] = &svcCopy
+		next.Services = nextSvcs
+	} else {
+		ext, ok := old.GlobalExts[name]
+		if !ok {
+			return
+		}
+		nextGlobals := make(map[string]*watch.ExtensionEntry, len(old.GlobalExts))
+		for k, v := range old.GlobalExts {
+			nextGlobals[k] = v
+		}
+		extCopy := *ext
+		extCopy.Meta = meta
+		nextGlobals[name] = &extCopy
+		next.GlobalExts = nextGlobals
+	}
+	p.Discovery = next
 }
 
 func (p *CoreExtensionProvider) DeleteExtension(name string, service string) error {
@@ -313,7 +362,7 @@ func (p *CoreExtensionProvider) SaveExtensionEnv(name string, envData *config.En
 	// 避免将 env.yaml 写入到错误服务的扩展目录。
 	info, ok := p.GetExtensionForService(service, name)
 	if !ok {
-		return fmt.Errorf("extension %s not found", name)
+		return errors.NewServiceError(errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 	}
 
 	envPath := info.EnvPath
@@ -326,7 +375,7 @@ func (p *CoreExtensionProvider) SaveExtensionEnv(name string, envData *config.En
 	if err != nil {
 		return fmt.Errorf("marshal env data: %w", err)
 	}
-	return os.WriteFile(envPath, data, 0644)
+	return atomicWriteFile(envPath, data, 0644)
 }
 
 func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, actionID string, service string, dryRun bool, env map[string]string) (*extension.RunResult, error) {
@@ -339,7 +388,7 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 	// 均来自查找结果，误匹配会导致在错误目录下执行错误扩展）。
 	info, ok := p.GetExtensionForService(service, name)
 	if !ok {
-		return nil, fmt.Errorf("extension %s not found", name)
+		return nil, errors.NewServiceError(errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 	}
 
 	if info.Meta == nil {
@@ -367,8 +416,9 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 	}
 	workDir := filepath.Dir(info.ConfigPath)
 	// REQ-F-023, §2.2.13: 服务级扩展 on_demand 触发时携带服务的身份配置与虚拟系统视图
-	if svcName != "" && p.Discovery != nil {
-		if svcEntry, exists := p.Discovery.Services[svcName]; exists && svcEntry.Config != nil {
+	disc := p.getDiscovery()
+	if svcName != "" && disc != nil {
+		if svcEntry, exists := disc.Services[svcName]; exists && svcEntry.Config != nil {
 			serviceSpec = svcEntry.Config.ToCredentialSpec()
 			serviceSystem = svcEntry.Config.System
 			serviceMounts = svcEntry.Config.Mounts
@@ -379,6 +429,8 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 	tc := extension.TriggerContext{
 		EventType:                 "on_demand",
 		TriggerSource:             "webui",
+		TriggerUser:               "webui",
+		TriggeredAt:               time.Now(),
 		ActionID:                  resolvedActionID,
 		TempEnv:                   env, // 运行时临时环境变量（仅本次执行，不持久化）
 		ServiceName:               svcName,
@@ -485,7 +537,7 @@ func (p *CoreExtensionProvider) GetExtensionStatus(name string, service string) 
 	// 避免返回错误服务作用域下同名扩展的状态。
 	info, ok := p.GetExtensionForService(service, name)
 	if !ok {
-		return nil, fmt.Errorf("extension %s not found", name)
+		return nil, errors.NewServiceError(errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 	}
 	return map[string]any{
 		"name":          info.Name,

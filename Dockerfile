@@ -13,7 +13,7 @@ COPY web/ ./
 RUN npx -y pnpm@11 build
 
 # ---------- Stage 2: 后端构建 ----------
-FROM golang:1.25-alpine AS go-builder
+FROM golang:1.26-alpine AS go-builder
 ARG VERSION=dev
 ARG BUILD_TIME=unknown
 WORKDIR /src

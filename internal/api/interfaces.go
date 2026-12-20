@@ -11,7 +11,7 @@ import (
 )
 
 // REQ-C-003: 在 api 包中定义接口，不修改 core/extension 包
-// 这些接口供 Server 持有，实际实现在 cmd/supd 中注入。
+// 这些接口供 Server 持有，Core* 适配器位于 internal/api，实际注入点在 internal/cli/run.go。
 
 // ServiceStateInfo 服务状态信息
 type ServiceStateInfo struct {

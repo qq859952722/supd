@@ -189,7 +189,12 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
 
 	if err := s.taskProvider.CancelRun(runID); err != nil {
-		respondError(w, errors.ErrRunAlreadyDone, err.Error())
+		// C-02-1 修复：区分 404 RUN_NOT_FOUND 与 409 RUN_ALREADY_DONE
+		if _, ok := err.(*errors.ServiceError); ok {
+			respondProviderError(w, err)
+		} else {
+			respondError(w, errors.ErrRunAlreadyDone, err.Error())
+		}
 		return
 	}
 
@@ -207,7 +212,7 @@ func (s *Server) handleDeleteRunLogs(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
 
 	if err := s.taskProvider.DeleteRunLogs(runID); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 

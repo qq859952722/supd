@@ -365,7 +365,7 @@ pending → starting → up → ready → stopping → down
 | 10 | down/failed | manual_start | starting | 用户手动 `start` |
 | 11 | up/ready/starting | normal_exit | down | `on-failure` 策略下进程 exit 0 时不重启 |
 
-> **自动重启不经过 `down`**：`up → starting`（规则 5/7）直接退避重启，状态机不经过 `down`。仅 `stop_requested` 或正常退出后才到 `down`。
+> **自动重启不经过 `down`**：`up → starting`（规则 5/7）直接退避重启，状态机不经过 `down`。`on-failure` 策略下，非 supd 主动停机（未处于 `stopping` 状态）收到的外部信号（含外部 `SIGTERM`/`SIGINT`）亦视为异常退出并触发重启；崩溃重启成功后同样触发 `service_lifecycle` 的 `post_start` 钩子。仅 `stop_requested` 或正常退出（exit 0）后才到 `down`。
 
 ### 4.1 clear-failed 操作（failed → down）
 
@@ -382,7 +382,7 @@ pending → starting → up → ready → stopping → down
 
 ## 5. service.yaml 检查清单
 
-- [ ] `name` 匹配 `^[a-z][a-z0-9-]*$` 且与所在目录名完全一致
+- [ ] `name` 匹配 `^[a-z][a-z0-9-]*$` 且与所在目录名完全一致（运行时发现阶段亦严格校验 `name == dirName`，不匹配将记入扫描错误并跳过加载）
 - [ ] `version` 匹配 `^[0-9]+\.[0-9]+\.[0-9]+$`（三段数字，如 `1.0.0`）
 - [ ] 服务根目录包含中文 `README.md`，覆盖 §1.1 的 12 个一级标题；行为/依赖/协议/部署变更已同步并追加变更记录，且不含敏感数据
 - [ ] `command` 为非空字符串数组（至少 1 个元素），相对路径处于服务目录内

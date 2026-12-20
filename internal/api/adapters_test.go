@@ -605,15 +605,15 @@ func TestConfigSettingsProvider_ExtensionDirs(t *testing.T) {
 
 // TestConfigSettingsProvider_Defaults 验证 defaults 读写。
 func TestConfigSettingsProvider_Defaults(t *testing.T) {
-	cfg := &config.Config{Defaults: config.DefaultRestart{Restart: config.RestartConfig{Policy: "always", MaxRetries: 3}}}
+	cfg := &config.Config{Defaults: config.DefaultRestart{Restart: config.RestartConfig{Policy: "always", MaxRetries: config.IntPtr(3)}}}
 	p := &ConfigSettingsProvider{Config: cfg, BaseDir: t.TempDir()}
 
 	got := p.GetDefaults()
 	if got.Restart.Policy != "always" {
 		t.Errorf("GetDefaults.Policy = %q, want 'always'", got.Restart.Policy)
 	}
-	if got.Restart.MaxRetries != 3 {
-		t.Errorf("GetDefaults.MaxRetries = %d, want 3", got.Restart.MaxRetries)
+	if got.Restart.MaxRetries == nil || *got.Restart.MaxRetries != 3 {
+		t.Errorf("GetDefaults.MaxRetries = %v, want 3", got.Restart.MaxRetries)
 	}
 
 	newDefaults := config.DefaultRestart{Restart: config.RestartConfig{Policy: "never"}}

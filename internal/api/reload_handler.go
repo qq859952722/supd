@@ -7,10 +7,19 @@ import (
 	"github.com/supdorg/supd/internal/watch"
 )
 
-// triggerReload 执行配置热重载核心逻辑：扫描 → 保留旧配置 → 更新 providers → 发布事件。
-// R-001 修复：抽取为独立方法，供 handleReload 和导入确认 handler 复用。
-// 返回 newDiscovery、扫描错误数、错误详情，供调用方构造响应。
+// triggerReload 执行配置热重载核心逻辑：优先走统一 applyReload 回调（A-06-3），
+// 测试/独立 Server 未注入回调时回退到 CoreWatchProvider 扫描路径。
 func (s *Server) triggerReload() (newDiscovery *watch.DiscoveryResult, errCount int, errDetails []map[string]string) {
+	if s.reloadCallback != nil {
+		if res := s.reloadCallback("api"); res != nil {
+			details := res.ErrorDetails
+			if details == nil {
+				details = []map[string]string{}
+			}
+			return res.Discovery, res.ErrorCount, details
+		}
+	}
+
 	wp, ok := s.watchProvider.(*CoreWatchProvider)
 	if !ok || wp == nil {
 		return nil, -1, nil // -1 表示 watch provider 未配置（调用方需特殊处理）

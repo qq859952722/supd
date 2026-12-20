@@ -173,3 +173,24 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
   }
 })
+
+// R-04-EX-1 裁决 4A：监听跨页签 storage 事件，同步编辑器标签列表避免互覆盖
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === EDITOR_TABS_KEY) {
+      const nextTabs = loadTabs()
+      const currentActive = useEditorStore.getState().activeTabId
+      const nextActive =
+        currentActive && nextTabs.some((t) => t.id === currentActive)
+          ? currentActive
+          : nextTabs[0]?.id ?? null
+      useEditorStore.setState({ tabs: nextTabs, activeTabId: nextActive })
+    } else if (e.key === EDITOR_ACTIVE_KEY) {
+      const nextActive = e.newValue
+      const tabs = useEditorStore.getState().tabs
+      if (nextActive && tabs.some((t) => t.id === nextActive)) {
+        useEditorStore.setState({ activeTabId: nextActive })
+      }
+    }
+  })
+}

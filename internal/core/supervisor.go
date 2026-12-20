@@ -91,6 +91,9 @@ type SupervisorCallbacks struct {
 	// OnDependable 在进程进入可依赖终态时通知依赖恢复协调器。
 	OnDependable func(ctx context.Context, name string)
 
+	// OnCrashRestart 崩溃重启换代启动新进程后回调，供孤儿治理清扫旧世代残留（WP3 裁决-1）。
+	OnCrashRestart func(name string)
+
 	// RunReadiness 重启后执行 readiness 检查
 	// bootstrap: 同步（阻塞），返回 error（checkReadiness 的错误）
 	// service_operator: 异步（goroutine），返回 nil（异步模式无同步 error）
@@ -187,6 +190,9 @@ func RunSupervisor(
 	if !ok {
 		return // 启动失败，已转 failed
 	}
+	if callbacks.OnCrashRestart != nil {
+		callbacks.OnCrashRestart(name)
+	}
 
 	// 8. 启动新 supervisor → 返回新进程的 context（用于 readiness 检查）
 	// bootstrap 返回 ctx（readiness 用旧 supervisor ctx，与原行为一致）
@@ -235,11 +241,11 @@ func DecideRestart(engine *RestartEngine, sm *StateMachine,
 	if engine.MaxRetriesReached() {
 		return RestartActionFailed
 	}
-	engine.IncrementRetries()
 	if _, ok := sm.Transition(EventRestartAllowed); !ok {
-		// P1 修复：状态转移失败（外部已变更状态），返回 Abort 静默终止
+		// P1 修复：状态转移失败（外部已变更状态），返回 Abort 静默终止且不递增重试计数（A-02-3）
 		return RestartActionAbort
 	}
+	engine.IncrementRetries()
 	return RestartActionWait
 }
 

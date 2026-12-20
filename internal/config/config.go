@@ -90,14 +90,17 @@ type DefaultRestart struct {
 	Restart RestartConfig `yaml:"restart" json:"restart"`
 }
 
-// RestartConfig 重启策略配置
+// IntPtr 返回整数指针辅助函数（用于区分未设置与显式 0）
+func IntPtr(v int) *int { return &v }
+
+// RestartConfig 重启策略配置（数值字段使用 *int 区分未设置与显式 0，A-02-1）
 type RestartConfig struct {
 	Policy            string `yaml:"policy" json:"policy"`
-	BackoffMs         int    `yaml:"backoff_ms" json:"backoff_ms"`
-	MaxBackoffMs      int    `yaml:"max_backoff_ms" json:"max_backoff_ms"`
-	Multiplier        int    `yaml:"multiplier" json:"multiplier"`
-	MaxRetries        int    `yaml:"max_retries" json:"max_retries"`
-	ResetAfterSeconds int    `yaml:"reset_after_seconds" json:"reset_after_seconds"`
+	BackoffMs         *int   `yaml:"backoff_ms,omitempty" json:"backoff_ms,omitempty"`
+	MaxBackoffMs      *int   `yaml:"max_backoff_ms,omitempty" json:"max_backoff_ms,omitempty"`
+	Multiplier        *int   `yaml:"multiplier,omitempty" json:"multiplier,omitempty"`
+	MaxRetries        *int   `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`
+	ResetAfterSeconds *int   `yaml:"reset_after_seconds,omitempty" json:"reset_after_seconds,omitempty"`
 }
 
 // LoadConfig 从文件加载配置，填充默认值并校验

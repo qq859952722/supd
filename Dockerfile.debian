@@ -4,7 +4,7 @@
 # supd 自带 PID 1 能力（PR_SET_CHILD_SUBREAPER + SIGCHLD 回收），无需 tini/dumb-init
 #
 # 与 Alpine 版的差异：
-# - Stage 2 使用 golang:1.25（Debian 基础），Stage 3 使用 debian:bookworm-slim
+# - Stage 2 使用 golang:1.26（Debian 基础），Stage 3 使用 debian:bookworm-slim
 # - tjs 在 Debian 容器中编译（glibc 链接），与 Alpine 版（musl 链接）不互通
 # - 包管理器使用 apt-get，包名按 Debian 命名
 # - 用 groupadd/useradd 替代 addgroup/adduser
@@ -21,7 +21,7 @@ COPY web/ ./
 RUN npx -y pnpm@11 build
 
 # ---------- Stage 2: 后端构建 ----------
-FROM golang:1.25 AS go-builder
+FROM golang:1.26 AS go-builder
 ARG VERSION=dev
 ARG BUILD_TIME=unknown
 WORKDIR /src

@@ -159,6 +159,23 @@ if command -v unshare >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
 
   echo ">>> 下载基础镜像: ${LXC_BASE}/${LATEST}/rootfs.tar.xz"
   curl -fsSL -o "${WORK_TMP}/base.tar.xz" "${LXC_BASE}/${LATEST}/rootfs.tar.xz"
+  echo ">>> 校验 SHA256SUMS..."
+  if curl -fsSL -o "${WORK_TMP}/SHA256SUMS" "${LXC_BASE}/${LATEST}/SHA256SUMS"; then
+    EXPECTED_SHA="$(awk '$2 == "rootfs.tar.xz" || $2 == "./rootfs.tar.xz" {print $1; exit}' "${WORK_TMP}/SHA256SUMS")"
+    if [ -z "${EXPECTED_SHA}" ]; then
+      echo "错误：SHA256SUMS 中未找到 rootfs.tar.xz 条目" >&2
+      exit 1
+    fi
+    ACTUAL_SHA="$(sha256sum "${WORK_TMP}/base.tar.xz" | awk '{print $1}')"
+    if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+      echo "错误：rootfs.tar.xz SHA256 校验失败 (expected=${EXPECTED_SHA}, actual=${ACTUAL_SHA})" >&2
+      exit 1
+    fi
+    echo ">>> SHA256 校验通过: ${ACTUAL_SHA}"
+  else
+    echo "错误：无法下载 ${LXC_BASE}/${LATEST}/SHA256SUMS，中止构建以防止未校验镜像" >&2
+    exit 1
+  fi
   mkdir -p "${WORK_TMP}/rootfs"
 
   unshare -rm bash -s "${WORK_TMP}" "${PACKAGES[*]}" <<'UNSHARE_EOF'

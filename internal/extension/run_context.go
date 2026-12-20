@@ -126,6 +126,11 @@ func BuildSupdEnv(runID, extName string, tc TriggerContext) []string {
 		env = append(env, fmt.Sprintf("SUPD_SERVICE_DIR=%s", tc.ServiceDir))
 	}
 
+	// WP2 裁决-4：扩展运行在虚拟系统内时注入 SUPD_VIRTUAL_SYSTEM，增强孤儿血缘识别
+	if tc.ServiceSystem != "" {
+		env = append(env, fmt.Sprintf("SUPD_VIRTUAL_SYSTEM=%s", tc.ServiceSystem))
+	}
+
 	// on_failure 时注入 SUPD_SERVICE_EXIT_CODE/SUPD_SERVICE_SIGNAL/SUPD_SERVICE_RESTART_COUNT
 	if tc.Phase == "on_failure" {
 		env = append(env, fmt.Sprintf("SUPD_SERVICE_EXIT_CODE=%d", tc.ServiceExitCode))

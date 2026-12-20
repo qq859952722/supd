@@ -333,7 +333,7 @@ export default function CronTasksPage() {
   const cronItems = Array.isArray(cronData) ? cronData : []
   const extMap = new Map<string, ExtSummary>()
   if (Array.isArray(extData)) {
-    extData.forEach((e) => extMap.set(e.name, e))
+    extData.forEach((e) => extMap.set(`${e.service ?? ''}:${e.name}`, e))
   }
 
   // 轮询日志的清理函数
@@ -442,7 +442,7 @@ export default function CronTasksPage() {
 
   // 立即执行
   const runNowMutation = useMutation({
-    mutationFn: async ({ name, action }: { name: string; action: string }) => {
+    mutationFn: async ({ name, action, service }: { name: string; action: string; service?: string }) => {
       // 打开抽屉，显示执行中状态
       setFeedback({
         extensionName: name,
@@ -457,10 +457,12 @@ export default function CronTasksPage() {
         resultMsg: '',
       })
 
-      // F-05-001 修复：异步模式 — POST 立即返回 state=running + run_id
-      // E-02 修复：silent=true 避免与 onError 重复 toast
+      // E-EX-01 修复：服务级定时扩展走带作用域的服务扩展执行端点
+      const url = service
+        ? `/api/services/${encodeURIComponent(service)}/extensions/${encodeURIComponent(name)}/run`
+        : `/api/extensions/${encodeURIComponent(name)}/run`
       const result = await apiPost<RunResult>(
-        `/api/extensions/${encodeURIComponent(name)}/run`,
+        url,
         action ? { action } : {},
         true,
       )
@@ -574,14 +576,21 @@ export default function CronTasksPage() {
             </TableHeader>
             <TableBody>
               {cronItems.map((item) => {
-                const ext = extMap.get(item.extension_name)
+                const svc = item.service ?? ''
+                const ext = extMap.get(`${svc}:${item.extension_name}`)
                 const lastRunAt = ext?.last_run_at
                 const lastStatus = ext?.last_status
-                const rowKey = `${item.extension_name}-${item.action_id}-${item.schedule}`
+                const rowKey = `${svc}-${item.extension_name}-${item.action_id}-${item.schedule}`
                 const isExpanded = expandedRows.has(rowKey)
                 const taskHistory = (historyData ?? []).filter(
-                  (r) => r.extension_name === item.extension_name && (!item.action_id || r.action_id === item.action_id),
+                  (r) =>
+                    r.extension_name === item.extension_name &&
+                    (r.service_name ?? '') === svc &&
+                    (!item.action_id || r.action_id === item.action_id),
                 )
+                const extDetailUrl = svc
+                  ? `/extensions/${encodeURIComponent(item.extension_name)}?service=${encodeURIComponent(svc)}`
+                  : `/extensions/${encodeURIComponent(item.extension_name)}`
                 return (
                   <Fragment key={rowKey}>
                     <TableRow>
@@ -595,12 +604,17 @@ export default function CronTasksPage() {
                             {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                           </button>
                           <button
-                            onClick={() => navigate(`/extensions/${item.extension_name}`)}
+                            onClick={() => navigate(extDetailUrl)}
                             className="hover:text-[var(--color-brand-primary)] hover:underline cursor-pointer"
                             title="跳转到扩展详情配置"
                           >
                             {item.extension_name}
                           </button>
+                          {svc && (
+                            <Badge variant="default" className="text-[10px]">
+                              {svc}
+                            </Badge>
+                          )}
                         </div>
                       </TableCell>
                       <TableCell className="font-mono text-xs">{item.schedule}</TableCell>
@@ -641,6 +655,7 @@ export default function CronTasksPage() {
                               runNowMutation.mutate({
                                 name: item.extension_name,
                                 action: item.action_id,
+                                service: svc || undefined,
                               })
                             }
                             disabled={runNowMutation.isPending}
@@ -651,7 +666,7 @@ export default function CronTasksPage() {
                           <Button
                             variant="default"
                             size="sm"
-                            onClick={() => navigate(`/extensions/${item.extension_name}`)}
+                            onClick={() => navigate(extDetailUrl)}
                             title="跳转到扩展详情配置"
                           >
                             <Settings className="h-3.5 w-3.5" />

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,11 +32,35 @@ var logsCmd = &cobra.Command{
 func init() {
 	logsCmd.Flags().BoolVarP(&logsFollow, "follow", "f", false, "实时跟踪日志输出")
 	logsCmd.Flags().IntVarP(&logsLines, "lines", "n", 100, "显示最近 N 行日志")
-	logsCmd.Flags().StringVar(&logsSince, "since", "", "显示指定时间之后的日志 (如 1h, 30m)")
+	logsCmd.Flags().StringVar(&logsSince, "since", "", "仅显示指定时间之后的日志 (如 1h, 30m，本地按日志时间戳过滤)")
+}
+
+// flexString 兼容后端 LongPollResponse 返回的 string 游标以及旧版数值游标
+type flexString string
+
+func (f *flexString) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*f = flexString(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err == nil {
+		*f = flexString(n.String())
+		return nil
+	}
+	return fmt.Errorf("cannot unmarshal %s into cursor", string(b))
+}
+
+type serviceLogPollResp struct {
+	Data []struct {
+		Content string `json:"content"`
+	} `json:"data"`
+	NextSince flexString `json:"next_since"`
 }
 
 // runLogs 执行 logs 命令
-// REQ-F-039: supd logs <name> [-f] [-n 500] [--since 1h]
+// REQ-F-039 / WP7-003 修复：统一解码 LongPollResponse 逐行输出，-f 使用 API 原生 since=<next_since>&wait=true 长轮询。
 func runLogs(cmd *cobra.Command, args []string) error {
 	client := getAPIClient()
 	if err := client.CheckSupdRunning(); err != nil {
@@ -43,111 +68,143 @@ func runLogs(cmd *cobra.Command, args []string) error {
 	}
 
 	name := args[0]
-
-	if logsFollow {
-		return followLogs(client, name, logsSince, logsLines)
-	}
-
-	path := fmt.Sprintf("/api/services/%s/logs?lines=%d", name, logsLines)
+	var cutoff time.Time
 	if logsSince != "" {
 		duration, err := parseDuration(logsSince)
 		if err != nil {
 			return fmt.Errorf("无效的 --since 值 %q: %w", logsSince, err)
 		}
-		sinceTime := time.Now().Add(-duration).Format(time.RFC3339)
-		path += "&since=" + sinceTime
+		cutoff = time.Now().Add(-duration)
 	}
 
-	return fetchLogs(client, path)
+	if logsFollow {
+		return followLogs(client, name, cutoff, logsLines)
+	}
+
+	pollResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=0", name))
+	if err != nil {
+		return err
+	}
+	lines := filterLogLines(pollResp, cutoff)
+	if logsLines > 0 && len(lines) > logsLines {
+		lines = lines[len(lines)-logsLines:]
+	}
+	for _, line := range lines {
+		fmt.Println(line)
+	}
+	return nil
 }
 
 func fetchLogs(client *APIClient, path string) error {
+	pollResp, err := fetchLogPoll(client, path)
+	if err != nil {
+		return err
+	}
+	for _, item := range pollResp.Data {
+		fmt.Println(item.Content)
+	}
+	return nil
+}
+
+func fetchLogPoll(client *APIClient, path string) (*serviceLogPollResp, error) {
 	resp, err := client.Get(path)
 	if err != nil {
-		return fmt.Errorf("获取日志失败: %w", err)
+		return nil, fmt.Errorf("获取日志失败: %w", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return nil, fmt.Errorf("supd 未运行")
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return parseAPIError(resp.StatusCode, body)
+		return nil, parseAPIError(resp.StatusCode, body)
 	}
 
-	_, err = io.Copy(os.Stdout, resp.Body)
-	return err
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("读取日志响应失败: %w", err)
+	}
+	trimmed := strings.TrimSpace(string(body))
+	var out serviceLogPollResp
+	if strings.HasPrefix(trimmed, "{") {
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, fmt.Errorf("解析日志响应失败: %w", err)
+		}
+		return &out, nil
+	}
+	// 兼容纯文本日志响应
+	if trimmed != "" {
+		for _, line := range strings.Split(strings.TrimRight(string(body), "\n"), "\n") {
+			out.Data = append(out.Data, struct {
+				Content string `json:"content"`
+			}{Content: line})
+		}
+	}
+	return &out, nil
 }
 
-// followLogs 实时跟踪日志输出。
-// P-02-01: 使用 ticker 定期轮询获取增量日志（规格禁止 SSE/WebSocket，长轮询/短轮询是允许的）
-// 通过跟踪已输出的行数，每次轮询只输出新增行，Ctrl+C 退出
-func followLogs(client *APIClient, name string, since string, initialLines int) error {
-	// 构建 since 查询参数
-	var sinceParam string
-	if since != "" {
-		duration, err := parseDuration(since)
-		if err != nil {
-			return fmt.Errorf("无效的 --since 值 %q: %w", since, err)
-		}
-		sinceParam = "&since=" + time.Now().Add(-duration).Format(time.RFC3339)
-	}
-
-	// fetchAndPrintNew 获取日志并只输出新增行
-	shownLines := 0
-	fetchAndPrintNew := func(lines int) error {
-		path := fmt.Sprintf("/api/services/%s/logs?lines=%d%s", name, lines, sinceParam)
-		resp, err := client.Get(path)
-		if err != nil {
-			return fmt.Errorf("获取日志失败: %w", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			return parseAPIError(resp.StatusCode, body)
-		}
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return err
-		}
-		// 按行分割，只输出尚未显示的新行
-		content := strings.TrimRight(string(body), "\n")
-		if content == "" {
-			return nil
-		}
-		allLines := strings.Split(content, "\n")
-		if len(allLines) > shownLines {
-			for _, line := range allLines[shownLines:] {
-				fmt.Println(line)
-			}
-			shownLines = len(allLines)
-		}
+func filterLogLines(pollResp *serviceLogPollResp, cutoff time.Time) []string {
+	if pollResp == nil {
 		return nil
 	}
+	lines := make([]string, 0, len(pollResp.Data))
+	for _, item := range pollResp.Data {
+		if !cutoff.IsZero() && strings.HasPrefix(item.Content, "[") {
+			if idx := strings.IndexByte(item.Content, ']'); idx > 1 {
+				if ts, err := time.Parse(time.RFC3339Nano, item.Content[1:idx]); err == nil && ts.Before(cutoff) {
+					continue
+				}
+			}
+		}
+		lines = append(lines, item.Content)
+	}
+	return lines
+}
 
-	// 首次获取
-	if err := fetchAndPrintNew(initialLines); err != nil {
+// followLogs 实时跟踪日志输出，使用后端原生 since=<cursor>&wait=true 长轮询协议（WP7-003）。
+func followLogs(client *APIClient, name string, cutoff time.Time, initialLines int) error {
+	pollResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=0", name))
+	if err != nil {
 		return err
 	}
+	lines := filterLogLines(pollResp, cutoff)
+	if initialLines > 0 && len(lines) > initialLines {
+		lines = lines[len(lines)-initialLines:]
+	}
+	for _, line := range lines {
+		fmt.Println(line)
+	}
+	cursor := string(pollResp.NextSince)
+	if cursor == "" {
+		cursor = "0"
+	}
 
-	// 设置 Ctrl+C 信号处理
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
-
-	// 每 2 秒轮询一次新日志
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
 
 	for {
 		select {
 		case <-sigCh:
 			return nil
-		case <-ticker.C:
-			// 获取已显示行数 + 初始批次大小，确保捕获新增日志
-			fetchLines := shownLines + initialLines
-			if err := fetchAndPrintNew(fetchLines); err != nil {
-				// 错误时输出到 stderr 但继续轮询
-				fmt.Fprintf(os.Stderr, "获取日志失败: %v\n", err)
+		default:
+		}
+		nextResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=%s&wait=true", name, cursor))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "获取日志失败: %v\n", err)
+			select {
+			case <-sigCh:
+				return nil
+			case <-time.After(2 * time.Second):
+				continue
 			}
+		}
+		for _, line := range filterLogLines(nextResp, cutoff) {
+			fmt.Println(line)
+		}
+		if nextResp.NextSince != "" {
+			cursor = string(nextResp.NextSince)
 		}
 	}
 }
@@ -158,22 +215,11 @@ func parseDuration(s string) (time.Duration, error) {
 	if len(s) == 0 {
 		return 0, fmt.Errorf("empty duration")
 	}
-
-	// 支持 h/m/s 后缀
-	unit := s[len(s)-1:]
-	value := s[:len(s)-1]
-
-	switch unit {
-	case "h":
-		hours, err := time.ParseDuration(value + "h")
-		return hours, err
-	case "m":
-		minutes, err := time.ParseDuration(value + "m")
-		return minutes, err
-	case "s":
-		seconds, err := time.ParseDuration(value + "s")
-		return seconds, err
-	default:
-		return time.ParseDuration(s)
+	if strings.HasSuffix(s, "d") {
+		var days int
+		if _, err := fmt.Sscanf(s, "%dd", &days); err == nil && days > 0 {
+			return time.Duration(days) * 24 * time.Hour, nil
+		}
 	}
+	return time.ParseDuration(s)
 }

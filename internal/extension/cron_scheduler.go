@@ -75,8 +75,10 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 
 	key := cronJobKey(serviceName, extName, actionID)
 
-	// 如果已有同 key 的任务，先移除
+	// 如果已有同 key 的任务，记录告警并先移除旧任务（A-05-02）
 	if entryID, ok := s.entries[key]; ok {
+		slog.Warn("duplicate cron schedule for same extension action, replacing previous entry",
+			"service", serviceName, "extension", extName, "action", actionID, "schedule", schedule)
 		s.cron.Remove(entryID)
 		delete(s.entries, key)
 	}
@@ -127,6 +129,8 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 		tc := TriggerContext{
 			EventType:                 "on_schedule",
 			TriggerSource:             "schedule",
+			TriggerUser:               "schedule",
+			TriggeredAt:               time.Now(),
 			ActionID:                  resolvedActionID,
 			ServiceName:               svcName,
 			ServiceDir:                serviceDir,
