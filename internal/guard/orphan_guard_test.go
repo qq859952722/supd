@@ -24,6 +24,10 @@ func TestMatchesIgnoreCommand_StrictExact(t *testing.T) {
 	if matchesIgnoreCommand("other", "/usr/bin/other", []string{"sleep"}) {
 		t.Fatal("unrelated command must not match")
 	}
+	// A-14-2 回归：argv[0] 伪造为白名单进程名时不可绕过（仅信 /proc/<pid>/stat comm）
+	if matchesIgnoreCommand("evil-worker", "dbus-daemon --fake", []string{"dbus-daemon"}) {
+		t.Fatal("spoofed argv[0] must not bypass orphan guard")
+	}
 }
 
 func TestOrphanPolicyIgnore_CoversResidualStopped(t *testing.T) {
@@ -73,6 +77,20 @@ func TestOrphanPolicyIgnore_CoversResidualStopped(t *testing.T) {
 	}
 	if treeNormal.Ignored {
 		t.Fatal("normal service residual_stopped tree should not be ignored")
+	}
+
+	// A-14-3 回归：服务被删除后，仍应通过 lastServicePolicy 快照保留 ignore 豁免
+	g.mu.Lock()
+	g.attrCache[ProcKey{PID: 99999, StartTimeTicks: 12345}] = attrCacheEntry{
+		originKind:    "service",
+		originService: "ignored-svc",
+		source:        "env",
+	}
+	treeAfterDelete := g.buildOrphanTreeLocked(raw, raw.Procs[99999], map[string]ServiceMeta{}, now, now.Add(-10*time.Second))
+	g.mu.Unlock()
+	if !treeAfterDelete.Ignored || treeAfterDelete.IgnoreReason != "service_policy" {
+		t.Fatalf("expected deleted ignored-svc orphan to stay ignored, got ignored=%v reason=%q",
+			treeAfterDelete.Ignored, treeAfterDelete.IgnoreReason)
 	}
 }
 

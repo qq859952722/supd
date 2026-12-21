@@ -352,6 +352,8 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 				if kerr := proc.KillProcessGroup(); kerr != nil {
 					slog.Warn("KillProcessGroup failed after readiness checker creation error", "service", name, "error", kerr)
 				}
+				// A-13-1 / X-2 修复：启动幂等 Wait() 实际回收僵尸并关闭 proc.Done()，再做有界等待后注销受管 PID 与 ProcessMgr
+				reapProcessBounded(proc, 3*time.Second)
 				core.UnregisterManagedPID(proc.PID())
 				o.ProcessMgr.Unregister(name)
 				o.closeLogger(name)
@@ -569,6 +571,8 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 					if kerr := p.KillProcessGroup(); kerr != nil {
 						slog.Warn("KillProcessGroup failed after readiness checker creation error on restart", "service", n, "error", kerr)
 					}
+					reapProcessBounded(p, 3*time.Second)
+					core.UnregisterManagedPID(p.PID())
 					o.ProcessMgr.Unregister(n)
 					o.closeLogger(n)
 					return cerr
@@ -583,6 +587,20 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 	}
 
 	core.RunSupervisor(ctx, name, svcEntry, sm, proc, engine, callbacks)
+}
+
+// reapProcessBounded 触发幂等 Wait() 回收已终止进程并关闭 Done()，避免无人 Wait 导致 Done() 永不关闭及僵尸泄漏（A-13-1 / X-2）。
+func reapProcessBounded(p *core.Process, timeout time.Duration) {
+	if p == nil {
+		return
+	}
+	go func() {
+		_, _, _ = p.Wait()
+	}()
+	select {
+	case <-p.Done():
+	case <-time.After(timeout):
+	}
 }
 
 // rebuildLogger 关闭旧日志器，创建并启动新日志器

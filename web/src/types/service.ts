@@ -23,6 +23,8 @@ export interface ServiceItem {
   dir_quota_mb?: number
   dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
+  config_errors?: string[]
+  warnings?: string[]
 }
 
 /** 服务列表响应（GET /api/services） */

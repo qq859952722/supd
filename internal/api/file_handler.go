@@ -191,7 +191,8 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.fileProvider.WriteFile(validatedPath, content); err != nil {
-		respondError(w, errors.ErrFilePermission, err.Error())
+		slog.Warn("write file failed", "path", path, "error", err)
+		respondError(w, errors.ErrFilePermission, "failed to write file")
 		return
 	}
 
@@ -247,14 +248,15 @@ func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
 		Content string `json:"content"`
 		IsDir   bool   `json:"is_dir"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req); err != nil {
 		respondError(w, errors.ErrInvalidRequest, "invalid request body")
 		return
 	}
 
 	if req.IsDir {
 		if err := s.fileProvider.CreateDir(validatedPath); err != nil {
-			respondError(w, errors.ErrFilePermission, err.Error())
+			slog.Warn("create directory failed", "path", path, "error", err)
+			respondError(w, errors.ErrFilePermission, "failed to create directory")
 			return
 		}
 	} else {
@@ -278,7 +280,8 @@ func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := s.fileProvider.CreateFile(validatedPath, content); err != nil {
-			respondError(w, errors.ErrFilePermission, err.Error())
+			slog.Warn("create file failed", "path", path, "error", err)
+			respondError(w, errors.ErrFilePermission, "failed to create file")
 			return
 		}
 	}
@@ -306,7 +309,8 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.fileProvider.DeleteFile(validatedPath); err != nil {
-		respondError(w, errors.ErrFileNotFound, err.Error())
+		slog.Warn("delete file failed", "path", path, "error", err)
+		respondError(w, errors.ErrFileNotFound, "file not found or cannot be deleted")
 		return
 	}
 
@@ -333,7 +337,7 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req MoveFileRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req); err != nil {
 		respondError(w, errors.ErrInvalidRequest, "invalid request body")
 		return
 	}
@@ -349,7 +353,8 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.fileProvider.MoveFile(oldPath, newPath); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		slog.Warn("move file failed", "src", path, "dst", req.Destination, "error", err)
+		respondError(w, errors.ErrInternal, "failed to move file")
 		return
 	}
 
@@ -377,7 +382,8 @@ func (s *Server) handleFileHistory(w http.ResponseWriter, r *http.Request) {
 
 	versions, err := s.fileProvider.FileHistory(validatedPath)
 	if err != nil {
-		respondError(w, errors.ErrFileNotFound, err.Error())
+		slog.Warn("list file history failed", "path", path, "error", err)
+		respondError(w, errors.ErrFileNotFound, "file history not found")
 		return
 	}
 

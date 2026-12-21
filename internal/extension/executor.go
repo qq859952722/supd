@@ -37,8 +37,9 @@ type Executor struct {
 	mu          sync.RWMutex          // REQ-C-003: runResults 读写互斥
 
 	// REQ-F-028, REQ-F-029: runtime 别名解析
-	runtimes           map[string]string // config.yaml 声明的运行时
-	discoveredRuntimes map[string]string // 扫描发现的运行时
+	runtimes              map[string]string // config.yaml 声明的运行时
+	discoveredRuntimes    map[string]string // 扫描发现的运行时
+	defaultTimeoutSeconds int               // K-04-1: config.yaml 的 extension_default_timeout_seconds
 
 	// notifySink 通知接收点（预留接线点，由节点 08 替换为真实路由；本节点为测试 Sink）。
 	// notifyDropped 队列满时丢弃的 notify 计数。
@@ -72,6 +73,16 @@ func (e *Executor) SetRuntimes(configRuntimes map[string]string, discoveredRunti
 	e.mu.Lock()
 	e.runtimes = configRuntimes
 	e.discoveredRuntimes = discoveredRuntimes
+	e.mu.Unlock()
+}
+
+// SetDefaultTimeoutSeconds 并发安全更新扩展默认超时秒数（K-04-1 热重载立即生效）。
+func (e *Executor) SetDefaultTimeoutSeconds(sec int) {
+	if sec <= 0 {
+		return
+	}
+	e.mu.Lock()
+	e.defaultTimeoutSeconds = sec
 	e.mu.Unlock()
 }
 
@@ -142,6 +153,12 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		sysCfg = loaded
 	}
 
+	// A-03-4 修复：未进入虚拟系统（如 inherit_service_env: false）时必须在 BuildSupdEnv 之前清空 tc.ServiceSystem，
+	// 避免向进程注入误导性的 SUPD_VIRTUAL_SYSTEM 污染孤儿溯源。
+	if effectiveSystem == "" {
+		tc.ServiceSystem = ""
+	}
+
 	// Step 2: 构造环境变量：os.Environ()（基础）+ 虚拟系统 env + 合并层级 env + 注入的 SUPD_* 上下文变量
 	supdEnv := BuildSupdEnv(runID, meta.Name, tc)
 	var baseEnv []string
@@ -183,10 +200,6 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		} else {
 			workDir = "/opt/.supd-ext/" + meta.Name
 		}
-	} else {
-		// A-03-4 修复：未进入虚拟系统（如 inherit_service_env: false）时清空 tc.ServiceSystem，
-		// 避免后续向进程注入误导性的 SUPD_VIRTUAL_SYSTEM 污染孤儿溯源
-		tc.ServiceSystem = ""
 	}
 
 	// Step 3: 构造命令：<runtime 路径> entry 或 entry
@@ -606,8 +619,17 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 
 	// Step 9: 启动超时定时器
 	// REQ-F-019, 2.2.8: 三层防线 — extension timeout → SIGTERM(5s) → SIGKILL；硬上限直接SIGKILL
+	// K-04-1 修复：meta.yaml 未显式声明 timeout_seconds（TimeoutOmitted=true）时优先使用全局 extension_default_timeout_seconds
+	extTimeout := meta.TimeoutSeconds
+	if extTimeout <= 0 || meta.TimeoutOmitted {
+		e.mu.RLock()
+		if e.defaultTimeoutSeconds > 0 {
+			extTimeout = e.defaultTimeoutSeconds
+		}
+		e.mu.RUnlock()
+	}
 	timeoutGuard := NewTimeoutGuard(TimeoutConfig{
-		ExtensionTimeout: meta.TimeoutSeconds,
+		ExtensionTimeout: extTimeout,
 		HardLimitSeconds: hardLimitSeconds,
 	}, process)
 	timeoutGuard.Start(ctx)

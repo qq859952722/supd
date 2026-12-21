@@ -111,23 +111,18 @@ func verifyProcAliveAndNotZombie(tk ProcKey, pageSize uint64) bool {
 	return tk.StartTimeTicks == 0 || rp.StartTimeTicks == tk.StartTimeTicks
 }
 
-func matchesIgnoreCommand(comm, cmdline string, patterns []string) bool {
+func matchesIgnoreCommand(comm, _ string, patterns []string) bool {
 	if len(patterns) == 0 {
 		return false
 	}
-	cmdBase := comm
-	if fields := strings.Fields(cmdline); len(fields) > 0 {
-		if b := filepath.Base(fields[0]); b != "" && b != "." && b != "/" {
-			cmdBase = b
-		}
-	}
+	// A-14-2 修复：仅信任内核 /proc/<pid>/stat 的 comm 字段，不使用可被进程篡改的 argv[0]（cmdline），
+	// 并拒绝通配符/路径分隔符/空白字符，防止 "*" 全量豁免或伪造 argv[0] 绕过孤儿治理。
 	for _, pat := range patterns {
 		p := strings.TrimSpace(pat)
-		// A-14-2 修复：拒绝通配符与路径分隔符，改为精确命令名匹配，防止 "*" 全量豁免所有孤儿进程
 		if p == "" || strings.ContainsAny(p, "*?[]/\\ \t") {
 			continue
 		}
-		if p == comm || p == cmdBase {
+		if p == comm {
 			return true
 		}
 	}

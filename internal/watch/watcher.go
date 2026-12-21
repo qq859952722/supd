@@ -1,13 +1,16 @@
 package watch
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -223,14 +226,18 @@ func (w *Watcher) handleNewDir(path string) {
 		}
 		if d.IsDir() && w.shouldWatchDir(p) {
 			if err := w.addWatch(p); err != nil {
-				// A-08-4 修复：瞬时目录创建后随即被删（ENOENT）不应永久禁用 watcher，
-				// 仅在 fd/inotify 资源耗尽等致命错误时才 disable（规格 §2.14.6）
-				if os.IsNotExist(err) {
+				// A-08-4 修复：瞬时目录创建后随即被删（ENOENT，注意 addWatch 使用 %w 包装错误，必须用 errors.Is 解包）
+				// 不应永久禁用 watcher，仅在 fd/inotify 资源耗尽等致命错误时才 disable（规格 §2.14.6）
+				if errors.Is(err, fs.ErrNotExist) {
 					slog.Debug("ignore transient vanished dir during watch add", "path", p, "err", err)
 					return nil
 				}
-				w.disable(err.Error())
-				return err
+				if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOSPC) {
+					w.disable(err.Error())
+					return err
+				}
+				slog.Warn("non-fatal addWatch failure for new dir, continuing", "path", p, "err", err)
+				return nil
 			}
 		}
 		return nil
@@ -375,16 +382,29 @@ func (w *Watcher) shouldWatchDir(path string) bool {
 	if shouldWatchDir(w.baseDir, path) {
 		return true
 	}
+	// A-08-1 修复：workDir 为符号链接时，fsnotify 返回的路径可能是解析后的真实路径，
+	// 这里同步对 w.baseDir / extensionRoots 做 EvalSymlinks 归一匹配。
+	if resolvedBase, err := filepath.EvalSymlinks(w.baseDir); err == nil && resolvedBase != "" && resolvedBase != w.baseDir {
+		if shouldWatchDir(resolvedBase, path) {
+			return true
+		}
+	}
 	for _, root := range w.extensionRoots {
-		rel, err := filepath.Rel(root, path)
-		if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
-			if err == nil && rel == "." {
+		candidates := []string{root}
+		if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil && resolvedRoot != "" && resolvedRoot != root {
+			candidates = append(candidates, resolvedRoot)
+		}
+		for _, cand := range candidates {
+			rel, err := filepath.Rel(cand, path)
+			if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+				if err == nil && rel == "." {
+					return true
+				}
+				continue
+			}
+			if len(strings.Split(rel, string(filepath.Separator))) == 1 {
 				return true
 			}
-			continue
-		}
-		if len(strings.Split(rel, string(filepath.Separator))) == 1 {
-			return true
 		}
 	}
 	return false

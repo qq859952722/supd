@@ -18,6 +18,7 @@ import (
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
 	"github.com/supdorg/supd/internal/guard"
+	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -212,6 +213,7 @@ func (s *Server) registeredProviders() []any {
 		s.settingsProvider,
 		s.runtimeProvider,
 		s.systemProvider,
+		s.fileProvider,
 		s.authProvider,
 		s.watchProvider,
 		s.virtualSystemProvider,
@@ -250,6 +252,13 @@ func (s *Server) UpdateConfig(cfg *config.Config) {
 	if s.storageGuard != nil {
 		s.storageGuard.UpdateConfig(cfg.Settings.StorageGuard)
 	}
+	// K-04-1 修复：PUT /api/settings 路径也直接生效日志级别与轮转参数（不依赖 fsnotify）
+	if cfg.Settings.LogLevel != "" {
+		logging.SetSupdLogLevel(cfg.Settings.LogLevel)
+	}
+	if cfg.Settings.LogMaxSizeMB > 0 || cfg.Settings.LogMaxFiles > 0 {
+		logging.SetSupdLogRotation(cfg.Settings.LogMaxSizeMB, cfg.Settings.LogMaxFiles)
+	}
 }
 
 // currentConfig 并发安全地读取当前全局配置指针（RACE-2 修复）。
@@ -275,7 +284,13 @@ func (s *Server) maxUploadBytes() int64 {
 }
 
 // isExtensionRunning 检查指定扩展（按全局/服务作用域）当前是否存在 running 或 pending 任务（D-07-2 修复）。
+// 同时检查 ConcurrencyManager 活跃 tracker（覆盖 cron/lifecycle/on_demand 全路径）与 TaskProvider 记录。
 func (s *Server) isExtensionRunning(name, service string) bool {
+	if checker, ok := s.extProvider.(interface{ IsExtensionRunning(name, service string) bool }); ok {
+		if checker.IsExtensionRunning(name, service) {
+			return true
+		}
+	}
 	if s.taskProvider == nil {
 		return false
 	}

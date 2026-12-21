@@ -15,6 +15,7 @@ type ShutdownCoordinator struct {
 	processManager *ProcessManager
 	depGraph       *DependencyGraph
 	stateMachines  map[string]*StateMachine // 服务名→状态机
+	sharedStateMu  *sync.RWMutex            // 可选共享锁（EX-2 修复：与 StateProvider/ServiceOperator 共享保护 stateMachines）
 	stopConfigs    map[string]StopConfig    // 服务名→停止配置
 	graceSeconds   int                      // shutdown_grace_seconds（默认30秒）
 	shutdownCh     chan struct{}            // 关机请求信号channel，close表示已请求关机
@@ -89,6 +90,13 @@ func (sc *ShutdownCoordinator) SetOrphanSweeper(sweep func(context.Context)) {
 
 func (sc *ShutdownCoordinator) SetLifecycleLockAcquirer(acquire func(string) func()) {
 	sc.acquireLifecycleLock = acquire
+}
+
+// SetSharedStateMu 注入保护 stateMachines 的共享读写锁（EX-2 修复）。
+func (sc *ShutdownCoordinator) SetSharedStateMu(mu *sync.RWMutex) {
+	sc.mu.Lock()
+	sc.sharedStateMu = mu
+	sc.mu.Unlock()
 }
 
 // SetGraceSeconds 并发安全更新关机总超时预算（K-04-1 热重载立即生效）。
@@ -277,9 +285,16 @@ func (sc *ShutdownCoordinator) stopServicesInOrder(ctx context.Context) error {
 func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []string) error {
 	// 过滤出需要停止的服务（正在运行中的）
 	sc.mu.RLock()
+	sharedMu := sc.sharedStateMu
+	sms := sc.stateMachines
+	sc.mu.RUnlock()
+
+	if sharedMu != nil {
+		sharedMu.RLock()
+	}
 	var runningServices []string
 	for _, name := range layer {
-		if sm, ok := sc.stateMachines[name]; ok {
+		if sm, ok := sms[name]; ok {
 			state := sm.Current()
 			// REQ-F-032: 只停止运行中的服务
 			if state == StateUp || state == StateReady || state == StateStarting {
@@ -292,7 +307,11 @@ func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []str
 			}
 		}
 	}
+	if sharedMu != nil {
+		sharedMu.RUnlock()
+	}
 
+	sc.mu.RLock()
 	if len(runningServices) == 0 {
 		sc.mu.RUnlock()
 		return nil

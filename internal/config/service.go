@@ -69,16 +69,16 @@ type LoggingConfig struct {
 
 // SignalsConfig 自定义信号配置
 type SignalsConfig struct {
-	Reload       string `yaml:"reload"`
-	RotateLogs   string `yaml:"rotate_logs"`
-	GracefulQuit string `yaml:"graceful_quit"`
+	Reload       string `yaml:"reload" json:"reload,omitempty"`
+	RotateLogs   string `yaml:"rotate_logs" json:"rotate_logs,omitempty"`
+	GracefulQuit string `yaml:"graceful_quit" json:"graceful_quit,omitempty"`
 }
 
 // PackageConfig 打包配置
 type PackageConfig struct {
-	Include []string `yaml:"include"`
-	Exclude []string `yaml:"exclude"`
-	Default string   `yaml:"default"` // include | exclude
+	Include []string `yaml:"include" json:"include,omitempty"`
+	Exclude []string `yaml:"exclude" json:"exclude,omitempty"`
+	Default string   `yaml:"default" json:"default,omitempty"` // include | exclude
 }
 
 // LoadService 从文件加载服务配置，填充默认值并校验

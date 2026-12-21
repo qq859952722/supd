@@ -73,6 +73,13 @@ func (d *Dispatcher) SetHardLimitSeconds(sec int) {
 	d.mu.Unlock()
 }
 
+// SetDefaultTimeoutSeconds 并发安全更新扩展默认超时秒数（K-04-1 热重载立即生效）。
+func (d *Dispatcher) SetDefaultTimeoutSeconds(sec int) {
+	if d.executor != nil {
+		d.executor.SetDefaultTimeoutSeconds(sec)
+	}
+}
+
 // NewDispatcher 创建触发调度器
 // REQ-F-022: 初始化调度器
 func NewDispatcher(executor *Executor, baseDir, logDir string, hardLimitSeconds int) *Dispatcher {
@@ -586,8 +593,13 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 	}
 
 	// 获取该扩展+action 的追踪器
-	// serviceName 来自 tc.ServiceName：服务级扩展为服务名，全局扩展为空字符串（哨兵值）
-	tracker := d.concurrencyMgr.GetTracker(tc.ServiceName, meta.Name, actionID, cfg.Policy, cfg.DebounceMs)
+	// D-07-2 修复：全局扩展（ServiceLevel=false，即使被 service_lifecycle 触发携带了 ServiceName）
+	// 统一以 "" 作为作用域键，避免与同名服务级扩展串扰及删除时误判。
+	trackerScope := ""
+	if tc.ServiceLevel {
+		trackerScope = tc.ServiceName
+	}
+	tracker := d.concurrencyMgr.GetTracker(trackerScope, meta.Name, actionID, cfg.Policy, cfg.DebounceMs)
 
 	// J-02-001: 构建合并后的环境变量（REQ-F-015 4层合并）
 	mergedEnvSlice := d.buildMergedEnv(tc)

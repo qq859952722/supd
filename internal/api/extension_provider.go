@@ -34,6 +34,15 @@ type CoreExtensionProvider struct {
 	// B-04-001 修复：on_demand 异步执行的根 context，由 run.go 的 app context 派生
 	// supd 退出时此 context 被取消，避免扩展进程孤儿化
 	AppCtx context.Context
+	runWG  sync.WaitGroup // 精确追踪异步 on_demand goroutine 退出（消除测试 TempDir RemoveAll flake）
+}
+
+// WaitRuns 等待所有已派发的异步 on_demand 扩展 goroutine 退出。
+func (p *CoreExtensionProvider) WaitRuns() {
+	if p == nil {
+		return
+	}
+	p.runWG.Wait()
 }
 
 func (p *CoreExtensionProvider) getDiscovery() *watch.DiscoveryResult {
@@ -198,6 +207,17 @@ func (p *CoreExtensionProvider) GetExtensionForService(service, name string) (*E
 	return &info, true
 }
 
+// marshalExtensionMetaYAML 序列化 meta.yaml：若 TimeoutOmitted=true，不将默认 600 固化到磁盘，
+// 使手写 YAML 与 WebUI/API 创建/更新的扩展均一致地受全局 extension_default_timeout_seconds 控制（K-04-1）。
+func marshalExtensionMetaYAML(meta *config.ExtensionMeta) ([]byte, error) {
+	if meta != nil && meta.TimeoutOmitted {
+		cp := *meta
+		cp.TimeoutSeconds = 0
+		return yaml.Marshal(&cp)
+	}
+	return yaml.Marshal(meta)
+}
+
 func (p *CoreExtensionProvider) CreateExtension(meta *config.ExtensionMeta, service string) error {
 	if meta == nil || meta.Name == "" || strings.Contains(meta.Name, "/") || strings.Contains(meta.Name, "\\") || strings.Contains(meta.Name, "..") {
 		return fmt.Errorf("invalid extension name")
@@ -215,7 +235,7 @@ func (p *CoreExtensionProvider) CreateExtension(meta *config.ExtensionMeta, serv
 		return err
 	}
 
-	data, err := yaml.Marshal(meta)
+	data, err := marshalExtensionMetaYAML(meta)
 	if err != nil {
 		return fmt.Errorf("marshal extension meta: %w", err)
 	}
@@ -234,7 +254,7 @@ func (p *CoreExtensionProvider) UpdateExtension(name string, meta *config.Extens
 	// service 参数在 UpdateExtension 中不用于定位文件（configPath 已定位），
 	// 保留参数以与 CreateExtension 接口一致
 
-	data, err := yaml.Marshal(meta)
+	data, err := marshalExtensionMetaYAML(meta)
 	if err != nil {
 		return fmt.Errorf("marshal extension meta: %w", err)
 	}
@@ -304,7 +324,24 @@ func (p *CoreExtensionProvider) refreshDiscoveryMeta(service, name string, meta 
 	p.Discovery = next
 }
 
+// IsExtensionRunning 检查指定扩展（按全局/服务作用域）在 ConcurrencyManager 中是否有运行/排队任务（D-07-2 修复）。
+func (p *CoreExtensionProvider) IsExtensionRunning(name, service string) bool {
+	if p == nil || p.Dispatcher == nil {
+		return false
+	}
+	cm := p.Dispatcher.GetConcurrencyManager()
+	if cm == nil {
+		return false
+	}
+	return cm.IsExtensionRunning(service, name)
+}
+
 func (p *CoreExtensionProvider) DeleteExtension(name string, service string) error {
+	// D-07-2 修复：在重命名删除前二次复查活跃运行状态，覆盖 cron/lifecycle/on_demand 全路径
+	if p.IsExtensionRunning(name, service) {
+		return errors.NewServiceError(errors.ErrServiceRunning,
+			fmt.Sprintf("extension %s is currently running and cannot be deleted", name))
+	}
 	// 修复多服务同名扩展误操作：service 非空时按服务作用域精确查找，
 	// 避免备份并删除错误服务的扩展目录（数据丢失）。
 	info, ok := p.GetExtensionForService(service, name)
@@ -473,7 +510,9 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 
 	// 异步执行扩展 — 使用 AppCtx 派生的 context，不受 HTTP 请求生命周期影响
 	// B-04-001 修复：supd 退出时 AppCtx 被取消，可终止运行中的 on_demand 扩展
+	p.runWG.Add(1)
 	go func() {
+		defer p.runWG.Done()
 		bgCtx := p.AppCtx
 		if bgCtx == nil {
 			// 兼容路径：AppCtx 未注入时回退到 Background（行为同修复前）

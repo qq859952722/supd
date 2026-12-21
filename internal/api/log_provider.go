@@ -17,13 +17,20 @@ type FileLogProvider struct {
 }
 
 func (p *FileLogProvider) GetServiceLogs(serviceName string, sincePos int64) ([]string, int64, error) {
+	lines, pos, _, err := p.GetServiceLogsLimited(serviceName, sincePos, 0)
+	return lines, pos, err
+}
+
+// GetServiceLogsLimited 按 limit 从头部截断读取并精确推进 nextPos（D-03-2 修复），避免尾部截断永久丢失最早的新日志行。
+// limit <= 0 表示读取全部剩余行。
+func (p *FileLogProvider) GetServiceLogsLimited(serviceName string, sincePos int64, limit int) ([]string, int64, bool, error) {
 	logPath := filepath.Join(p.LogDir, "services", serviceName, "current")
 	f, err := os.Open(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, 0, nil
+			return nil, 0, false, nil
 		}
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	defer f.Close()
 
@@ -33,24 +40,45 @@ func (p *FileLogProvider) GetServiceLogs(serviceName string, sincePos int64) ([]
 	}
 	if sincePos > 0 {
 		if _, err := f.Seek(sincePos, io.SeekStart); err != nil {
-			return nil, sincePos, err
+			return nil, sincePos, false, err
 		}
 	}
 
 	// REQ-F-010: 服务级扩展日志也写入此文件（前缀 [ext:<name>]）
 	// 进程日志接口应仅返回服务进程输出，过滤掉扩展日志行
 	var lines []string
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.Contains(line, "[ext:") {
-			continue
+	reader := bufio.NewReader(f)
+	offset := sincePos
+	nextPos := sincePos
+	hasMore := false
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			offset += int64(len(raw))
+			line := strings.TrimRight(string(raw), "\r\n")
+			if !strings.Contains(line, "[ext:") {
+				if limit > 0 && len(lines) >= limit {
+					hasMore = true
+					break
+				}
+				lines = append(lines, line)
+				nextPos = offset
+			} else if limit <= 0 || len(lines) < limit {
+				nextPos = offset
+			}
 		}
-		lines = append(lines, line)
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return nil, sincePos, false, readErr
+		}
 	}
 
-	pos, _ := f.Seek(0, io.SeekCurrent)
-	return lines, pos, scanner.Err()
+	if !hasMore {
+		nextPos = offset
+	}
+	return lines, nextPos, hasMore, nil
 }
 
 func (p *FileLogProvider) SearchServiceLogs(serviceName string, pattern string, maxLines int) ([]string, error) {

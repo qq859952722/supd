@@ -76,8 +76,21 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		limit = parsedLimit
 	}
 
-	// 获取日志
-	lines, newPos, err := s.logProvider.GetServiceLogs(name, sincePos)
+	// 获取日志（优先使用支持 limit 头部截断与精确游标的扩展接口，避免 D-03-2 尾部截断丢行）
+	type limitedLogProvider interface {
+		GetServiceLogsLimited(serviceName string, sincePos int64, limit int) ([]string, int64, bool, error)
+	}
+	var (
+		lines   []string
+		newPos  int64
+		hasMore bool
+		err     error
+	)
+	if lp, ok := s.logProvider.(limitedLogProvider); ok {
+		lines, newPos, hasMore, err = lp.GetServiceLogsLimited(name, sincePos, limit)
+	} else {
+		lines, newPos, err = s.logProvider.GetServiceLogs(name, sincePos)
+	}
 	if err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to get logs: %v", err))
 		return
@@ -116,7 +129,11 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 			default:
 			}
 			time.Sleep(pollInterval)
-			lines, newPos, err = s.logProvider.GetServiceLogs(name, sincePos)
+			if lp, ok := s.logProvider.(limitedLogProvider); ok {
+				lines, newPos, hasMore, err = lp.GetServiceLogsLimited(name, sincePos, limit)
+			} else {
+				lines, newPos, err = s.logProvider.GetServiceLogs(name, sincePos)
+			}
 			if err != nil {
 				respondError(w, errors.ErrInternal, fmt.Sprintf("failed to get logs: %v", err))
 				return
@@ -128,7 +145,8 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(lines) > limit {
-		lines = lines[len(lines)-limit:]
+		lines = lines[:limit]
+		hasMore = true
 	}
 
 	// 构造响应
@@ -143,7 +161,7 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 	response := LongPollResponse{
 		Data:      data,
 		NextSince: fmt.Sprintf("%d", newPos),
-		HasMore:   false,
+		HasMore:   hasMore,
 	}
 
 	if data == nil {

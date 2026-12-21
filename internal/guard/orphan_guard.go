@@ -168,8 +168,9 @@ type OrphanGuard struct {
 	lastScanAt   time.Time
 	adaptiveMode string
 
-	mountNSOwners map[uint64]MountNSOwner
-	suspected     map[ProcKey]time.Time
+	mountNSOwners     map[uint64]MountNSOwner
+	lastServicePolicy map[string]string // A-14-3: 缓存已见服务的 orphan_policy，服务被删除后仍保留豁免判定
+	suspected         map[ProcKey]time.Time
 	confirmed     map[ProcKey]*trackedOrphanState
 	tempIgnored   map[ProcKey]struct{}
 	attrCache     map[ProcKey]attrCacheEntry
@@ -199,8 +200,9 @@ func NewOrphanGuard(baseDir string, cfg config.OrphanGuardConfig, snapEngine *Pr
 		cfg:           cfg,
 		snapEngine:    snapEngine,
 		hooks:         hooks,
-		mountNSOwners: make(map[uint64]MountNSOwner),
-		suspected:     make(map[ProcKey]time.Time),
+		mountNSOwners:     make(map[uint64]MountNSOwner),
+		lastServicePolicy: make(map[string]string),
+		suspected:         make(map[ProcKey]time.Time),
 		confirmed:     make(map[ProcKey]*trackedOrphanState),
 		tempIgnored:   make(map[ProcKey]struct{}),
 		attrCache:     make(map[ProcKey]attrCacheEntry),
@@ -765,8 +767,19 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 		ignoreReason = "command_whitelist"
 	} else if attr.originService != "" {
 		// A-14-3 修复：对齐规格 §2.3.1「orphan_policy: ignore（豁免该服务）」，
-		// 同时豁免运行期 escaped_running 与停服后 residual_stopped（含 CleanupForService），手动 orphans kill 仍可清理。
-		if sm, exists := services[attr.originService]; exists && sm.OrphanPolicy == "ignore" {
+		// 同时豁免运行期 escaped_running 与停服后 residual_stopped（含 CleanupForService），
+		// 若服务已被删除则回退到 lastServicePolicy 快照，手动 orphans kill 仍可清理。
+		if g.lastServicePolicy == nil {
+			g.lastServicePolicy = make(map[string]string)
+		}
+		var policy string
+		if sm, exists := services[attr.originService]; exists {
+			policy = sm.OrphanPolicy
+			g.lastServicePolicy[attr.originService] = policy
+		} else {
+			policy = g.lastServicePolicy[attr.originService]
+		}
+		if policy == "ignore" {
 			ignored = true
 			ignoreReason = "service_policy"
 		}

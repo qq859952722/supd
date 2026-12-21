@@ -24,29 +24,30 @@ type ConfigSettingsProvider struct {
 	OnConfigUpdated func(*config.Config)
 }
 
+func cloneStringSlice(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	cp := make([]string, len(src))
+	copy(cp, src)
+	return cp
+}
+
 func cloneConfig(src *config.Config) *config.Config {
 	if src == nil {
 		return &config.Config{}
 	}
 	cp := *src
-	if src.Settings.LocalNetworks != nil {
-		cp.Settings.LocalNetworks = append([]string(nil), src.Settings.LocalNetworks...)
-	}
-	if src.Settings.OrphanGuard.IgnoreCommands != nil {
-		cp.Settings.OrphanGuard.IgnoreCommands = append([]string(nil), src.Settings.OrphanGuard.IgnoreCommands...)
-	}
+	cp.Settings.LocalNetworks = cloneStringSlice(src.Settings.LocalNetworks)
+	cp.Settings.OrphanGuard.IgnoreCommands = cloneStringSlice(src.Settings.OrphanGuard.IgnoreCommands)
 	if src.Runtimes != nil {
 		cp.Runtimes = make(map[string]string, len(src.Runtimes))
 		for k, v := range src.Runtimes {
 			cp.Runtimes[k] = v
 		}
 	}
-	if src.EnvFiles != nil {
-		cp.EnvFiles = append([]string(nil), src.EnvFiles...)
-	}
-	if src.ExtensionDirs != nil {
-		cp.ExtensionDirs = append([]string(nil), src.ExtensionDirs...)
-	}
+	cp.EnvFiles = cloneStringSlice(src.EnvFiles)
+	cp.ExtensionDirs = cloneStringSlice(src.ExtensionDirs)
 	return &cp
 }
 
@@ -78,12 +79,8 @@ func (p *ConfigSettingsProvider) GetSettings() *config.Settings {
 		return &config.Settings{}
 	}
 	cp := p.Config.Settings
-	if p.Config.Settings.LocalNetworks != nil {
-		cp.LocalNetworks = append([]string(nil), p.Config.Settings.LocalNetworks...)
-	}
-	if p.Config.Settings.OrphanGuard.IgnoreCommands != nil {
-		cp.OrphanGuard.IgnoreCommands = append([]string(nil), p.Config.Settings.OrphanGuard.IgnoreCommands...)
-	}
+	cp.LocalNetworks = cloneStringSlice(p.Config.Settings.LocalNetworks)
+	cp.OrphanGuard.IgnoreCommands = cloneStringSlice(p.Config.Settings.OrphanGuard.IgnoreCommands)
 	return &cp
 }
 

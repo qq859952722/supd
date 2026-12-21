@@ -63,6 +63,7 @@ func handleWatcherEvents(
 	eventRing *api.EventRingBuffer,
 	apiServer *api.Server,
 	dispatcher *extension.Dispatcher,
+	taskMgr *extension.TaskManager,
 	svcOperator *api.CoreServiceOperator,
 	opRegistry *extension.OperationRegistry,
 	opGateway extension.RunGateway,
@@ -77,7 +78,7 @@ func handleWatcherEvents(
 	for range eventCh {
 		applyReload(result, baseDir, logDir, reloadMgr,
 			serviceLifecycleTrigger, supdLifecycleTrigger,
-			cronScheduler, eventRing, "watcher", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+			cronScheduler, eventRing, "watcher", apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
 	}
 }
 
@@ -119,6 +120,7 @@ func applyReload(
 	source string,
 	apiServer *api.Server,
 	dispatcher *extension.Dispatcher,
+	taskMgr *extension.TaskManager,
 	svcOperator *api.CoreServiceOperator,
 	opRegistry *extension.OperationRegistry,
 	opGateway extension.RunGateway,
@@ -175,8 +177,9 @@ func applyReload(
 			result.Config = newCfg
 			// K-03-1 修复：同步刷新 RuntimeRegistry，避免后续重启服务仍引用旧运行时路径
 			result.RuntimeRegistry = config.BuildRegistryAt(baseDir, newCfg.Runtimes, newDiscovery.Runtimes)
-			// K-04-1 修复：兑现全部立即生效全局 settings（日志级别、关机预算、扩展硬上限）
+			// K-04-1 修复：兑现全部立即生效全局 settings（日志级别/轮转、关机预算、扩展硬上限/默认超时）
 			logging.SetSupdLogLevel(newCfg.Settings.LogLevel)
+			logging.SetSupdLogRotation(newCfg.Settings.LogMaxSizeMB, newCfg.Settings.LogMaxFiles)
 			if shutdownCoord != nil {
 				shutdownCoord.SetGraceSeconds(newCfg.Settings.ShutdownGraceSeconds)
 			}
@@ -191,6 +194,14 @@ func applyReload(
 				dispatcher.SetGlobalEnvFiles(newCfg.EnvFiles)
 				dispatcher.SetRuntimes(newCfg.Runtimes, newDiscovery.Runtimes)
 				dispatcher.SetHardLimitSeconds(newCfg.Settings.ExtensionHardLimitSeconds)
+				dispatcher.SetDefaultTimeoutSeconds(newCfg.Settings.ExtensionDefaultTimeoutSeconds)
+			}
+			if taskMgr != nil && newCfg.Settings.RunHistoryRetentionSeconds > 0 {
+				retentionDays := newCfg.Settings.RunHistoryRetentionSeconds / 86400
+				if retentionDays <= 0 {
+					retentionDays = extension.DefaultTaskRetentionDays
+				}
+				taskMgr.SetRetentionDays(retentionDays)
 			}
 		}
 	}
@@ -259,19 +270,13 @@ func applyReload(
 			}
 			stopCfgs[name] = scfg
 		}
-		// EX-2 修复：在共享读锁下复制 StateMachines 快照传入 ShutdownCoordinator，消除跨锁并发访问
-		var smSnapshot map[string]*core.StateMachine
+		// EX-2 修复：若已注入 SharedMu，ShutdownCoordinator 共享同一 stateMachines map 指针，
+		// 无需用静态快照覆盖（避免此后新增服务对关机不可见）。
 		if svcOperator != nil && svcOperator.SharedMu != nil {
-			svcOperator.SharedMu.RLock()
-			smSnapshot = make(map[string]*core.StateMachine, len(result.StateMachines))
-			for k, v := range result.StateMachines {
-				smSnapshot[k] = v
-			}
-			svcOperator.SharedMu.RUnlock()
+			shutdownCoord.UpdateServices(dg, nil, stopCfgs)
 		} else {
-			smSnapshot = result.StateMachines
+			shutdownCoord.UpdateServices(dg, result.StateMachines, stopCfgs)
 		}
-		shutdownCoord.UpdateServices(dg, smSnapshot, stopCfgs)
 	}
 
 	// N-04-02: 发送 config_reloaded 事件（规格 §2.9.7）

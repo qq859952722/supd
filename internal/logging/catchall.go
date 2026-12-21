@@ -72,6 +72,14 @@ func (c *CatchAllLogger) Close() error {
 	return c.writer.Close()
 }
 
+// SetRotation 并发安全更新日志文件轮转参数（K-04-1 热重载立即生效）。
+func (c *CatchAllLogger) SetRotation(maxSizeMB, maxFiles int) {
+	if c == nil || c.writer == nil {
+		return
+	}
+	c.writer.SetRotation(maxSizeMB, maxFiles)
+}
+
 // Path 返回日志文件路径
 func (c *CatchAllLogger) Path() string {
 	return c.writer.Path()
@@ -79,6 +87,7 @@ func (c *CatchAllLogger) Path() string {
 
 // supdLogger 全局 supd 自身日志器与动态日志级别变量（K-04-1 热重载立即生效）
 var (
+	supdLoggerMu sync.RWMutex
 	supdLogger   *CatchAllLogger
 	supdLogLevel = new(slog.LevelVar)
 )
@@ -103,6 +112,16 @@ func SetSupdLogLevel(logLevel string) {
 	supdLogLevel.Set(parseSlogLevel(logLevel))
 }
 
+// SetSupdLogRotation 动态更新 supd.log 轮转参数（K-04-1 热重载立即生效）。
+func SetSupdLogRotation(maxSizeMB, maxFiles int) {
+	supdLoggerMu.RLock()
+	logger := supdLogger
+	supdLoggerMu.RUnlock()
+	if logger != nil {
+		logger.SetRotation(maxSizeMB, maxFiles)
+	}
+}
+
 // InitSupdLogger 初始化 supd 自身日志
 // REQ-F-010: supd 自身日志写入 logDir/supd.log，同时写 stderr
 // P-03-1/O-03-1/O-03-2 修复：同时配置 slog 默认 handler，使所有 slog 调用都写入 supd.log
@@ -122,7 +141,9 @@ func InitSupdLoggerWithRotation(logDir, logLevel string, maxSizeMB, maxFiles int
 	if err != nil {
 		return err
 	}
+	supdLoggerMu.Lock()
 	supdLogger = logger
+	supdLoggerMu.Unlock()
 	supdLogLevel.Set(parseSlogLevel(logLevel))
 
 	handler := slog.NewTextHandler(logger, &slog.HandlerOptions{
@@ -135,14 +156,17 @@ func InitSupdLoggerWithRotation(logDir, logLevel string, maxSizeMB, maxFiles int
 // SupdLog 写入 supd 自身日志
 // REQ-F-010: supd 自身日志写入 supd.log，格式 [ISO8601 时间戳] [级别] 消息
 func SupdLog(msg string) {
-	if supdLogger == nil {
+	supdLoggerMu.RLock()
+	logger := supdLogger
+	supdLoggerMu.RUnlock()
+	if logger == nil {
 		return
 	}
 
 	timestamp := time.Now().Format(time.RFC3339Nano)
 	line := fmt.Sprintf("[%s] [info] %s\n", timestamp, msg)
 	// C-01-001 修复：显式接收错误并记录到 stderr fallback
-	if _, err := supdLogger.Write([]byte(line)); err != nil {
+	if _, err := logger.Write([]byte(line)); err != nil {
 		stderrWarn("supd log write failed", err)
 	}
 }

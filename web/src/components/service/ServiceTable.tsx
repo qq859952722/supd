@@ -32,6 +32,7 @@ export interface ServiceTableItem {
   dir_quota_mb?: number
   dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
+  config_errors?: string[]
 }
 
 function formatDirMB(mb: number): string {
@@ -298,12 +299,17 @@ function ServiceTableRow({ svc, onHistory, onNavigate }: { svc: ServiceTableItem
         <IconRenderer name={svc.icon} className="h-4 w-4 text-[var(--color-brand-primary)]" />
       </TableCell>
       <TableCell>
-        <Link
-          to={`/services/${svc.name}`}
-          className="font-medium text-[var(--color-brand-primary)] hover:underline"
-        >
-          {svc.name}
-        </Link>
+        <div className="flex items-center gap-1.5">
+          <Link
+            to={`/services/${svc.name}`}
+            className="font-medium text-[var(--color-brand-primary)] hover:underline"
+          >
+            {svc.name}
+          </Link>
+          {svc.config_errors && svc.config_errors.length > 0 && (
+            <Badge variant="danger" title={svc.config_errors.join('\n')}>配置错误</Badge>
+          )}
+        </div>
       </TableCell>
       <TableCell>
         <Badge variant={stateVariantMap[svc.status]}>{t.status[svc.status]}</Badge>

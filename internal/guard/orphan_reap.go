@@ -207,7 +207,8 @@ func (g *OrphanGuard) ShutdownSweep(ctx context.Context) KillResult {
 	if !active {
 		return KillResult{}
 	}
-	trees := g.findImmediateOrphans(func(t OrphanProcessTree) bool { return true })
+	// A-14-3 修复：关机收尾清扫遵守忽略豁免策略，不强杀已豁免（orphan_policy: ignore / 白名单 / 临时忽略）的进程树
+	trees := g.findImmediateOrphans(func(t OrphanProcessTree) bool { return !t.Ignored })
 	if len(trees) == 0 {
 		return KillResult{}
 	}

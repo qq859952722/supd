@@ -377,7 +377,7 @@ func (b *Bootstrap) startAutostartServices(ctx context.Context) error {
 			for _, dep := range svcEntry.Config.DependsOn {
 				depEntry, exists := result.Discovery.Services[dep]
 				depSM, hasSM := result.StateMachines[dep]
-				if !exists || !hasSM || depEntry.Config == nil {
+				if !exists || depEntry == nil || !hasSM || depEntry.Config == nil {
 					depsOK = false
 					break
 				}

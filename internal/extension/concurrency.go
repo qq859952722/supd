@@ -711,6 +711,25 @@ func (m *ConcurrencyManager) HasAnyRunning() bool {
 	return false
 }
 
+// IsExtensionRunning 检查指定扩展（按服务/全局作用域）当前是否有正在运行或排队等待的任务（D-07-2 修复）。
+// serviceName == "" 表示全局扩展；serviceName != "" 表示服务级扩展。
+func (m *ConcurrencyManager) IsExtensionRunning(serviceName, extName string) bool {
+	m.mu.RLock()
+	var trackers []*ActionTracker
+	for key, tracker := range m.trackers {
+		if key.ServiceName == serviceName && key.ExtensionName == extName {
+			trackers = append(trackers, tracker)
+		}
+	}
+	m.mu.RUnlock()
+	for _, tracker := range trackers {
+		if tracker.HasRunning() {
+			return true
+		}
+	}
+	return false
+}
+
 // RemoveExtension 移除指定服务下指定扩展的所有 tracker（热重载删除扩展时调用）
 // B-05-002: 清理 trackers map 中指定扩展的条目，避免内存泄漏
 // serviceName 为服务级扩展的服务名；全局扩展传空字符串 ""

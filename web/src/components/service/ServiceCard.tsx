@@ -27,9 +27,10 @@ interface ServiceCardProps {
   dir_allocated_mb?: number
   dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
+  config_errors?: string[]
 }
 
-export function ServiceCard({ name, status, uptime, restart_count, icon, tags, cpu_percent, memory_mb, dir_allocated_mb, dir_quota_exceeded, ports }: ServiceCardProps) {
+export function ServiceCard({ name, status, uptime, restart_count, icon, tags, cpu_percent, memory_mb, dir_allocated_mb, dir_quota_exceeded, ports, config_errors }: ServiceCardProps) {
   const [showHistory, setShowHistory] = useState(false)
   const isRunning = status === 'up' || status === 'ready' || status === 'starting'
   const isStopped = status === 'pending' || status === 'down' || status === 'failed'
@@ -50,6 +51,11 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
             </Link>
             <Badge variant={stateVariantMap[status]}>{t.status[status]}</Badge>
           </div>
+          {config_errors && config_errors.length > 0 && (
+            <div className="mt-2 rounded border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-2 py-1 text-xs text-[var(--color-text-error)] truncate" title={config_errors.join('\n')}>
+              配置错误: {config_errors[0]}
+            </div>
+          )}
           <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--color-text-tertiary)]">
             <span>{t.service.uptime}: {formatUptime(uptime)}</span>
             <span>{t.service.restarts}: {restart_count}</span>

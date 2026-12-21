@@ -210,6 +210,7 @@ func (s *Server) handleCreateExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
 	config.SetExtensionDefaults(&meta)
 	if err := config.ValidateExtension(&meta); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
@@ -289,6 +290,7 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 		// 部分更新无需重新校验（现有配置已校验过）
 	} else {
 		// 完整更新，走正常校验流程
+		meta.TimeoutOmitted = meta.TimeoutSeconds == 0
 		config.SetExtensionDefaults(&meta)
 		if err := config.ValidateExtension(&meta); err != nil {
 			respondError(w, errors.ErrServiceConfigInvalid, err.Error())
@@ -892,6 +894,7 @@ func (s *Server) handleCreateServiceExtension(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
 	config.SetExtensionDefaults(&meta)
 	if err := config.ValidateExtension(&meta); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
@@ -933,6 +936,7 @@ func (s *Server) handleUpdateServiceExtension(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
 	config.SetExtensionDefaults(&meta)
 	if err := config.ValidateExtension(&meta); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())

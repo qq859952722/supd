@@ -2,9 +2,14 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
+	"sync"
 )
+
+// warnedIgnoreCmdPatterns 对存量配置 ignore_commands 非法模式告警执行进程内去重，避免热重载反复刷屏。
+var warnedIgnoreCmdPatterns sync.Map
 
 // ValidateConfig 校验配置的合法性
 // REQ-D-006, REQ-C-009 / J-02-1 修复：按配置域拆分为职责单一的校验函数，降低圈复杂度
@@ -114,6 +119,25 @@ func validateOrphanGuardSettings(og *OrphanGuardConfig) error {
 	}
 	if og.MaxOrphanCount < 0 {
 		return fmt.Errorf("settings.orphan_guard.max_orphan_count: must be non-negative, got %d", og.MaxOrphanCount)
+	}
+	for i, cmd := range og.IgnoreCommands {
+		trimmed := strings.TrimSpace(cmd)
+		if strings.ContainsAny(trimmed, "*?[]/\\ \t") {
+			key := fmt.Sprintf("%d:%s", i, trimmed)
+			if _, loaded := warnedIgnoreCmdPatterns.LoadOrStore(key, struct{}{}); !loaded {
+				slog.Warn("settings.orphan_guard.ignore_commands contains wildcard/path/whitespace pattern; ignored at runtime (use exact process name, run `supd validate` to inspect)",
+					"index", i, "value", cmd)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateOrphanIgnoreCommands 严格校验 orphan_guard.ignore_commands（供 `supd validate` 调用）。
+// 启动期 LoadConfig 仅输出警告并运行期忽略非法模式以保持向后兼容，避免存量配置升级阻断。
+func ValidateOrphanIgnoreCommands(og *OrphanGuardConfig) error {
+	if og == nil {
+		return nil
 	}
 	for i, cmd := range og.IgnoreCommands {
 		if strings.ContainsAny(strings.TrimSpace(cmd), "*?[]/\\ \t") {

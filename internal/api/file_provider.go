@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
@@ -15,6 +16,7 @@ import (
 // --- FileProvider 适配器 ---
 
 type OsFileProvider struct {
+	mu            sync.RWMutex
 	BaseDir       string
 	PathValidator *PathValidator
 	HistoryDir    string // /var/lib/supd/history
@@ -29,7 +31,9 @@ func (p *OsFileProvider) SetConfig(cfg *config.Config) {
 		return
 	}
 	if cfg.Settings.FileHistoryVersions > 0 {
+		p.mu.Lock()
 		p.MaxVersions = cfg.Settings.FileHistoryVersions
+		p.mu.Unlock()
 	}
 }
 
@@ -389,13 +393,15 @@ func (p *OsFileProvider) saveHistory(path string) {
 	}
 	nextVer := maxVer + 1
 	histFile := filepath.Join(histDir, fmt.Sprintf("v%03d", nextVer))
-	if err := os.WriteFile(histFile, data, 0644); err != nil {
+	if err := atomicWriteFile(histFile, data, 0644); err != nil {
 		slog.Warn("write history file failed", "file", histFile, "error", err)
 	}
 
 	// REQ-2.3.1: 文件历史版本上限（默认50，可通过 config.Settings.file_history_versions 配置）
 	// O-05-002 修复：读取配置替代硬编码 50
+	p.mu.RLock()
 	maxVersions := p.MaxVersions
+	p.mu.RUnlock()
 	if maxVersions <= 0 {
 		maxVersions = config.DefaultFileHistoryVersions
 	}

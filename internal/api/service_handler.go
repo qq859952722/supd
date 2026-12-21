@@ -215,6 +215,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 			PID:          info.PID,
 			Uptime:       info.Uptime,
 			RestartCount: info.RestartCount,
+			ConfigErrors: info.ConfigErrors,
 		}
 
 		if info.Config != nil {

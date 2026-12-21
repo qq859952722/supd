@@ -85,7 +85,8 @@ interface ServiceConfigDetail {
   orphan_policy?: 'inherit' | 'ignore' | ''
   signals?: {
     reload?: string
-    custom?: Array<{ name: string; signal: string; description?: string }>
+    rotate_logs?: string
+    graceful_quit?: string
   }
 }
 
@@ -1564,8 +1565,8 @@ export function ServiceDetail() {
               <DialogTitle>{t.service.sendSignal}</DialogTitle>
             </DialogHeader>
             <div className="space-y-3 py-4">
-              {/* E-03-2 修复：展示 service.yaml 中配置的 signals 快捷按钮（reload / custom） */}
-              {(service.config?.signals?.reload || (service.config?.signals?.custom && service.config.signals.custom.length > 0)) && (
+              {/* E-03-2 修复：展示 service.yaml 中配置的 signals 快捷按钮（reload / rotate_logs / graceful_quit） */}
+              {(service.config?.signals?.reload || service.config?.signals?.rotate_logs || service.config?.signals?.graceful_quit) && (
                 <div className="space-y-1.5">
                   <div className="text-xs text-[var(--color-text-tertiary)]">已配置快捷信号</div>
                   <div className="flex flex-wrap gap-2">
@@ -1579,18 +1580,26 @@ export function ServiceDetail() {
                         Reload ({service.config.signals.reload})
                       </Button>
                     )}
-                    {service.config?.signals?.custom?.map((sig) => (
+                    {service.config?.signals?.rotate_logs && (
                       <Button
-                        key={`${sig.name}-${sig.signal}`}
                         variant="default"
                         size="sm"
-                        title={sig.description || sig.signal}
                         disabled={signalMutation.isPending}
-                        onClick={() => signalMutation.mutate(sig.signal)}
+                        onClick={() => signalMutation.mutate(service.config!.signals!.rotate_logs!)}
                       >
-                        {sig.name} ({sig.signal})
+                        Rotate Logs ({service.config.signals.rotate_logs})
                       </Button>
-                    ))}
+                    )}
+                    {service.config?.signals?.graceful_quit && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        disabled={signalMutation.isPending}
+                        onClick={() => signalMutation.mutate(service.config!.signals!.graceful_quit!)}
+                      >
+                        Graceful Quit ({service.config.signals.graceful_quit})
+                      </Button>
+                    )}
                   </div>
                 </div>
               )}

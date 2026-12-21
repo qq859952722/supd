@@ -52,12 +52,6 @@ func ClassifyRuntimeFile(path string) error {
 	if info.Mode().Perm()&0111 == 0 {
 		return fmt.Errorf("runtime file %q is not executable", path)
 	}
-	// A-12-1 修复：显式排除共享库命名（*.so / *.so.*），避免带 PT_INTERP 与 +x 位的 libc.so.6 被误判为可执行运行时
-	base := filepath.Base(path)
-	if strings.HasSuffix(base, ".so") || strings.Contains(base, ".so.") {
-		return fmt.Errorf("runtime file %q looks like a shared library", base)
-	}
-
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open runtime file: %w", err)
@@ -70,6 +64,12 @@ func ClassifyRuntimeFile(path string) error {
 	head := header[:n]
 
 	if bytes.HasPrefix(head, []byte("\x7fELF")) {
+		// A-12-1 修复：仅对 ELF 文件应用共享库命名排除（避免误伤名为 *.so 的合法 shebang 脚本，
+		// 同时拦截带 PT_INTERP 与 +x 位的 libc.so.6）。
+		base := filepath.Base(path)
+		if strings.HasSuffix(base, ".so") || strings.Contains(base, ".so.") {
+			return fmt.Errorf("runtime file %q looks like a shared library", base)
+		}
 		// ELF 判定需完整文件作 ReaderAt。
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return fmt.Errorf("seek runtime file: %w", err)

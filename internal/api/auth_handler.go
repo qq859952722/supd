@@ -2,7 +2,6 @@ package api
 
 import (
 	"crypto/subtle"
-	"encoding/json"
 	"net/http"
 
 	"github.com/supdorg/supd/internal/errors"
@@ -23,7 +22,7 @@ type AuthVerifyResponse struct {
 // handleAuthVerify POST /api/auth/verify
 func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 	var req AuthVerifyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req); err != nil {
 		respondError(w, errors.ErrInvalidRequest, "invalid request body")
 		return
 	}

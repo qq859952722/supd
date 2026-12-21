@@ -174,6 +174,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 		hardLimit = config.ExtensionHardLimitSeconds // O-05-001 修复：使用常量替代字面量 1800
 	}
 	executor := extension.NewExecutor(logDir, dir)
+	if cfg.Settings.ExtensionDefaultTimeoutSeconds > 0 {
+		executor.SetDefaultTimeoutSeconds(cfg.Settings.ExtensionDefaultTimeoutSeconds)
+	}
 	dispatcher := extension.NewDispatcher(executor, dir, logDir, hardLimit)
 	dispatcher.SetGlobalEnvFiles(cfg.EnvFiles)
 	// P-03-001 修复：给 dispatcher 注入事件发布器，发布扩展执行相关事件
@@ -197,16 +200,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 	taskMgr := extension.NewTaskManager(retentionDays) // REQ-F-020: 默认7天保留
 	// A-10-3 修复：超期任务从内存历史淘汰时同步清理对应磁盘 .log 文件（§2.2.16）
+	// 注意：extension_log.go 中服务级与全局扩展均统一落盘于 <logDir>/extensions/<ext>/<runID>.log
 	taskMgr.SetOnEvict(func(r *extension.RunResult) {
 		if r == nil || r.RunID == "" || r.ExtensionName == "" {
 			return
 		}
-		var logPath string
-		if r.ServiceName != "" {
-			logPath = filepath.Join(logDir, "services", r.ServiceName, "extensions", r.ExtensionName, r.RunID+".log")
-		} else {
-			logPath = filepath.Join(logDir, "extensions", r.ExtensionName, r.RunID+".log")
-		}
+		logPath := filepath.Join(logDir, "extensions", r.ExtensionName, r.RunID+".log")
 		_ = os.Remove(logPath)
 	})
 	// N-03-001 修复：关联 ConcurrencyManager，使 CancelRun 能实际终止任务
@@ -528,6 +527,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 		stopConfigs,
 		graceSeconds,
 	)
+	// EX-2 修复：共享 StateMachines 读写锁，消除关机与热重载/API provider 之间的跨锁 Data Race
+	if svcOperator != nil && svcOperator.SharedMu != nil {
+		shutdownCoord.SetSharedStateMu(svcOperator.SharedMu)
+	}
 	// REQ-D-004: 注入 supd_lifecycle:pre_shutdown 和 service_lifecycle:pre_stop 回调
 	slt := serviceLifecycleTrigger
 	sltDeref := slt
@@ -538,7 +541,18 @@ func runRun(cmd *cobra.Command, args []string) error {
 	shutdownCoord.SetPreStopHook(func(serviceName string, servicePID int) func() error {
 		trigger := sltDeref
 		return func() error {
-			trigger.OnPreStop(context.Background(), serviceName, servicePID)
+			graceSec := graceSeconds
+			if sp, ok := apiServer.SettingsProvider(); ok {
+				if latest := sp.GetSettings(); latest != nil && latest.ShutdownGraceSeconds > 0 {
+					graceSec = latest.ShutdownGraceSeconds
+				}
+			}
+			if graceSec <= 0 {
+				graceSec = 30
+			}
+			preCtx, preCancel := context.WithTimeout(context.Background(), time.Duration(graceSec)*time.Second)
+			defer preCancel()
+			trigger.OnPreStop(preCtx, serviceName, servicePID)
 			return nil
 		}
 	})
@@ -574,10 +588,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	apiServer.SetReloadCallback(func(source string) *api.ReloadCallbackResult {
 		return applyReload(result, dir, logDir, reloadMgr,
 			serviceLifecycleTrigger, supdLifecycleTrigger,
-			cronScheduler, eventRing, source, apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+			cronScheduler, eventRing, source, apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
 	})
 	go handleWatcherEvents(result.Watcher, reloadMgr, result, dir, logDir,
-		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
 
 	infof("supd 运行中 (按 Ctrl+C 停止)")
 
@@ -590,7 +604,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			// N-04-001: 同时更新 API Server providers 的 Discovery 引用
 			applyReload(result, dir, logDir, reloadMgr,
 				serviceLifecycleTrigger, supdLifecycleTrigger,
-				cronScheduler, eventRing, "sighup", apiServer, dispatcher, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+				cronScheduler, eventRing, "sighup", apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
 		case <-ctx.Done():
 			infof("收到退出信号或服务器停止，开始退出...")
 			goto shutdown
@@ -604,7 +618,13 @@ shutdown:
 	// REQ-F-047: shutdown_grace_seconds 控制关机流程上限
 	// P1-002 修复：将整个关机流程纳入单一 shutdown_grace_seconds 预算
 	// 规格 §2.8.1: 关机流程总时长 = 服务停止总时长 + 扩展任务等待 30 秒，受此上限约束
+	// K-04-1 修复：热重载/设置更新后读取最新的 shutdown_grace_seconds（而非启动期静态 cfg）
 	shutdownGraceSeconds := cfg.Settings.ShutdownGraceSeconds
+	if sp, ok := apiServer.SettingsProvider(); ok {
+		if latest := sp.GetSettings(); latest != nil && latest.ShutdownGraceSeconds > 0 {
+			shutdownGraceSeconds = latest.ShutdownGraceSeconds
+		}
+	}
 	if shutdownGraceSeconds <= 0 {
 		shutdownGraceSeconds = 30
 	}

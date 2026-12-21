@@ -10,7 +10,7 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.3.3（132 项全面审计三阶段全量修复、大文件拆分重构与 CI 门禁加固；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.3.4（v0.3.3 四轮复审缺陷全部收口；版本升级见 `version-upgrade-guide.md`）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -102,14 +102,16 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-16 | 容器孤儿治理、多进程 PSS 与目录防爆盘（v0.3.0） | 新增 `internal/guard`（容器自动识别、`docker exec` 豁免、事件+自适应巡检、Mount NS+`SUPD_ORIGIN` 溯源、默认 `reap_residual` 自动清理与停服连带清扫）、单遍 `/proc` PSS 资源统计重构、零唤醒目录防爆盘（`Statfs`+`/proc/io`+`Blocks*512`+已删句柄检测）；修复 `os.Pipe` 孤儿死锁与 `tmpfs` 512MB 上限；新增 `/orphans` 一级页与 `supd orphans` CLI；16 包 `-race`/静态审计/前端 60 测/实机 E2E 全绿并升级至 `v0.3.0` | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
 | 12-16 | 需求规格说明书升级至 v1.7（正文整合与去补丁化） | 将 `需求规格说明_v1.6.md` 升级整合为 `需求规格说明_v1.7.md` 并删除旧版：合并操作/通知中心、虚拟系统、v0.3.0 孤儿/存储守护等补丁内容至正文（新增 §2.17），修正 `auth_*` 热重载、10 Tab、104 API、CLI、技术栈与 16 个 `internal/` 目录冲突，删除补丁附录减少上下文占用，同步更新 `AGENTS.md`/`README.md`/`init.go` 等引用 | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
 | 12-20 | 125 项审计报告全量 P0/P1/P2 修复、Go 1.26.12 升级与 v0.3.2 发布 | 逐项核实审计报告并排除 2 项误报与重复项；全量落地 P0/P1/P2 修复（并发竞态、原子写 `0600`、26 码红线、CLI 202/204/503 与 `logs` 解码、服务级扩展 `?service=` 隔离、`RestartConfig *int`、外部信号重启与崩溃 `post_start`、护卫锁解耦与只读扫描、10MB 截断、前端 YAML 无损读写/Token 在线轮换/Orphans 治理与语义变量）；Go 升 `1.26.12` 使 `govulncheck` 0 漏洞；清理审计过程文件并发布 `v0.3.2` | [notes/2026-12-20.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-20.md) |
-| 12-21 | 132 项审计三阶段全量修复、大文件拆分重构与 v0.3.3 升级 | 独立核验审计报告并排除 2 项误报与红线冲突项；全量修复 6 项 🔴（`ReapOrphans` flock 单实例锁、扩展超时+取消永久阻塞、停机 `logger.Wait()` 挂死、`max_upload_size_mb` 全端点动态生效、`ParseMultipartForm` 临时文件泄漏、运行中扩展 409）及阶段 2/3 全部确认项；拆分重构 `orphan_guard.go`（3 文件）、`cli/run.go`（2 文件）、`config/validate.go`；补齐 `guard` 单测与 `.github/workflows/ci.yml`；静态审计/16 包 `-race`/隔离 4/4/前端 61 测/6 项 🔴 实机 E2E 全绿并升级至 `v0.3.3` | [notes/2026-12-21.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-21.md) |
+| 12-21 | v0.3.4 四轮复审全量收口 + 全量动态测试 + 发布 | | 复核二/三轮复审报告，修复 2 个 🔴 回归、`D-07-2`/`EX-2`、`runWG` 根除 flake、`reapProcessBounded` 真 `Wait()`、`TimeoutOmitted`（含手写 YAML 与 API 创建/更新全路径不固化 600）、Warn 去重/`SetRotation`/删服豁免快照/`D-03-2` 头部截断分页/列表 `config_errors` UI 与 CI `staticcheck`/`-race`；全部测试与实机 E2E 全绿（未提交/未发版） | [notes/2026-12-21.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-21.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-21：132 项审计三阶段全量修复、大文件拆分重构与 v0.3.3 升级）
+## 七、最近会话重点（2026-12-21：v0.3.4 四轮复审全量收口、全量动态测试通过并发布）
 
-- **全量修复与大文件重构**：独立核验 `tmp/audit/审计报告.md` 132 项发现 + 14 项人工裁决，剔除误报（`E-03-1` 前端、`K-05-1`）与红线冲突项后，全量落地阶段 1（6 个 🔴 + `EX-2` 单锁统一 + `H-06-1/2` 挂载软链禁区与 `/proc/self/mountinfo` 递归只读 remount）、阶段 2（核心监督/扩展协议与真实 `dry_run`/配置热重载与多文档 YAML 拒绝/`supd.log` 轮转与动态 `log_level`/API/CLI/护卫引擎）与阶段 3（前端 10s 轮询/语义色/`config_errors`/`signals` 快捷按钮/错误边界、`guard` 单测与 `.github/workflows/ci.yml`）；同步将 `orphan_guard.go` 拆为 3 文件、`cli/run.go` 拆为 2 文件、`config/validate.go` 拆为 6 域校验函数。
-- **验收与升级（v0.3.3）**：`go vet` / `staticcheck` 0 警告、`govulncheck` 0 漏洞、`tsc --strict` + `pnpm build` 0 warning、前端 61/61 PASS、16/16 Go 包 `go test -race -count=1` 全绿 0 竞态、`unshare -rm` 隔离 4/4 PASS、Skill 12/12 PASS、全部 6 项 🔴 实机动态 E2E 全 PASS；升级至 `v0.3.3`（版本注入验证 `supd 0.3.3`）。详情见 [notes/2026-12-21.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-21.md)。
+- **四轮复审收口**：第三轮遗留的 API 路径 `TimeoutOmitted` 缺口已用双层防护补齐（`extension_handler.go` 4 处写路径记标记 + `marshalExtensionMetaYAML` 副本清零不固化 600），`ci.yml` 增加 `staticcheck` 与 `go test -race`；前几轮已修项（`classifyServiceChange` nil 守卫、`ignore_commands` 升级兼容、`D-07-2` 改 `ConcurrencyManager` 全路径、`EX-2` 关机侧共享锁、`reapProcessBounded` 真 `Wait()`、`log_max_*` `SetRotation`、`shutdown_grace` 读最新值、`A-14-3` 策略快照、`D-03-2` 头部截断分页、`D-05-1` 空切片、`E-03-2` JSON tag、`A-03-4` 清空前置、`H-01-1`/`A-12-1` 误伤、`N-04-1` 列表 UI、`A-14-2` 仅信 comm）全部在位且未回归。
+- **全量动态测试（71 项 E2E 全 PASS）**：真实实例 `:18080` 覆盖 A~L 十二组——基础/系统状态/settings、服务生命周期（start/restart/stop/history/resources）、扩展（列表/详情/status 统计/on_demand/dry_run 不入历史）、任务历史、事件与通知（recent/events/topics/changes）、操作中心、文件与上传（树/读/validate/路径穿越 403/D-06-1 双端点 413）、设置与热重载（log_level/reload error_details/runtimes）、安全边界（服务名穿越/非法名/信号黑名单/白名单语义）、孤儿与存储守护、虚拟系统、CLI 契约（validate/status/orphans/version）。专项 🔴 复测：`A-13-EX-1` 双实例 flock 拒绝、`D-06-3` 40MB 上传 TMPDIR 零残留、`A-14-1` 脱管子进程 stop 261ms、`A-03-1` 超时+取消 1s 内终态且零残留、`D-07-2` cron 整分触发后删除 409、`EX-2` 8 并发 reload 零 panic、SIGTERM 优雅退出且端口释放、重启后服务/扩展/校验全部恢复。
+- **Skill 与发布**：`validate_dev.py` 12/12 示例 0 错误 0 警告；`README.md`/`version-upgrade-guide.md`/`session-notes.md` 升级至 `v0.3.4`。
+- **残留说明**：`A-14-5` guard 核心分支覆盖与 `coverage.yml` `touch` 占位仍为既知可延后项（非本轮回归）。
 
 ### 更早会话重点（2026-12-20：125 项审计报告全量 P0/P1/P2 修复、Go 1.26.12 升级与 v0.3.2 发布）
 

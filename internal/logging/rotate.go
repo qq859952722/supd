@@ -114,6 +114,18 @@ func (r *RotatingLogWriter) Write(line []byte) (int, error) {
 	return n, nil
 }
 
+// SetRotation 并发安全更新轮转参数（K-04-1 热重载立即生效）。
+func (r *RotatingLogWriter) SetRotation(maxSizeMB, maxFiles int) {
+	r.mu.Lock()
+	if maxSizeMB > 0 {
+		r.maxSizeMB = maxSizeMB
+	}
+	if maxFiles > 0 {
+		r.maxFiles = maxFiles
+	}
+	r.mu.Unlock()
+}
+
 // Close 关闭日志写入器（加锁并判空，防止轮转失败后二次 Close panic）
 func (r *RotatingLogWriter) Close() error {
 	r.mu.Lock()

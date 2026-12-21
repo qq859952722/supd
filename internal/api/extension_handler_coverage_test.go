@@ -865,12 +865,18 @@ func TestServiceScopedExtensionHandlers(t *testing.T) {
 // 使用真实 CoreExtensionProvider（非 fake）以覆盖实际 Discovery 查找路径。
 func TestServiceScopedExtensionHandlers_MultipleSameName(t *testing.T) {
 	discovery, _, _ := testBuildMultiSameNameDiscovery(t)
-	// Executor 设为空结构体：dry_run 路径在检查完 Executor 非 nil 后立即返回，
-	// 不会真正调用 Execute 方法，故空结构体即可。
+	logDir := t.TempDir()
+	baseDir := t.TempDir()
+	exec := extension.NewExecutor(logDir, baseDir)
+	disp := extension.NewDispatcher(exec, baseDir, logDir, 60)
 	provider := &CoreExtensionProvider{
-		Discovery: discovery,
-		Executor:  &extension.Executor{},
+		Discovery:  discovery,
+		Executor:   exec,
+		Dispatcher: disp,
 	}
+	// t.Cleanup 为 LIFO：先注册 TempDir，再注册 provider.WaitRuns，确保所有异步 dry_run goroutine
+	// 完全退出（包含尚未进入 tracker.Apply 的 goroutine）后再清理临时目录，消除 flake。
+	t.Cleanup(provider.WaitRuns)
 	server := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
 	server.extProvider = provider
 	server.pathValidator = NewPathValidator(t.TempDir())

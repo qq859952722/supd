@@ -63,9 +63,17 @@ func safeParse(data []byte, opts SafeYAMLOptions) (*yaml.Node, error) {
 		}
 		return nil, fmt.Errorf("yaml parse: %w", err)
 	}
-	var extra yaml.Node
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("yaml parse: multi-document YAML is not allowed")
+	for {
+		var extra yaml.Node
+		if err := dec.Decode(&extra); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("yaml parse: %w", err)
+		}
+		if !isEmptyYAMLDocument(&extra) {
+			return nil, fmt.Errorf("yaml parse: multi-document YAML is not allowed")
+		}
 	}
 
 	// 第二步：校验嵌套深度
@@ -93,6 +101,22 @@ func safeParse(data []byte, opts SafeYAMLOptions) (*yaml.Node, error) {
 	}
 
 	return &node, nil
+}
+
+// isEmptyYAMLDocument 判断额外解码出的 YAML 文档是否为空（允许末尾单独 `---` 或仅含注释的尾分隔符）。
+func isEmptyYAMLDocument(n *yaml.Node) bool {
+	if n == nil || n.Kind == 0 {
+		return true
+	}
+	if n.Kind == yaml.DocumentNode {
+		if len(n.Content) == 0 {
+			return true
+		}
+		if len(n.Content) == 1 && n.Content[0].Kind == yaml.ScalarNode && n.Content[0].Tag == "!!null" && n.Content[0].Value == "" {
+			return true
+		}
+	}
+	return false
 }
 
 var allowedYAMLTags = map[string]bool{

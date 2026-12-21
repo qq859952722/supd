@@ -19,7 +19,8 @@ type ExtensionMeta struct {
 	InheritServiceEnv *bool    `yaml:"inherit_service_env" json:"inherit_service_env,omitempty"`
 	System            string   `yaml:"system" json:"system,omitempty"`
 	Mounts            []string `yaml:"mounts" json:"mounts,omitempty"`
-	TimeoutSeconds    int      `yaml:"timeout_seconds" json:"timeout_seconds"`
+	TimeoutSeconds    int      `yaml:"timeout_seconds,omitempty" json:"timeout_seconds"`
+	TimeoutOmitted    bool     `yaml:"-" json:"-"` // LoadExtension 标记 meta.yaml 是否省略了 timeout_seconds，供运行期应用全局 extension_default_timeout_seconds（K-04-1）
 	RunAs          string   `yaml:"run_as" json:"run_as,omitempty"`
 	RunAsUID       int      `yaml:"run_as_uid" json:"run_as_uid,omitempty"`       // UID 模式：直接指定 uid（与 run_as 互斥）
 	RunAsGID       int      `yaml:"run_as_gid" json:"run_as_gid,omitempty"`       // UID 模式：直接指定 gid（0 表示 = run_as_uid）
@@ -139,6 +140,7 @@ func LoadExtension(path string) (*ExtensionMeta, error) {
 		return nil, fmt.Errorf("parse extension meta %s: %w", path, err)
 	}
 
+	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
 	SetExtensionDefaults(meta)
 	if err := ValidateExtension(meta); err != nil {
 		return nil, err

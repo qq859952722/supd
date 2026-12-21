@@ -159,6 +159,9 @@ func pathContainsComponent(dir, name string) bool {
 // classifyServiceChange 对比 ServiceConfig 各字段变更，按分类表归类
 // REQ-F-027: 需求规格说明书2.4.3节 service.yaml 分类表
 func classifyServiceChange(filePath string, old, new_ *config.ServiceConfig) []ClassifiedChange {
+	if old == nil || new_ == nil {
+		return nil
+	}
 	var changes []ClassifiedChange
 
 	// command/user/group/workdir → NeedRestart

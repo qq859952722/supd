@@ -533,3 +533,32 @@ func TestWatcher_DisableThenStop(t *testing.T) {
 	// Stop 在 disable 之后调用，不应 panic（done 与 disableCh 是独立通道）
 	w.Stop()
 }
+
+// TestWatcher_SymlinkBaseDirAndTransientVanishedDir 验证 A-08-1（符号链接根路径新建子目录）
+// 与 A-08-4（包装的 ENOENT 不可永久禁用 watcher）。
+func TestWatcher_SymlinkBaseDirAndTransientVanishedDir(t *testing.T) {
+	realDir := t.TempDir()
+	linkParent := t.TempDir()
+	linkDir := filepath.Join(linkParent, "link-workdir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink failed: %v", err)
+	}
+	w, err := NewWatcher(linkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+
+	realSvcDir := filepath.Join(realDir, "services", "demo")
+	if !w.shouldWatchDir(realSvcDir) {
+		t.Fatalf("shouldWatchDir(%q) = false for symlinked baseDir %q", realSvcDir, linkDir)
+	}
+
+	// handleNewDir 对不存在目录（被瞬时删除）不应禁用 watcher
+	w.handleNewDir(filepath.Join(realDir, "services", "vanished"))
+	select {
+	case <-w.disableCh:
+		t.Fatal("transient vanished dir must not disable watcher")
+	default:
+	}
+}

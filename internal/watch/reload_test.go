@@ -274,6 +274,41 @@ func TestClassifyExtensionChange_NilMeta_R06Regression(t *testing.T) {
 	}
 }
 
+// TestClassifyServiceChange_NilConfig_NoPanic 验证 v0.3.3 回归修复：
+// 服务 service.yaml 解析失败（Config == nil）时 ClassifyChange 与 Reload 均不可 panic。
+func TestClassifyServiceChange_NilConfig_NoPanic(t *testing.T) {
+	var nilCfg *config.ServiceConfig
+	validCfg := &config.ServiceConfig{
+		Name:    "svc",
+		Command: config.CommandArgs{"/bin/true"},
+	}
+
+	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", nilCfg, validCfg); got != nil {
+		t.Fatalf("expected nil for nil->valid service config, got %v", got)
+	}
+	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", validCfg, nilCfg); got != nil {
+		t.Fatalf("expected nil for valid->nil service config, got %v", got)
+	}
+	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", nilCfg, nilCfg); got != nil {
+		t.Fatalf("expected nil for nil->nil service config, got %v", got)
+	}
+
+	oldDisc := &DiscoveryResult{
+		Services: map[string]*ServiceEntry{
+			"bad": {Name: "bad", ConfigPath: "/etc/supd/services/bad/service.yaml", Config: nil, ParseError: "bad yaml"},
+		},
+	}
+	newDisc := &DiscoveryResult{
+		Services: map[string]*ServiceEntry{
+			"bad": {Name: "bad", ConfigPath: "/etc/supd/services/bad/service.yaml", Config: validCfg},
+		},
+	}
+	rm := NewReloadManager(nil)
+	_ = rm.Reload(oldDisc, newDisc)
+	_ = rm.Reload(newDisc, oldDisc)
+	_ = rm.Reload(oldDisc, oldDisc)
+}
+
 // REQ-F-027: ClassifyChange 对 config.yaml 各字段正确分类
 
 func TestClassifyConfigChange_HTTPListen(t *testing.T) {
