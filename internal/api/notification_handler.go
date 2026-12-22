@@ -18,8 +18,8 @@ import (
 
 // changes 相关常量。
 const (
-	// changesWaitMax wait 参数上限（秒）。
-	changesWaitMax = 30
+	// changesWaitMax wait 参数上限（秒，对齐规格 §2.6.4 最大 60s）。
+	changesWaitMax = 60
 	// changesDefaultWait wait 默认值（秒）。
 	changesDefaultWait = 30
 	// topicsDetailDefaultLimit 详情分页默认条数。

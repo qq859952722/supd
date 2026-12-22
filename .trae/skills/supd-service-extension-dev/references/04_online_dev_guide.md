@@ -241,8 +241,8 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | 健康检查（返回 `{"status":"ok"}`） |
-| POST | `/api/auth/verify` | 认证令牌校验 |
+| GET | `/api/health`（兼容 `/api/health/`） | 健康检查（返回 `{"status":"ok"}`） |
+| POST | `/api/auth/verify`（兼容 `/api/auth/verify/`） | 认证令牌校验 |
 
 ### 4.2 文件操作 API（`/api/files`）
 

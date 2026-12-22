@@ -93,6 +93,7 @@ func (g *OrphanGuard) enforcePolicies(ctx context.Context, cfg config.OrphanGuar
 					action: "resource_fuse",
 					reason: fmt.Sprintf("容器孤儿总数超过上限 %d", cfg.MaxOrphanCount),
 				})
+				planned[t.PID] = true
 			}
 		}
 	}
@@ -204,7 +205,7 @@ func (g *OrphanGuard) ShutdownSweep(ctx context.Context) KillResult {
 	g.mu.Lock()
 	active := g.active
 	g.mu.Unlock()
-	if !active {
+	if !active || ctx.Err() != nil {
 		return KillResult{}
 	}
 	// A-14-3 修复：关机收尾清扫遵守忽略豁免策略，不强杀已豁免（orphan_policy: ignore / 白名单 / 临时忽略）的进程树
@@ -212,8 +213,18 @@ func (g *OrphanGuard) ShutdownSweep(ctx context.Context) KillResult {
 	if len(trees) == 0 {
 		return KillResult{}
 	}
-	slog.Info("关机收尾：正在清扫容器残留孤儿进程", "count", len(trees))
-	return g.executeBatchKill(trees, false, 2*time.Second, "shutdown_sweep", "supd 关机收尾全量清扫")
+	graceTimeout := 2 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return KillResult{}
+		}
+		if rem < graceTimeout {
+			graceTimeout = rem
+		}
+	}
+	slog.Info("关机收尾：正在清扫容器残留孤儿进程", "count", len(trees), "grace_timeout", graceTimeout)
+	return g.executeBatchKillCtx(ctx, trees, false, graceTimeout, "shutdown_sweep", "supd 关机收尾全量清扫")
 }
 
 func (g *OrphanGuard) findImmediateOrphans(match func(OrphanProcessTree) bool) []OrphanProcessTree {
@@ -499,9 +510,16 @@ func (g *OrphanGuard) UnignoreOrphan(pid int, startTicks int64, command string) 
 }
 
 func (g *OrphanGuard) executeBatchKill(trees []OrphanProcessTree, force bool, timeout time.Duration, action, reason string) KillResult {
+	return g.executeBatchKillCtx(context.Background(), trees, force, timeout, action, reason)
+}
+
+func (g *OrphanGuard) executeBatchKillCtx(ctx context.Context, trees []OrphanProcessTree, force bool, timeout time.Duration, action, reason string) KillResult {
 	res := KillResult{Requested: len(trees)}
 	for _, t := range trees {
-		if err := g.killSingleOrphanTree(t, force, timeout); err != nil {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := g.killSingleOrphanTreeCtx(ctx, t, force, timeout); err != nil {
 			res.Skipped++
 			res.Errors = append(res.Errors, fmt.Sprintf("PID %d: %v", t.PID, err))
 			g.recordAudit(OrphanAuditEntry{
@@ -538,6 +556,10 @@ func (g *OrphanGuard) executeBatchKill(trees []OrphanProcessTree, force bool, ti
 
 // killSingleOrphanTree 防 PID 复用与防 fork 逃逸的安全查杀实现。
 func (g *OrphanGuard) killSingleOrphanTree(tree OrphanProcessTree, force bool, graceTimeout time.Duration) error {
+	return g.killSingleOrphanTreeCtx(context.Background(), tree, force, graceTimeout)
+}
+
+func (g *OrphanGuard) killSingleOrphanTreeCtx(ctx context.Context, tree OrphanProcessTree, force bool, graceTimeout time.Duration) error {
 	if tree.PID <= 1 || tree.PID == g.supdPID {
 		return fmt.Errorf("refuse to signal protected pid %d", tree.PID)
 	}
@@ -573,6 +595,8 @@ func (g *OrphanGuard) killSingleOrphanTree(tree OrphanProcessTree, force bool, g
 			}
 		}
 		deadline := time.Now().Add(graceTimeout)
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
 		for time.Now().Before(deadline) {
 			allDead := true
 			for _, tk := range targets {
@@ -584,7 +608,11 @@ func (g *OrphanGuard) killSingleOrphanTree(tree OrphanProcessTree, force bool, g
 			if allDead {
 				return nil
 			}
-			time.Sleep(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
 		}
 	}
 

@@ -159,6 +159,32 @@ func (v *PathValidator) IsReadOnly(absPath string) bool {
 	return v.tierOf(absPath) == tierReadOnly
 }
 
+// IsTopLevelDir 检查已解析路径是否为工作区根目录或顶层分类目录本身（如 services/extensions/env/assets）。
+func (v *PathValidator) IsTopLevelDir(absPath string) bool {
+	absPath = filepath.Clean(absPath)
+	if !pathWithin(v.baseDir, absPath) {
+		return false
+	}
+	rel, err := filepath.Rel(v.baseDir, absPath)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) != 1 {
+		return false
+	}
+	if _, ok := readWriteSubdirs[parts[0]]; ok {
+		return true
+	}
+	if _, ok := readOnlySubdirs[parts[0]]; ok {
+		return true
+	}
+	return false
+}
+
 // ValidateWritePath 校验写路径。
 func (v *PathValidator) ValidateWritePath(requestedPath string) (string, error) {
 	absPath, err := v.Validate(requestedPath)

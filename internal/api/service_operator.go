@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -37,7 +38,7 @@ type CoreServiceOperator struct {
 	// 服务日志器（API启动的服务进程日志捕获）
 	loggers   map[string]*logging.ServiceLogger
 	loggersMu sync.Mutex
-	// notifySink 服务 stdout ::notify:: 接收点（节点 08：API 启动的服务通知入落库路由）。
+	// notifySink 服务 stdout ::notify:: 接收点（API 启动的服务通知入落库路由）。
 	notifySink notification.NotifySink
 	// stateMachinesMu 保护 StateMachines/RestartEngines map 的并发访问；若注入 SharedMu 则优先使用共享锁（EX-2 修复）
 	stateMachinesMu sync.RWMutex
@@ -51,13 +52,14 @@ type CoreServiceOperator struct {
 	cancelFuncsMu         sync.Mutex
 	LifecycleLocks        *core.LifecycleLocks
 	DependencyCoordinator *core.DependencyCoordinator
-	OnAfterServiceStop    func(serviceName string)
-	OnServiceCrashRestart func(serviceName string)
-	ReloadManager         *watch.ReloadManager
+	OnAfterServiceStop      func(serviceName string)
+	OnServiceCrashRestart   func(serviceName string)
+	OnUpdateExternalLoggers func(*watch.DiscoveryResult) // NEW-02：同步更新 Bootstrap 启动的 autostart 服务日志器
+	ReloadManager           *watch.ReloadManager
 }
 
-// SetNotifySink 注入服务 stdout ::notify:: 接收点（节点 08）。在服务启动/重启创建
-// 日志器时应用到每个服务日志器；nil 时服务通知不落库（行为同节点 03 测试 Sink）。
+// SetNotifySink 注入服务 stdout ::notify:: 接收点。在服务启动/重启创建
+// 日志器时应用到每个服务日志器；nil 时服务通知不落库。
 func (o *CoreServiceOperator) SetNotifySink(sink notification.NotifySink) {
 	o.notifySink = sink
 }
@@ -187,6 +189,19 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 		o.smMu().RUnlock()
 		return fmt.Errorf("service %s not found", name)
 	}
+	if svcEntry == nil || svcEntry.Config == nil {
+		o.smMu().RUnlock()
+		msg := fmt.Sprintf("service %s configuration is invalid", name)
+		if svcEntry != nil && svcEntry.ParseError != "" {
+			parseErr := svcEntry.ParseError
+			if o.BaseDir != "" {
+				parseErr = strings.ReplaceAll(parseErr, strings.TrimSuffix(o.BaseDir, "/")+"/", "")
+				parseErr = strings.ReplaceAll(parseErr, o.BaseDir, "<workdir>")
+			}
+			msg = fmt.Sprintf("service %s configuration is invalid: %s", name, parseErr)
+		}
+		return errors.NewServiceError(errors.ErrServiceConfigInvalid, msg)
+	}
 
 	sm, ok := o.StateMachines[name]
 	o.smMu().RUnlock()
@@ -284,34 +299,30 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	o.ProcessMgr.Register(name, proc)
 
 	// REQ-F-010: 创建并启动服务日志器，捕获进程 stdout/stderr
-	// K-01-3 修复：尊重 service.yaml logging.enabled: false（禁用落盘日志时仅排水管道）
+	// K-01-3 / K-04-2 修复：始终尽量挂载可热切换的 ServiceLogger，logging.enabled: false 时仅排水解析 notify 不落盘
 	logEnabled := svcConfig.Logging == nil || svcConfig.Logging.Enabled == nil || *svcConfig.Logging.Enabled
-	if !logEnabled {
+	logBaseDir := filepath.Join(o.LogDir, "services")
+	maxSizeMB, maxFiles := 0, 0
+	if lcfg := svcConfig.Logging; lcfg != nil {
+		maxSizeMB, maxFiles = lcfg.MaxSizeMB, lcfg.MaxFiles
+	}
+	svcLogger, loggerErr := logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
+	if loggerErr != nil {
+		slog.Error("create service logger failed", "service", name, "error", loggerErr)
 		core.DrainProcessPipes(proc)
 	} else {
-		logBaseDir := filepath.Join(o.LogDir, "services")
-		maxSizeMB, maxFiles := 0, 0
-		if cfg := svcConfig.Logging; cfg != nil {
-			maxSizeMB, maxFiles = cfg.MaxSizeMB, cfg.MaxFiles
+		svcLogger.SetNotifySink(o.notifySink)
+		svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
+		o.loggersMu.Lock()
+		// 关闭旧 logger（重启场景）
+		if old, ok := o.loggers[name]; ok {
+			old.Close()
 		}
-		svcLogger, loggerErr := logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
-		if loggerErr != nil {
-			slog.Error("create service logger failed", "service", name, "error", loggerErr)
-			core.DrainProcessPipes(proc)
-		} else {
-			svcLogger.SetNotifySink(o.notifySink)
-			svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
-			o.loggersMu.Lock()
-			// 关闭旧 logger（重启场景）
-			if old, ok := o.loggers[name]; ok {
-				old.Close()
-			}
-			if o.loggers == nil {
-				o.loggers = make(map[string]*logging.ServiceLogger)
-			}
-			o.loggers[name] = svcLogger
-			o.loggersMu.Unlock()
+		if o.loggers == nil {
+			o.loggers = make(map[string]*logging.ServiceLogger)
 		}
+		o.loggers[name] = svcLogger
+		o.loggersMu.Unlock()
 	}
 
 	engine := core.BuildRestartEngine(cfg, svcConfig)
@@ -603,19 +614,54 @@ func reapProcessBounded(p *core.Process, timeout time.Duration) {
 	}
 }
 
+// UpdateServiceLoggers 热重载时原地更新运行中服务的日志开关与轮转参数（K-04-2，零中断不关闭管道）。
+func (o *CoreServiceOperator) UpdateServiceLoggers(discovery *watch.DiscoveryResult) {
+	if o == nil || discovery == nil {
+		return
+	}
+	o.loggersMu.Lock()
+	loggers := make(map[string]*logging.ServiceLogger, len(o.loggers))
+	for name, l := range o.loggers {
+		loggers[name] = l
+	}
+	o.loggersMu.Unlock()
+
+	for name, logger := range loggers {
+		if logger == nil {
+			continue
+		}
+		svcEntry, ok := discovery.Services[name]
+		if !ok || svcEntry == nil || svcEntry.Config == nil {
+			continue
+		}
+		logEnabled := svcEntry.Config.Logging == nil || svcEntry.Config.Logging.Enabled == nil || *svcEntry.Config.Logging.Enabled
+		maxSizeMB, maxFiles := 0, 0
+		if lcfg := svcEntry.Config.Logging; lcfg != nil {
+			maxSizeMB, maxFiles = lcfg.MaxSizeMB, lcfg.MaxFiles
+		}
+		logger.SetEnabled(logEnabled)
+		logger.SetRotation(maxSizeMB, maxFiles)
+	}
+	if o.OnUpdateExternalLoggers != nil {
+		o.OnUpdateExternalLoggers(discovery)
+	}
+}
+
 // rebuildLogger 关闭旧日志器，创建并启动新日志器
 // M-04-001 修复：从 superviseService 中提取为独立方法
 func (o *CoreServiceOperator) rebuildLogger(name string, newProc *core.Process, maxSizeMB, maxFiles int) {
 	logBaseDir := filepath.Join(o.LogDir, "services")
 	o.loggersMu.Lock()
 	defer o.loggersMu.Unlock()
+	logEnabled := true
 	if oldLogger, ok := o.loggers[name]; ok && oldLogger != nil {
+		logEnabled = oldLogger.IsEnabled()
 		if closeErr := oldLogger.Close(); closeErr != nil {
 			slog.Warn("close old service logger failed on restart",
 				"service", name, "error", closeErr)
 		}
 	}
-	newLogger, loggerErr := logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
+	newLogger, loggerErr := logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
 	if loggerErr != nil {
 		slog.Error("create service logger failed on restart", "service", name, "error", loggerErr)
 		core.DrainProcessPipes(newProc)
@@ -762,16 +808,25 @@ func (o *CoreServiceOperator) writeServiceLog(name string, level, message string
 	}
 	o.loggersMu.Unlock()
 
-	// 没有 ServiceLogger 实例，直接写入日志文件
-	// N-G-01 修复：使用默认轮转参数（writeServiceLog 无 svcConfig 上下文）
+	// 没有 ServiceLogger 实例时，仍须尊重服务的 logging.enabled 策略（避免启动失败创建多余文件）
+	enabled := true
+	_, discSnap := o.snapshotConfigAndDiscovery()
+	if discSnap != nil {
+		if svcEntry, exists := discSnap.Services[name]; exists && svcEntry.Config != nil && svcEntry.Config.Logging != nil && svcEntry.Config.Logging.Enabled != nil {
+			enabled = *svcEntry.Config.Logging.Enabled
+		}
+	}
+	if !enabled {
+		return
+	}
 	logBaseDir := filepath.Join(o.LogDir, "services")
-	logger, err := logging.NewServiceLogger(name, logBaseDir, 0, 0)
+	logger, err := logging.NewServiceLoggerWithEnabled(name, logBaseDir, 0, 0, true)
 	if err != nil {
 		slog.Error("create service logger for error message failed", "service", name, "error", err)
 		return
 	}
 	logger.WriteLine(level, message)
-	// C-01-001 修复：fallback 路径也记录 Close 错误
+	// fallback 路径也记录 Close 错误
 	if err := logger.Close(); err != nil {
 		slog.Error("close fallback service logger failed", "service", name, "error", err)
 	}

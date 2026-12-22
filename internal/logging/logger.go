@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/supdorg/supd/internal/notification"
@@ -19,15 +20,22 @@ import (
 // N-G-01 修复：接入 RotatingLogWriter，使 logging.max_size_mb / max_files 配置生效
 type ServiceLogger struct {
 	name         string
-	baseDir      string             // e.g. /var/log/supd/services/<svc>/
-	writer       *RotatingLogWriter // 接入轮转，替代裸 LogWriter
+	baseDir      string // e.g. /var/log/supd/services/<svc>/
+	currentPath  string
+	maxSizeMB    int
+	maxFiles     int
+	writerMu     sync.RWMutex
+	writer       *RotatingLogWriter // 接入轮转，替代裸 LogWriter（enabled=false 启动时懒创建）
+	closed       bool
+	lastOpenWarn time.Time
 	done         chan struct{}
 	wg           sync.WaitGroup
 	pipeMu       sync.Mutex
 	stdoutCloser io.Closer
 	stderrCloser io.Closer
+	enabled      atomic.Bool // K-04-2：支持运行期无重启热切换 logging.enabled
 
-	// notifySink 通知接收点（预留接线点，由节点 08 替换为真实路由；本节点为测试 Sink）。
+	// notifySink 通知接收点（未注入时通知不落库）。
 	notifySink notification.NotifySink
 }
 
@@ -40,29 +48,111 @@ func (l *ServiceLogger) SetNotifySink(sink notification.NotifySink) {
 	l.notifySink = sink
 }
 
-// NewServiceLogger 创建服务日志器
+// SetEnabled 并发安全切换是否落盘写入日志（K-04-2 热重载立即生效，不关闭管道）。
+func (l *ServiceLogger) SetEnabled(enabled bool) {
+	l.enabled.Store(enabled)
+}
+
+// IsEnabled 返回当前是否启用落盘日志写入。
+func (l *ServiceLogger) IsEnabled() bool {
+	return l.enabled.Load()
+}
+
+// SetRotation 并发安全更新服务日志轮转参数（K-04-2 热重载立即生效）。
+func (l *ServiceLogger) SetRotation(maxSizeMB, maxFiles int) {
+	l.writerMu.Lock()
+	if maxSizeMB > 0 {
+		l.maxSizeMB = maxSizeMB
+	}
+	if maxFiles > 0 {
+		l.maxFiles = maxFiles
+	}
+	w := l.writer
+	l.writerMu.Unlock()
+	if w != nil {
+		w.SetRotation(maxSizeMB, maxFiles)
+	}
+}
+
+// NewServiceLogger 创建默认启用的服务日志器（立即创建日志目录与 current 文件）。
 // baseDir 为日志根目录（如 /var/log/supd/services/），name 为服务名
 // 日志文件路径为 baseDir/name/current
 // maxSizeMB/maxFiles 来自 service.yaml 的 logging 配置，0 时使用默认值 10/5
 func NewServiceLogger(name string, baseDir string, maxSizeMB, maxFiles int) (*ServiceLogger, error) {
+	return NewServiceLoggerWithEnabled(name, baseDir, maxSizeMB, maxFiles, true)
+}
+
+// NewServiceLoggerWithEnabled 创建服务日志器。
+// enabled=false 时（OBS-01）：不创建目录、0 字节 current 文件及后台 flushLoop 协程，
+// 仅保留管道排水与 ::notify:: 解析能力；待运行期 SetEnabled(true) 且首次写入时再按最新轮转参数懒创建。
+func NewServiceLoggerWithEnabled(name string, baseDir string, maxSizeMB, maxFiles int, enabled bool) (*ServiceLogger, error) {
 	dir := filepath.Join(baseDir, name)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, err
-	}
-
 	currentPath := filepath.Join(dir, "current")
-	// N-G-01 修复：使用 RotatingLogWriter 替代裸 LogWriter，使日志轮转生效
-	rotator, err := NewRotatingLogWriter(currentPath, maxSizeMB, maxFiles)
-	if err != nil {
-		return nil, err
+
+	var rotator *RotatingLogWriter
+	if enabled {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, err
+		}
+		// N-G-01 修复：使用 RotatingLogWriter 替代裸 LogWriter，使日志轮转生效
+		var err error
+		rotator, err = NewRotatingLogWriter(currentPath, maxSizeMB, maxFiles)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	return &ServiceLogger{
-		name:    name,
-		baseDir: dir,
-		writer:  rotator,
-		done:    make(chan struct{}),
-	}, nil
+	l := &ServiceLogger{
+		name:        name,
+		baseDir:     dir,
+		currentPath: currentPath,
+		maxSizeMB:   maxSizeMB,
+		maxFiles:    maxFiles,
+		writer:      rotator,
+		done:        make(chan struct{}),
+	}
+	l.enabled.Store(enabled)
+	return l, nil
+}
+
+// ensureWriter 在 enabled=true 时确保底层 RotatingLogWriter 已初始化（懒创建）。
+func (l *ServiceLogger) ensureWriter() *RotatingLogWriter {
+	l.writerMu.RLock()
+	if l.closed {
+		l.writerMu.RUnlock()
+		return nil
+	}
+	w := l.writer
+	l.writerMu.RUnlock()
+	if w != nil {
+		return w
+	}
+
+	l.writerMu.Lock()
+	defer l.writerMu.Unlock()
+	if l.closed || !l.enabled.Load() {
+		return nil
+	}
+	if l.writer != nil {
+		return l.writer
+	}
+	if err := os.MkdirAll(l.baseDir, 0755); err != nil {
+		if time.Since(l.lastOpenWarn) >= 30*time.Second {
+			l.lastOpenWarn = time.Now()
+			stderrWarn(fmt.Sprintf("service %s lazy log mkdir failed", l.name), err)
+		}
+		return nil
+	}
+	rotator, err := NewRotatingLogWriter(l.currentPath, l.maxSizeMB, l.maxFiles)
+	if err != nil {
+		if time.Since(l.lastOpenWarn) >= 30*time.Second {
+			l.lastOpenWarn = time.Now()
+			stderrWarn(fmt.Sprintf("service %s lazy log open failed", l.name), err)
+		}
+		return nil
+	}
+	l.writer = rotator
+	return rotator
 }
 
 // Start 启动logger goroutine，从pipe读取日志行写入文件
@@ -127,26 +217,38 @@ func (l *ServiceLogger) Close() error {
 	if ec != nil {
 		_ = ec.Close()
 	}
-	return l.writer.Close()
+	l.writerMu.Lock()
+	l.closed = true
+	w := l.writer
+	l.writer = nil
+	l.writerMu.Unlock()
+	if w != nil {
+		return w.Close()
+	}
+	return nil
 }
 
 // WriteLine 向服务日志写入自定义行（如启动失败原因）
 // 内容会自动添加时间戳和级别前缀
 func (l *ServiceLogger) WriteLine(level, message string) {
-	if l.writer == nil {
+	if !l.enabled.Load() {
+		return
+	}
+	w := l.ensureWriter()
+	if w == nil {
 		return
 	}
 	timestamp := time.Now().Format(time.RFC3339Nano)
 	line := fmt.Sprintf("[%s] [%s] %s\n", timestamp, level, message)
 	// C-01-001 修复：WriteLine 是辅助函数，写入失败仅记录到 stderr fallback
-	if _, err := l.writer.Write([]byte(line)); err != nil {
+	if _, err := w.Write([]byte(line)); err != nil {
 		stderrWarn("service log WriteLine failed (ignored)", err)
 	}
 }
 
-// LogPath 返回日志文件路径
+// LogPath 返回日志文件路径（供诊断与测试读取）
 func (l *ServiceLogger) LogPath() string {
-	return l.writer.Path()
+	return l.currentPath
 }
 
 // readStdout 从 stdout pipe 读取日志行写入文件，并解析 ::notify:: 协议。
@@ -191,14 +293,21 @@ func (l *ServiceLogger) readStderr(r io.Reader) {
 // （exec.Cmd 在 Wait/进程退出时会关闭 StdoutPipe/StderrPipe 读端，正在排水的
 // Reader 可能读到 os.ErrClosed/io.ErrClosedPipe）。此类错误按正常 EOF 处理，不告警。
 func isBenignPipeErr(err error) bool {
-	return errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrInvalid)
+	return errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrInvalid) || errors.Is(err, io.ErrClosedPipe)
 }
 
 // writeLogLine 格式化并写入一条日志行（写入失败仅记录到 stderr fallback，不中断读取）。
 func (l *ServiceLogger) writeLogLine(line string) {
+	if !l.enabled.Load() {
+		return
+	}
+	w := l.ensureWriter()
+	if w == nil {
+		return
+	}
 	formatted := formatLine(line)
 	// C-01-001 修复：写入失败仅记录到 stderr fallback，不中断读取循环
-	if _, err := l.writer.Write([]byte(formatted + "\n")); err != nil {
+	if _, err := w.Write([]byte(formatted + "\n")); err != nil {
 		stderrWarn("service log readPipe write failed (ignored)", err)
 	}
 }

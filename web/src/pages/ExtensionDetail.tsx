@@ -29,6 +29,7 @@ import {
   isSensitiveKey,
 } from '@/lib/env-yaml'
 import { useState, useMemo, useEffect } from 'react'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import {
   Play,
   ToggleLeft,
@@ -89,8 +90,12 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
   const queryClient = useQueryClient()
   const { runExtension } = useTaskToast()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  useEscapeKey(showDeleteDialog, () => setShowDeleteDialog(false))
   const [showEnvDrawer, setShowEnvDrawer] = useState(false)
   const [drawerAction, setDrawerAction] = useState<string | undefined>(undefined)
+  const [showDryRunDialog, setShowDryRunDialog] = useState(false)
+  const [dryRunTimeout, setDryRunTimeout] = useState('')
+  const isExtEnabled = String(ext.enabled) === 'true'
 
   // 检查是否有 env.yaml（env_path 非空即认为有环境变量）
   const hasEnv = !!ext.env_path
@@ -226,6 +231,8 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
                     <Button
                       variant={action.button_style ?? 'default'}
                       size="sm"
+                      disabled={!isExtEnabled}
+                      title={isExtEnabled ? undefined : '扩展已禁用，请先启用后再运行'}
                       onClick={() => runExtension({ extensionName: name, action: action.id, serviceName: service })}
                     >
                       <Play className="h-4 w-4" />
@@ -251,6 +258,8 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
                 <Button
                   variant="primary"
                   size="sm"
+                  disabled={!isExtEnabled}
+                  title={isExtEnabled ? undefined : '扩展已禁用，请先启用后再运行'}
                   onClick={() => runExtension({ extensionName: name, serviceName: service })}
                 >
                   <Play className="h-4 w-4" />
@@ -269,12 +278,13 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
                 )}
               </div>
             )}
-            {/* §2.2.16: 试运行模式 — 执行扩展但不产生实际副作用（用于测试） */}
+            {/* §2.2.16 / WP2-04 / WP2-05: 试运行模式 — 真实执行一次，不记入运行历史（支持可选自定义超时） */}
             <Button
               variant="default"
               size="sm"
-              onClick={() => runExtension({ extensionName: name, dryRun: true })}
-              title="试运行模式：执行但不产生实际副作用"
+              disabled={!isExtEnabled}
+              onClick={() => setShowDryRunDialog(true)}
+              title={isExtEnabled ? '试运行：真实执行一次，不记入运行历史（可设置超时）' : '扩展已禁用，请先启用后再试运行'}
             >
               <FlaskConical className="h-4 w-4" />
               {t.extension.dryRun}
@@ -300,9 +310,61 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
         </CardContent>
       </Card>
 
+      {/* 试运行配置弹窗（支持可选单次自定义超时，明确说明真实执行） */}
+      {showDryRunDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dry-run-dialog-title"
+          onKeyDown={(e) => { if (e.key === 'Escape') setShowDryRunDialog(false) }}
+        >
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setShowDryRunDialog(false)} />
+          <div className="relative z-10 w-full max-w-sm rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-md">
+            <h3 id="dry-run-dialog-title" className="text-base font-semibold text-[var(--color-text-primary)]">{t.extension.dryRun}</h3>
+            <p className="mt-2 text-sm text-[var(--color-text-secondary)]">
+              试运行将<span className="font-semibold text-[var(--color-text-primary)]">真实执行一次</span>，仅不记入运行历史且不持久化日志。
+            </p>
+            <div className="mt-4">
+              <label className="block text-xs text-[var(--color-text-secondary)] mb-1">自定义超时（秒，可选，留空沿用扩展配置）</label>
+              <Input
+                type="number"
+                min={1}
+                placeholder="例如：30"
+                value={dryRunTimeout}
+                onChange={(e) => setDryRunTimeout(e.target.value)}
+              />
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <Button variant="default" size="sm" onClick={() => setShowDryRunDialog(false)}>取消</Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  const parsed = dryRunTimeout.trim() ? Number(dryRunTimeout.trim()) : undefined
+                  if (parsed !== undefined && (!Number.isInteger(parsed) || parsed <= 0)) {
+                    toast.error('自定义超时必须为正整数秒')
+                    return
+                  }
+                  runExtension({ extensionName: name, serviceName: service, dryRun: true, timeoutSeconds: parsed })
+                  setShowDryRunDialog(false)
+                }}
+              >
+                开始试运行
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 删除确认弹窗 — REQ-2.9.12 危险操作点击遮罩不关闭 */}
       {showDeleteDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.extension.delete}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
           <div className="relative z-10 w-full max-w-sm rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-md">
             <h3 className="text-base font-semibold text-[var(--color-text-primary)]">{t.extension.delete}</h3>

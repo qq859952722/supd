@@ -1,4 +1,4 @@
-// 节点 09-3：全局通知 changes 长轮询一致性通道。
+// 全局通知 changes 长轮询一致性通道。
 // 铃铛挂载时启动；新 seq / epoch 不符时 invalidate 共享 queryKey ['notification-topics']，
 // 通知中心列表随之刷新——通知中心不另建轮询通道。
 // 页面不可见暂停、恢复继续；429/网络错误静默指数退避（1s/2s/4s…上限30s），

@@ -711,7 +711,7 @@ func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("service import triggered reload with scan errors", "name", name, "errors", errCount)
 		}
 		if svc, ok := newDiscovery.Services[name]; ok && svc.Config != nil && svc.Config.System != "" {
-			if _, sysExists := newDiscovery.Systems[svc.Config.System]; !sysExists {
+			if _, sysExists := newDiscovery.SystemsSnapshot()[svc.Config.System]; !sysExists {
 				resp["warnings"] = []string{
 					fmt.Sprintf("虚拟系统 %q 在当前工作区不存在，请通过 supd sys import 导入或在服务配置中改绑", svc.Config.System),
 				}

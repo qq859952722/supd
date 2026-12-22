@@ -25,10 +25,11 @@ type ShutdownCoordinator struct {
 	// supd_lifecycle:pre_shutdown — supd 退出第1步触发
 	runPreShutdown func(ctx context.Context) error
 	// service_lifecycle:pre_stop — 服务停止前触发，返回 runPreStop 闭包
-	preStopHook          func(serviceName string, servicePID int) func() error
+	preStopHook          func(serviceName string, servicePID int) func(context.Context) error
 	markDraining         func()
 	stopCron             func(context.Context)
 	waitExtensions       func(time.Duration) int
+	killExtensions       func() int
 	stopHTTP             func(context.Context) error
 	stopWatcher          func()
 	sweepOrphans         func(context.Context)
@@ -58,9 +59,9 @@ func (sc *ShutdownCoordinator) SetPreShutdownHook(hook func(ctx context.Context)
 	sc.runPreShutdown = hook
 }
 
-// SetPreStopHook 设置 service_lifecycle:pre_stop 回调
+// SetPreStopHook 设置 service_lifecycle:pre_stop 回调（接收总超时 ctx，WP1-EX-03）。
 // REQ-D-004, 2.1.4: 服务停止前触发
-func (sc *ShutdownCoordinator) SetPreStopHook(hook func(serviceName string, servicePID int) func() error) {
+func (sc *ShutdownCoordinator) SetPreStopHook(hook func(serviceName string, servicePID int) func(context.Context) error) {
 	sc.preStopHook = hook
 }
 
@@ -74,6 +75,11 @@ func (sc *ShutdownCoordinator) SetCronStopper(stop func(context.Context)) {
 
 func (sc *ShutdownCoordinator) SetExtensionWaiter(wait func(time.Duration) int) {
 	sc.waitExtensions = wait
+}
+
+// SetExtensionKiller 注入关机超时后同步强杀剩余扩展进程组的回调（WP1-EX-02）。
+func (sc *ShutdownCoordinator) SetExtensionKiller(kill func() int) {
+	sc.killExtensions = kill
 }
 
 func (sc *ShutdownCoordinator) SetHTTPStopper(stop func(context.Context) error) {
@@ -200,6 +206,15 @@ func (sc *ShutdownCoordinator) executeShutdown(ctx context.Context) error {
 		if timeout > 0 {
 			if still := sc.waitExtensions(timeout); still > 0 {
 				slog.Warn("shutdown: extension tasks still running", "count", still)
+				if sc.killExtensions != nil {
+					if killed := sc.killExtensions(); killed > 0 {
+						slog.Warn("shutdown: force killed remaining extensions", "count", killed)
+					}
+				}
+			}
+		} else if sc.killExtensions != nil {
+			if killed := sc.killExtensions(); killed > 0 {
+				slog.Warn("shutdown: force killed remaining extensions", "count", killed)
 			}
 		}
 	}
@@ -411,13 +426,13 @@ func (sc *ShutdownCoordinator) stopSingleService(ctx context.Context, name strin
 		cfg = DefaultStopConfig()
 	}
 
-	// REQ-F-032: 调用StopService执行完整停止流程（含pre_stop扩展）
+	// REQ-F-032: 调用StopServiceWithPreStopCtx执行完整停止流程（含pre_stop扩展，传播总超时 ctx）
 	// REQ-D-004: service_lifecycle:pre_stop — 服务停止前触发
-	var runPreStop func() error
+	var runPreStop func(context.Context) error
 	if sc.preStopHook != nil {
 		runPreStop = sc.preStopHook(name, proc.PID())
 	}
-	_, err := StopService(ctx, proc, cfg, runPreStop)
+	_, err := StopServiceWithPreStopCtx(ctx, proc, cfg, runPreStop)
 
 	// 从ProcessManager注销
 	sc.processManager.Unregister(name)
@@ -439,6 +454,11 @@ func (sc *ShutdownCoordinator) forceKillAll() {
 			slog.Warn("shutdown: force kill failed", "service", name, "error", err)
 		}
 		sc.processManager.Unregister(name)
+	}
+	if sc.killExtensions != nil {
+		if killed := sc.killExtensions(); killed > 0 {
+			slog.Warn("shutdown: force killed remaining extensions on grace timeout", "count", killed)
+		}
 	}
 }
 

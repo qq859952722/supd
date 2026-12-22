@@ -57,12 +57,19 @@ func (p *ConfigSettingsProvider) commitCandidateLocked(candidate *config.Config,
 		if err := config.ValidateConfig(candidate); err != nil {
 			return nil, svcerr.NewServiceError(svcerr.ErrInvalidRequest, fmt.Sprintf("invalid settings: %v", err))
 		}
+		// K-06-1：写入口对 orphan_guard.ignore_commands 执行严格校验（存量启动宽容、增量写入严管）
+		if err := config.ValidateOrphanIgnoreCommands(&candidate.Settings.OrphanGuard); err != nil {
+			return nil, svcerr.NewServiceError(svcerr.ErrInvalidRequest, fmt.Sprintf("invalid settings: %v", err))
+		}
 	}
 	if err := p.writeConfigFileLocked(candidate); err != nil {
 		return nil, err
 	}
-	// 先原子落盘成功再替换不可变 *config.Config 指针，杜绝内存与磁盘撕裂及跨锁原地写 Data Race（B-06-2/H07-01）
+	// 先原子落盘成功再替换不可变 *config.Config 指针与进程级扩展硬上限（K-04-3），杜绝失败提前污染
 	p.Config = candidate
+	if candidate != nil && candidate.Settings.ExtensionHardLimitSeconds > 0 {
+		config.SetExtensionHardLimit(candidate.Settings.ExtensionHardLimitSeconds)
+	}
 	return candidate, nil
 }
 

@@ -21,7 +21,7 @@ interface TaskNotification {
   action?: string
   serviceName?: string
   runId?: string
-  // dryRun: 试运行模式（不产生实际副作用），toast 标题前缀 [试运行]
+  // dryRun: 试运行模式（真实执行一次，不记入运行历史），toast 标题前缀 [试运行]
   dryRun?: boolean
   // pending: POST 进行中; running: POST 返回 state=running, 轮询中; done: 终态
   status: 'pending' | 'running' | 'done'
@@ -38,6 +38,7 @@ interface TaskToastContextValue {
     serviceName?: string
     dryRun?: boolean
     env?: Record<string, string>
+    timeoutSeconds?: number
   }) => void
 }
 
@@ -81,20 +82,21 @@ export function TaskToastProvider({ children }: { children: ReactNode }) {
   }, [removeNotification])
 
   const runExtension = useCallback(
-    (params: { extensionName: string; action?: string; serviceName?: string; dryRun?: boolean; env?: Record<string, string> }) => {
+    (params: { extensionName: string; action?: string; serviceName?: string; dryRun?: boolean; env?: Record<string, string>; timeoutSeconds?: number }) => {
       const id = `task-${++notificationIdCounter}`
-      const { extensionName, action, serviceName, dryRun, env } = params
+      const { extensionName, action, serviceName, dryRun, env, timeoutSeconds } = params
 
-      // §2.2.16: dry_run=true 查询参数表示试运行模式（不产生实际副作用）
+      // §2.2.16: dry_run=true 查询参数表示试运行模式（真实执行一次，不记入运行历史）
       const query = dryRun ? '?dry_run=true' : ''
       const url = serviceName
         ? `/api/services/${encodeURIComponent(serviceName)}/extensions/${encodeURIComponent(extensionName)}/run${query}`
         : `/api/extensions/${encodeURIComponent(extensionName)}/run${query}`
 
-      // 构造请求体：action + env（临时环境变量，仅本次运行）
+      // 构造请求体：action + env（临时环境变量）+ timeout_seconds（可选单次自定义超时，WP2-04）
       const body: Record<string, unknown> = {}
       if (action) body.action = action
       if (env && Object.keys(env).length > 0) body.env = env
+      if (timeoutSeconds && timeoutSeconds > 0) body.timeout_seconds = timeoutSeconds
       const runPromise = apiPost(url, body)
 
       setNotifications((prev) => [

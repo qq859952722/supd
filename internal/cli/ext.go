@@ -5,15 +5,17 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 )
 
 // REQ-F-039: ext 子命令组 — 扩展操作
 var (
-	extAction  string
-	extEnv     []string
-	extService string
+	extAction       string
+	extEnv          []string
+	extService      string
+	extOutputFormat = string(OutputTable)
 )
 
 var extCmd = &cobra.Command{
@@ -52,6 +54,8 @@ var extStatusCmd = &cobra.Command{
 
 func init() {
 	extCmd.PersistentFlags().StringVarP(&extService, "service", "s", "", "目标服务名（操作服务级扩展时指定）")
+	extListCmd.Flags().StringVarP(&extOutputFormat, "output", "o", string(OutputTable), "输出格式 (table|json)")
+	extShowCmd.Flags().StringVarP(&extOutputFormat, "output", "o", string(OutputTable), "输出格式 (table|json)")
 	extRunCmd.Flags().StringVar(&extAction, "action", "", "要运行的 action ID (必填)")
 	extRunCmd.Flags().StringArrayVar(&extEnv, "env", nil, "环境变量 KEY=value")
 
@@ -80,13 +84,46 @@ func runExtList(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("列出扩展失败: %w", err)
 	}
 
+	format, err := parseOutputFormat(extOutputFormat)
+	if err != nil {
+		return err
+	}
 	if len(result) == 0 {
+		if format == OutputJSON {
+			fmt.Println("[]")
+			return nil
+		}
 		infof("没有已配置的扩展")
 		return nil
 	}
 
-	data, _ := json.MarshalIndent(result, "", "  ")
-	fmt.Println(string(data))
+	if format == OutputJSON {
+		data, _ := json.MarshalIndent(result, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+	tw := tabwriter.NewWriter(outputWriter(cmd), 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSCOPE\tSTATE\tTRIGGER\tVERSION")
+	for _, item := range result {
+		name, _ := item["name"].(string)
+		svc, _ := item["service"].(string)
+		scope := "global"
+		if svc != "" {
+			scope = "service:" + svc
+		}
+		state, _ := item["display_state"].(string)
+		if state == "" {
+			if enabled, ok := item["enabled"].(bool); ok && !enabled {
+				state = "disabled"
+			} else {
+				state = "enabled"
+			}
+		}
+		trigger, _ := item["trigger_type"].(string)
+		version, _ := item["version"].(string)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", name, scope, state, trigger, version)
+	}
+	_ = tw.Flush()
 	return nil
 }
 
@@ -103,8 +140,29 @@ func runExtShow(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("查看扩展 %s 失败: %w", name, err)
 	}
 
-	data, _ := json.MarshalIndent(result, "", "  ")
-	fmt.Println(string(data))
+	format, err := parseOutputFormat(extOutputFormat)
+	if err != nil {
+		return err
+	}
+	if format == OutputJSON {
+		data, _ := json.MarshalIndent(result, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+	tw := tabwriter.NewWriter(outputWriter(cmd), 0, 0, 2, ' ', 0)
+	fmt.Fprintf(tw, "名称:\t%v\n", result["name"])
+	if svc, _ := result["service"].(string); svc != "" {
+		fmt.Fprintf(tw, "作用域:\tservice:%s\n", svc)
+	} else {
+		fmt.Fprintln(tw, "作用域:\tglobal")
+	}
+	fmt.Fprintf(tw, "版本:\t%v\n", result["version"])
+	fmt.Fprintf(tw, "状态:\t%v\n", result["display_state"])
+	fmt.Fprintf(tw, "触发:\t%v\n", result["trigger_type"])
+	if desc, _ := result["description"].(string); desc != "" {
+		fmt.Fprintf(tw, "描述:\t%s\n", desc)
+	}
+	_ = tw.Flush()
 	return nil
 }
 

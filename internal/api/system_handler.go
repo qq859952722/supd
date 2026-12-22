@@ -187,7 +187,13 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 // 导出完整诊断信息，帮助排查问题
 func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
 	info := DiagnosticInfo{
-		Timestamp: time.Now().Format(time.RFC3339),
+		Timestamp:    time.Now().Format(time.RFC3339),
+		Services:     []diagnosticService{},
+		Extensions:   []diagnosticExtension{},
+		RecentRuns:   []diagnosticRun{},
+		RecentEvents: []diagnosticEvent{},
+		CronJobs:     []diagnosticCron{},
+		Runtimes:     []diagnosticRuntime{},
 	}
 
 	// 1. 系统状态
@@ -294,6 +300,18 @@ func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
 	if s.settingsProvider != nil {
 		settings := s.settingsProvider.GetSettings()
 		if settings != nil {
+			localNets := settings.LocalNetworks
+			if localNets == nil {
+				localNets = []string{}
+			}
+			envFiles := s.settingsProvider.GetEnvFiles()
+			if envFiles == nil {
+				envFiles = []string{}
+			}
+			extDirs := s.settingsProvider.GetExtensionDirs()
+			if extDirs == nil {
+				extDirs = []string{}
+			}
 			info.Settings = &diagnosticSettings{
 				HTTPListen:                     settings.HTTPListen,
 				AuthMode:                       settings.AuthMode,
@@ -303,11 +321,11 @@ func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
 				ShutdownGraceSeconds:           settings.ShutdownGraceSeconds,
 				ExtensionDefaultTimeoutSeconds: settings.ExtensionDefaultTimeoutSeconds,
 				ExtensionHardLimitSeconds:      settings.ExtensionHardLimitSeconds,
-				LocalNetworks:                  settings.LocalNetworks,
+				LocalNetworks:                  localNets,
+				EnvFiles:                       envFiles,
+				ExtensionDirs:                  extDirs,
 			}
 		}
-		info.Settings.EnvFiles = s.settingsProvider.GetEnvFiles()
-		info.Settings.ExtensionDirs = s.settingsProvider.GetExtensionDirs()
 	}
 
 	// 8. 运行时

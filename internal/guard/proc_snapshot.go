@@ -245,12 +245,10 @@ func (e *ProcessSnapshotEngine) CollectServiceResources(snap *RawSnapshot, rootP
 		if rp == nil {
 			continue
 		}
-		detail := e.BuildProcDetail(rp, snap.TakenAt, snap.BootTime)
+		detail := e.buildProcDetail(rp, snap.TakenAt, snap.BootTime, false)
 		// G06-03 优化：单遍读取 /proc/<pid>/fd 同时统计 FD 数与已删未释放句柄，避免二次 ReadDir
 		fdCount, delBytes, delFiles := scanProcFDsAndDeletedOpenFiles(pid, 10<<20)
-		if fdCount > 0 {
-			detail.FDCount = fdCount
-		}
+		detail.FDCount = fdCount
 		res.Processes = append(res.Processes, detail)
 		res.CPUPercent += detail.CPUPercent
 		res.MemoryMB += detail.MemoryMB
@@ -290,6 +288,10 @@ func (e *ProcessSnapshotEngine) CollectServiceResources(snap *RawSnapshot, rootP
 
 // BuildProcDetail 为单个进程填充 CPU%、PSS/RSS、命令行、身份与 FD 数。
 func (e *ProcessSnapshotEngine) BuildProcDetail(rp *RawProc, now time.Time, bootTime int64) ProcDetail {
+	return e.buildProcDetail(rp, now, bootTime, true)
+}
+
+func (e *ProcessSnapshotEngine) buildProcDetail(rp *RawProc, now time.Time, bootTime int64, countFDs bool) ProcDetail {
 	key := ProcKey{PID: rp.PID, StartTimeTicks: rp.StartTimeTicks}
 	cpuPct := e.calcCPUPercent(key, rp.CPUTicks, now)
 	pssBytes, hasPSS := e.readPSSCached(key, now)
@@ -330,8 +332,13 @@ func (e *ProcessSnapshotEngine) BuildProcDetail(rp *RawProc, now time.Time, boot
 		MemoryRSSMB:    rssMB,
 		MemoryMetric:   metric,
 		ThreadCount:    rp.Threads,
-		FDCount:        countProcFDs(rp.PID),
-		StartedAt:      startedAt,
+		FDCount: func() int {
+			if !countFDs {
+				return 0
+			}
+			return countProcFDs(rp.PID)
+		}(),
+		StartedAt: startedAt,
 	}
 }
 

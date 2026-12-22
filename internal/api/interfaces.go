@@ -209,6 +209,7 @@ type ValidationError struct {
 	Message string `json:"message"`
 	Line    int    `json:"line,omitempty"`
 	Column  int    `json:"column,omitempty"`
+	Field   string `json:"field,omitempty"`
 }
 
 // AuthProvider 提供认证操作

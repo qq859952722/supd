@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -46,8 +47,8 @@ func DynamicAuthMiddleware(getConfig func() (authMode, authToken string, localNe
 				next.ServeHTTP(w, r)
 				return
 			}
-			// D-02-001 修复：公共端点跳过认证（health/auth-verify 自身不暴露敏感信息）
-			if publicPaths[r.URL.Path] {
+			// 公共端点跳过认证（health/auth-verify 自身不暴露敏感信息）；先归一化避免尾斜杠绕过或误拦截
+			if publicPaths[path.Clean(r.URL.Path)] {
 				next.ServeHTTP(w, r)
 				return
 			}

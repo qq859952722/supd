@@ -16,6 +16,7 @@ import { useTaskToast } from '@/components/ui/TaskToast'
 import { Plus, Search, Play, FileText, Puzzle, Trash2, X, Loader2, Globe, Server, AlertTriangle, Upload, CheckCircle } from 'lucide-react'
 import { useState, useRef } from 'react'
 import { useNavigate } from 'react-router'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { IconPicker } from '@/components/common/IconPicker'
 import { getErrorMessage } from '@/lib/error-utils'
 
@@ -374,6 +375,7 @@ export default function ExtensionsPage() {
     setImportService('')
     if (importFileInputRef.current) importFileInputRef.current.value = ''
   }
+  useEscapeKey(showImportDialog, handleImportClose)
 
   // 运行扩展 — 非阻塞浮动通知（E-EX-01 修复：携带 serviceName 确保服务级扩展走服务作用域端点）
   const runExtensionWithLog = (name: string, action?: string, service?: string) => {
@@ -1098,9 +1100,14 @@ export default function ExtensionsPage() {
         <ExtensionLogDialog extName={logExt.name} serviceName={logExt.service} onClose={() => setLogExt(null)} />
       )}
 
-      {/* E-09-002: 扩展导入对话框 — 两阶段流程：选择文件→预览→确认 */}
+      {/* 扩展导入对话框 — 两阶段流程：选择文件→预览→确认 */}
       {showImportDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label="导入扩展"
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={handleImportClose} />
           <div className="relative z-10 w-full max-w-lg rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
             {/* 头部 — 含确认按钮（预览完成后可点击） */}
@@ -1127,6 +1134,7 @@ export default function ExtensionsPage() {
                 )}
                 <button
                   onClick={handleImportClose}
+                  aria-label="关闭"
                   className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
                 >
                   <X className="h-4 w-4" />
@@ -1288,8 +1296,15 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
     },
   })
 
+  useEscapeKey(true, onClose)
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`扩展运行日志 ${extName}`}
+    >
       <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
       <div className="relative z-10 w-full max-w-5xl max-h-[85vh] flex flex-col rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
         {/* 头部 */}
@@ -1299,7 +1314,7 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
             <h3 className="text-sm font-semibold text-[var(--color-text-primary)] truncate">扩展运行日志</h3>
             <Badge variant="secondary" className="font-mono text-xs shrink-0">{extName}</Badge>
           </div>
-          <button onClick={onClose} className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] shrink-0">
+          <button onClick={onClose} aria-label="关闭" className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] shrink-0">
             <X className="h-4 w-4" />
           </button>
         </div>

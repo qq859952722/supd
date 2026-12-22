@@ -10,7 +10,8 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.3.4（v0.3.3 四轮复审缺陷全部收口；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.3.5（v0.3.4 基线 107 项审计四轮复审问题全量收口；版本升级见 `version-upgrade-guide.md`）
+- **审计状态**：2026-12-21 v0.3.4 审计报告（4🔴/9🟠/47🟡/6🔵）经 2026-12-22 四轮复审纠偏与全量修复，四色问题 🔴0/🟠0/🟡0/🔵0 清零并已提交发版 v0.3.5（详见 [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md)）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -103,10 +104,64 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-16 | 需求规格说明书升级至 v1.7（正文整合与去补丁化） | 将 `需求规格说明_v1.6.md` 升级整合为 `需求规格说明_v1.7.md` 并删除旧版：合并操作/通知中心、虚拟系统、v0.3.0 孤儿/存储守护等补丁内容至正文（新增 §2.17），修正 `auth_*` 热重载、10 Tab、104 API、CLI、技术栈与 16 个 `internal/` 目录冲突，删除补丁附录减少上下文占用，同步更新 `AGENTS.md`/`README.md`/`init.go` 等引用 | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
 | 12-20 | 125 项审计报告全量 P0/P1/P2 修复、Go 1.26.12 升级与 v0.3.2 发布 | 逐项核实审计报告并排除 2 项误报与重复项；全量落地 P0/P1/P2 修复（并发竞态、原子写 `0600`、26 码红线、CLI 202/204/503 与 `logs` 解码、服务级扩展 `?service=` 隔离、`RestartConfig *int`、外部信号重启与崩溃 `post_start`、护卫锁解耦与只读扫描、10MB 截断、前端 YAML 无损读写/Token 在线轮换/Orphans 治理与语义变量）；Go 升 `1.26.12` 使 `govulncheck` 0 漏洞；清理审计过程文件并发布 `v0.3.2` | [notes/2026-12-20.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-20.md) |
 | 12-21 | v0.3.4 四轮复审全量收口 + 全量动态测试 + 发布 | | 复核二/三轮复审报告，修复 2 个 🔴 回归、`D-07-2`/`EX-2`、`runWG` 根除 flake、`reapProcessBounded` 真 `Wait()`、`TimeoutOmitted`（含手写 YAML 与 API 创建/更新全路径不固化 600）、Warn 去重/`SetRotation`/删服豁免快照/`D-03-2` 头部截断分页/列表 `config_errors` UI 与 CI `staticcheck`/`-race`；全部测试与实机 E2E 全绿（未提交/未发版） | [notes/2026-12-21.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-21.md) |
+| 12-21 | **v0.3.4 基线全量审计（只读，18 类 107 项）** | 删除历史审计过程文件仅留 `tmp/audit_plan.md`；Phase 0 全工具链 + Phase 1 五工作包并行 + WP6/7/8 主审直查 + Phase 2 逐条独立复现 + 确定性计分：**63.18/100（🟠 较差），不发布**——4 🔴（`Systems` DATA RACE / 防爆盘 stop 失效 / 文件 API 清空整层 / 损坏服务启动 nil panic）、9 🟠（`enabled:false` 可执行 / 幂等键跨操作吞单 / validate 污染硬上限 / `pre_shutdown` 扩展残留 / `start --all` 不跳过 autostart / `changes` wait 30s / diagnostic null / 绝对路径回显 / 前端依赖漏洞）、🟡47 / 🔵6；未修改任何项目代码，报告见 `tmp/audit/审计报告.md` | [notes/2026-12-21.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-21.md) |
+| 12-22 | **v0.3.4 审计报告独立复审与全量修复收口** | 逐项核实 66 项问题并剔除 16 项误报/有害/过度重构项；修复全部 4🔴 + 9🟠 + 32 合理🟡 + 1🔵（含 `bootstrap.go` 3 处漏报竞态、`WP2-01` 真根因、`WP1-EX-02` 关机时序、`StorageGuard` 低唤醒首扫、`WP2-04` 试运行自定义超时全栈、`ServiceLogger` 真热更新、前端 `react-router`/`zod v4`/`vite`/`dompurify` 升级及 `pnpm audit --audit-level=high` 归零、CI 硬化与规格/Skill 同步）；全量验收通过（未提交/未发版） | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
+| 12-22 | **v0.3.4 第二轮复审问题核实与彻底收口** | 核实 `OBS-01`/`OBS-02`/`K-01-1` 文案及 3 项回归测试缺口全部属实；新增 `NewServiceLoggerWithEnabled` 懒创建根治 `enabled:false` 0 字节文件与空转协程、删除死代码 `SetNoPID1`、精准化 `command[0]` 报错文案、补齐 4 个回归测试（含内核态 `PR_GET_CHILD_SUBREAPER` 子进程验证）；`build/vet/staticcheck`/`-race`/全量 `go test ./... -count=1` 全绿（未提交/未发版） | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
+| 12-22 | **v0.3.4 第三轮审计评估与四色问题彻底清零** | 逐项核实第三轮审计报告（澄清 3 项回归测试已存在与 `LogPath()` 有 10 处测试引用）；修复 `D-02-1`（`path.Clean`+尾斜杠路由）、`OBS-01` 兜底日志路径、`isBenignPipeErr`（`io.ErrClosedPipe`）、`E-10`（10 个前端文件弹窗 a11y + `useEscapeKey`）、`I-04`（14 文件节点编号注释清理）；登记 `DEV-012`～`DEV-016`；补齐 4 项回归测试；前端/静态/`-race`/16 包全量单测全绿并重建 `supd`（未提交/未发版） | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
+| 12-22 | **v0.3.4 第四轮审计收口与四色绝对归零** | 核实 `NEW5-01`（🟡 104→106 规格/Skill/`DEV-008`/断言同步）、`NEW5-02`（🔵 `useEscapeKey` 层级栈保护）、`NEW5-03`（🔵 5 项单测）全部属实并修复；前端 66/66 单测+build、`go build`/`supd` 重建/`vet`/`staticcheck`/`internal/api -race` 全绿；四色 🔴0/🟠0/🟡0/🔵0（未提交/未发版） | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
+| 12-22 | **v0.3.5 发版：v0.3.4 四轮审计收口成果提交与 PATCH 发布** | 将 12-22 四轮审计全量修复（4🔴+9🟠+合理🟡/🔵、`NewServiceLoggerWithEnabled`、`useEscapeKey` 层级栈、106 端点精确断言、前端依赖升级）提交 `main` 并打 tag `v0.3.5`；发布前门禁：`go build/vet/staticcheck` 0 警告、16/16 包 `go test ./... -count=1` 全 PASS、前端 `tsc --strict` + 66/66 单测 + `pnpm build`、`ldflags` 版本注入 `supd 0.3.5`、Skill 12 示例 `validate_dev.py` 0 err 0 warn | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-21：v0.3.4 四轮复审全量收口、全量动态测试通过并发布）
+## 七、最近会话重点（2026-12-22：v0.3.5 发版 — v0.3.4 四轮审计收口成果提交与 PATCH 发布）
+
+- **触发**：用户要求「升级一个 0.0.1 小版本号推送 github」。工作区持有 2026-12-22 四轮审计全量修复的 98 项未提交改动（此前各轮均标注「未提交/未发版」），故本次为把这些已验收成果整体提交并发布为 `v0.3.5`（PATCH）。
+- **版本升级**：`README.md` 3 处（Docker 拉取示例 2 + 项目状态表 1）→ `v0.3.5`；`docs/devlog/version-upgrade-guide.md` 变更记录追加 `v0.3.5` 条目；本文件「当前版本」与索引表同步。
+- **发布前门禁（全部实跑）**：`go build ./...` + `go vet ./...` + `staticcheck ./cmd/... ./internal/...`（0 警告）；`go test ./... -count=1` **16/16 包全 PASS**（含 extension 134.6s / core 42.4s）；前端 `npx tsc --noEmit --strict`（0 错）+ `pnpm test` **66/66 PASS** + `pnpm build`（19.3s）；`go build -ldflags "-X main.version=0.3.5"` 版本注入输出 `supd 0.3.5`；Skill 12/12 示例 `validate_dev.py` **0 错误 0 警告**；`supd` 二进制重建 24MB 嵌入最新前端。
+- **未完成项**：`pnpm audit --audit-level=high` 在本机不可执行——私有镜像源 `registry.npmmirror.com` 未实现 `/-/npm/v1/security/advisories/bulk` 端点（`ERR_PNPM_AUDIT_ENDPOINT_NOT_EXISTS`），依赖性安全状态沿用 12-22 会话已记录的「高危归零、仅剩 6 moderate」结论，本次未重复验证。
+- **详情**：见 [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md)。
+
+### 更早会话重点（2026-12-22：v0.3.4 第四轮审计收口与四色绝对归零）
+
+- **范围**：评估并修复 `tmp/review-20261222/审计报告-第四轮.md` 全部 3 项新增问题（`NEW5-01` 🟡、`NEW5-02` 🔵、`NEW5-03` 🔵）。
+- **核心修复**：同步 106 端点（含 `/api/health/`、`/api/auth/verify/` 尾斜杠兼容路由）至 `docs/需求规格说明_v1.7.md §2.6.5`、`AGENTS.md`、`deviations.md DEV-008`、`server.go:357` 及 Skill 文档，并收紧 `TestRouteCount` 为精确 `!= 106`；将 `useEscapeKey.ts` 升级为单一全局监听器 + 挂载层级栈（零调用方改动）；新增 `useEscapeKey.test.ts`（5 项用例）。
+- **验收**：前端 `tsc --strict` + 66/66 单测 + `pnpm build`（0 warning）、后端 `go build ./...` + `supd` 重建 + `go vet` + `staticcheck`（0 警告）+ `internal/api -race`（0 竞态，精确校验 106 路由）全绿。四色问题归零（🔴0/🟠0/🟡0/🔵0）。未提交/未发版。
+- **详情**：见 [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md)。
+
+### 更早会话重点（2026-12-22：v0.3.4 第三轮审计评估与四色问题彻底清零）
+
+- **范围**：逐项评估 `tmp/review-20261222/审计报告-第三轮.md`，修复全部属实残留问题并澄清报告中的 2 处过时/误报断言。
+- **核心修复**：`D-02-1`（`middleware.go` `path.Clean` + `server.go` 显式注册 `GET /health/` 与 `POST /auth/verify/`）、`OBS-01` 兜底路径（`bootstrap.go`/`service_operator.go` `writeServiceLog` 尊重 `logging.enabled: false`）、`isBenignPipeErr` 补 `io.ErrClosedPipe`、`E-10`（新增 `useEscapeKey` 并为 10 个前端文件手写弹窗补齐 `role="dialog"`/`"alertdialog"`、`aria-modal`、`aria-label` 与 Escape 支持）、`I-04`（清理 Go 8 文件 + 前端 6 文件开发过程节点编号注释）、`deviations.md` 登记 `DEV-012`～`DEV-016`（含 `D-05-3`/`G-01-1`/`J-02`/`J-03`/`LogPath()`）；补齐 `D-02-1`、`OBS-01` 兜底（双路径）与 `isBenignPipeErr` 回归测试。
+- **澄清**：报告称缺失的 `NEW-01`/`NEW-02`/`WP1-01` 回归测试实际已在仓库中；`LogPath()` 被 3 个测试文件引用 10 处，保留不删。
+- **验收**：前端 `tsc --strict` + 61/61 单测 + `pnpm build`、后端 `go build ./...` + `supd` 重建 + `go vet` + `staticcheck`（0 警告）、受影响 6 包 `-race`（0 竞态）、全量 `go test ./... -count=1`（16/16 包，2m16s）全部通过。未提交/未发版。
+- **详情**：见 [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md)。
+
+### 更早会话重点（2026-12-22：v0.3.4 第二轮复审问题核实与彻底收口）
+
+- **范围**：评估并收口 `tmp/review-20261222/复审报告-第二轮.md` 全部属实问题（`OBS-01`、`OBS-02`、`K-01-1` 文案、`NEW-01`/`NEW-02`/`WP1-01` 回归测试缺口）。
+- **核心修复**：`NewServiceLoggerWithEnabled` 实现 `logging.enabled: false` 懒创建（不建目录/0 字节文件/空转 `flushLoop`，仍解析 `::notify::`，热启用后按最新轮转参数落盘），`bootstrap.go`/`service_operator.go` 4 处启动与重启路径接入；删除死代码 `OrphanGuard.SetNoPID1`；修正 `service_validate.go:114` `command[0]` 校验文案；补齐 `TestServiceLogger_DisabledLazyOpen`、`TestRunValidate_ConfigExtensionHardLimit`、`TestBootstrap_UpdateServiceLoggersAndDisabledNoFile` 与 `TestOrphanGuard_NoPID1SkipsSubreaper`（干净子进程校验内核态 `PR_GET_CHILD_SUBREAPER == 0`）。
+- **验收**：`go build ./...`、`go vet ./...`、`staticcheck ./cmd/... ./internal/...`、6 受影响包 `-race -count=1` 与全量 `go test ./... -count=1`（16/16 包）全部通过。未提交/未发版。
+- **详情**：见 [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md)。
+
+### 更早会话重点（2026-12-22：v0.3.4 审计报告复审纠偏与全量修复收口）
+
+- **范围**：逐项复审 `tmp/audit/审计报告.md`（66 项 + 10 项裁决），纠偏 7 处定位/漏报/根因偏差，剔除 16 项误报/有害/过度重构项，按用户裁决完成全部 **4🔴 + 9🟠 + 32 合理🟡 + 1🔵** 修复、文档与 Skill 同步及全量验收。
+- **核心修复**：`C-04` 损坏服务不建状态机且 `start` 返 422；`B-06-1` 补 `bootstrap.go:493/873/908` 与 `export_handler.go:714` `SystemsSnapshot()`；`A-15-1` StorageGuard 一次性基线首扫 + 跨重启累计 + 小配额自适应 + 前端待扫描徽标；`D-04-1` 顶层目录 `DELETE`/`MOVE` 403 + `H-04-1` 400/500 绝对路径脱敏；`WP2-01` `enabled:false` 门控 + `WP2-08` 复合幂等键 + `K-04-3` `SetExtensionHardLimit` 移出 `ValidateConfig`；`WP1-EX-02/03` 关机超时 `KillAllRunning()` 与 `pre_stop` 透传 `totalCtx`；`WP2-04` 试运行 `timeout_seconds` 全栈补齐、`WP2-03` 不落盘不入历史、`WP2-06` `OnStart` 推进 `running`、`WP2-07` `TopicKindSystem`；`K-04-2` `ServiceLogger` 真热更新、`A-08-1/2` symlink 发现与 `SkipDir`、`A-11-1` `ST_RDONLY` 校验；`M-01`/`D-03-1`/`D-05-1/2`/`M-05`/`M-08`/`H-07-1`（`IoctlGetTermios` 真 TTY 检测）；`M-11` 前端依赖升级（`pnpm audit --audit-level=high` 归零）+ `E-06`/`I-02`/`M-09`/`R-03`。
+- **详情**：见 [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md)。
+
+### 更早会话重点（2026-12-21 追加：v0.3.4 基线全量审计，只读未改码）
+
+- **范围与方法**：按 `tmp/audit_plan.md` v4.0（18 类 107 项）对 `v0.3.4`（`f38b209`）执行只读审计。先删除历史审计/修复过程文件（`tmp/audit/` 全部）仅保留方案；Phase 0 采集 `go build/vet/staticcheck/govulncheck/gocyclo/errcheck/deadcode`、全量 `-race -count=3`、覆盖率、前端 `tsc+61 测试+build`、`unshare -rm` 隔离测试、`chi.Walk` 路由枚举、依赖可升级清单（`raw/00～18`）；Phase 1 五工作包并行 + WP6/7/8 由主审以浏览器/CLI/脚本直查覆盖；Phase 2 对每个 🔴/🟠 独立复现（overlay `-race`、真实实例、规格逐条对照）；Phase 3 逐子项计分。
+- **结论**：**63.18/100（🟠 较差），不具发布条件**。
+  - **4 🔴**：`B-06-1` `DiscoveryResult.Systems` 字段 DATA RACE（overlay 独立复现）；`A-15-1` 防爆盘 `on_disk_exceeded:stop` 在「历史填充 + 低新写入」永不触发（配额 1MB/实际 5MB，70s 仍 `up`，手动 refresh 才停）；`D-04-1` `DELETE /api/files?path=services` 204 清空 9 个服务目录、绕过「必须 down/failed」校验并删 `data/`；`C-04/WP1-EX-01` 热重载后新建损坏服务 `POST .../start` → nil panic 500（栈 `service_operator.go:224`）。
+  - **9 🟠**（均可复现或规格明确违背）：`WP2-01` `enabled:false` 扩展仍执行（`DISABLED EXTENSION RAN`，违反 §2.2.14）；`WP2-08` `Idempotency-Key` 未绑 operationID（fail-demo 被 check-software 结果吞掉，从未执行）；`K-04-3` validate 纯校验经子目录同名 `config.yaml` 污染全局扩展硬上限（900s 立即被判 `<=601`）；`WP1-EX-02` `pre_shutdown` 扩展关机后残留（钩子 ctx 来自 graceCtx，来不及 5s SIGKILL；API 触发路径会被杀）；`M-01` `supd start --all` 不跳 `autostart:false`；`D-03-1` `changes` wait 30s vs 实测 events 60s；`D-05-1` 全新空工作区 diagnostic 4 数组为 null；`H-04-1` 文件 API 与 `start` 400 分支回显绝对路径；`M-11` `pnpm audit` 18 high + 1 critical。
+  - 🟡47 / 🔵6（热重载漏分类 `ui.*`/`env_files`/`runtimes`/`system description`（实测生效但无提示）、服务 `logging` 标立即生效但需重启、`http_listen` 无格式校验、`command` 尾部空元素、symlink 服务目录静默消失、CLI 风格、i18n 死键、CI 硬化、`__pycache__` 入库 等）。
+- **验证基线（全绿）**：build/vet/staticcheck 0 警告；`go test -race -count=3` 16/16 包 0 竞态；`govulncheck` 0 可达漏洞；前端 `tsc --strict` 0 错 + 61/61 测试 + build 0 warning；`unshare -rm` 隔离 4/4 PASS；Skill 12/12 示例 0 err/0 warn；`chi.Walk` 104 端点与规格一致；26 错误码逐码一致。
+- **产物**：`tmp/audit/审计报告.md`（9 章，含 4🔴+9🟠 完整卡片、🟡/🔵 汇总、10 项人工裁决、误报剔除台账、修复路线图）+ `tmp/audit/results/`（WP1～WP5 + MAIN + PHASE2 + score）+ `tmp/audit/raw/`（21 份原始输出）+ `tmp/audit/patchtests/`（2 条补齐用例 + README）。**仓库 `git status` 全程干净（仅 devlog 归档改动）。**
+- **补证（2026-12-22）**：定向 `-race -count=10` **6 包 × 10 轮全部 0 竞态**（core 421.6s / extension 1352.2s / api 155.3s / watch 96.5s / store 60.8s / guard 1.2s，`raw/19`、`raw/20`）；另以 overlay 实跑补齐 WP1 自述三处缺口——30 次重启循环 fd 15→15（delta=0）、11 个 ProcessManager 方法逐方法锁映射复核（持锁零阻塞 I/O）、`ReapOrphans` 两正向分支（owner 存活→跳过 / 确认孤儿→SIGKILL）新写用例均 PASS。补齐项均未改变结论（63.18/100），但把三项取证等级由 E2 提到 E1。
+- **方法论教训**：曾以钟表时间（95～110 分钟未落盘）向 WP1/WP2 发「最后通牒」并要求「3-5 行 + 未完成标注」——**判断依据错误**（延迟主因是模型 API 往返，实测 WP1 16.6M token/163 调用、WP2 16.9M/115、WP4 64M/316），且**降低验收标准违背用户要求**。两包最终仍 7/7、8/8 子项齐备（侥幸未损）。后续应改为「按子项计数汇报进度」，永不因耗时降低审查标准。
+
+### 更早会话重点（2026-12-21：v0.3.4 四轮复审全量收口、全量动态测试通过并发布）
 
 - **四轮复审收口**：第三轮遗留的 API 路径 `TimeoutOmitted` 缺口已用双层防护补齐（`extension_handler.go` 4 处写路径记标记 + `marshalExtensionMetaYAML` 副本清零不固化 600），`ci.yml` 增加 `staticcheck` 与 `go test -race`；前几轮已修项（`classifyServiceChange` nil 守卫、`ignore_commands` 升级兼容、`D-07-2` 改 `ConcurrencyManager` 全路径、`EX-2` 关机侧共享锁、`reapProcessBounded` 真 `Wait()`、`log_max_*` `SetRotation`、`shutdown_grace` 读最新值、`A-14-3` 策略快照、`D-03-2` 头部截断分页、`D-05-1` 空切片、`E-03-2` JSON tag、`A-03-4` 清空前置、`H-01-1`/`A-12-1` 误伤、`N-04-1` 列表 UI、`A-14-2` 仅信 comm）全部在位且未回归。
 - **全量动态测试（71 项 E2E 全 PASS）**：真实实例 `:18080` 覆盖 A~L 十二组——基础/系统状态/settings、服务生命周期（start/restart/stop/history/resources）、扩展（列表/详情/status 统计/on_demand/dry_run 不入历史）、任务历史、事件与通知（recent/events/topics/changes）、操作中心、文件与上传（树/读/validate/路径穿越 403/D-06-1 双端点 413）、设置与热重载（log_level/reload error_details/runtimes）、安全边界（服务名穿越/非法名/信号黑名单/白名单语义）、孤儿与存储守护、虚拟系统、CLI 契约（validate/status/orphans/version）。专项 🔴 复测：`A-13-EX-1` 双实例 flock 拒绝、`D-06-3` 40MB 上传 TMPDIR 零残留、`A-14-1` 脱管子进程 stop 261ms、`A-03-1` 超时+取消 1s 内终态且零残留、`D-07-2` cron 整分触发后删除 409、`EX-2` 8 并发 reload 零 panic、SIGTERM 优雅退出且端口释放、重启后服务/扩展/校验全部恢复。

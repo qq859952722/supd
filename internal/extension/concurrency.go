@@ -711,6 +711,27 @@ func (m *ConcurrencyManager) HasAnyRunning() bool {
 	return false
 }
 
+// HasRunningAndQueueFull 原子检查 tracker 是否正忙以及 serialize 队列是否已满（供 WP2-02/WP2-16 预检）。
+func (t *ActionTracker) HasRunningAndQueueFull() (busy bool, queueFull bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	busy = len(t.runningRuns) > 0
+	queueFull = t.policy == PolicySerialize && busy && len(t.pendingRuns) >= maxSerializeQueue
+	return busy, queueFull
+}
+
+// PeekSerializeState 供 on_demand API 预检 serialize 忙碌与队列满状态（无副作用不创建 tracker）。
+func (m *ConcurrencyManager) PeekSerializeState(serviceName, extName, actionID string) (busy bool, queueFull bool) {
+	key := trackerKey{ServiceName: serviceName, ExtensionName: extName, ActionID: actionID}
+	m.mu.RLock()
+	tracker, ok := m.trackers[key]
+	m.mu.RUnlock()
+	if !ok {
+		return false, false
+	}
+	return tracker.HasRunningAndQueueFull()
+}
+
 // IsExtensionRunning 检查指定扩展（按服务/全局作用域）当前是否有正在运行或排队等待的任务（D-07-2 修复）。
 // serviceName == "" 表示全局扩展；serviceName != "" 表示服务级扩展。
 func (m *ConcurrencyManager) IsExtensionRunning(serviceName, extName string) bool {

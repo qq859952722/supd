@@ -41,10 +41,61 @@ type Executor struct {
 	discoveredRuntimes    map[string]string // 扫描发现的运行时
 	defaultTimeoutSeconds int               // K-04-1: config.yaml 的 extension_default_timeout_seconds
 
-	// notifySink 通知接收点（预留接线点，由节点 08 替换为真实路由；本节点为测试 Sink）。
+	// notifySink 通知接收点（未注入时通知不落库）。
 	// notifyDropped 队列满时丢弃的 notify 计数。
 	notifySink    notification.NotifySink
 	notifyDropped atomic.Int64
+
+	// activeProcs 追踪运行中扩展进程，供关机超时同步强杀（WP1-EX-02）。
+	activeProcsMu sync.Mutex
+	activeProcs   map[string]*core.Process
+}
+
+func (e *Executor) registerActiveProc(runID string, proc *core.Process) {
+	if runID == "" || proc == nil {
+		return
+	}
+	e.activeProcsMu.Lock()
+	if e.activeProcs == nil {
+		e.activeProcs = make(map[string]*core.Process)
+	}
+	e.activeProcs[runID] = proc
+	e.activeProcsMu.Unlock()
+}
+
+func (e *Executor) unregisterActiveProc(runID string) {
+	if runID == "" {
+		return
+	}
+	e.activeProcsMu.Lock()
+	delete(e.activeProcs, runID)
+	e.activeProcsMu.Unlock()
+}
+
+// KillAllRunning 同步强杀所有运行中扩展进程组及主 PID（关机超时兜底，WP1-EX-02）。
+func (e *Executor) KillAllRunning() int {
+	e.activeProcsMu.Lock()
+	procs := make([]*core.Process, 0, len(e.activeProcs))
+	for _, p := range e.activeProcs {
+		procs = append(procs, p)
+	}
+	e.activeProcsMu.Unlock()
+	killed := 0
+	for _, p := range procs {
+		if p == nil {
+			continue
+		}
+		if err := p.KillProcessGroup(); err != nil && !errors.Is(err, syscall.ESRCH) {
+			slog.Warn("kill active extension process group failed", "pid", p.PID(), "error", err)
+		}
+		if pid := p.PID(); pid > 0 {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				slog.Warn("kill active extension pid failed", "pid", pid, "error", err)
+			}
+		}
+		killed++
+	}
+	return killed
 }
 
 // SetNotifySink 注入通知接收点。扩展 stdout 中合法的 ::notify:: 行写入日志外，
@@ -153,11 +204,8 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		sysCfg = loaded
 	}
 
-	// A-03-4 修复：未进入虚拟系统（如 inherit_service_env: false）时必须在 BuildSupdEnv 之前清空 tc.ServiceSystem，
-	// 避免向进程注入误导性的 SUPD_VIRTUAL_SYSTEM 污染孤儿溯源。
-	if effectiveSystem == "" {
-		tc.ServiceSystem = ""
-	}
+	// A-03-4 / WP2-10 修复：严格对齐实际进入的虚拟系统名（未进入则清空，全局/自有 system 进入则回填）
+	tc.ServiceSystem = effectiveSystem
 
 	// Step 2: 构造环境变量：os.Environ()（基础）+ 虚拟系统 env + 合并层级 env + 注入的 SUPD_* 上下文变量
 	supdEnv := BuildSupdEnv(runID, meta.Name, tc)
@@ -597,21 +645,31 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		result.ResultMsg = fmt.Sprintf("start process failed: %v", err)
 		result.ResultLevel = "error"
 		result.FinishedAt = time.Now()
-		e.storeResult(result)
+		if !tc.DryRun {
+			e.storeResult(result)
+		}
 		return result, fmt.Errorf("extension %s: start process failed: %w", meta.Name, err)
 	}
+	e.registerActiveProc(ec.runID, process)
+	defer e.unregisterActiveProc(ec.runID)
+	if tc.OnStart != nil {
+		tc.OnStart()
+	}
 
-	// Steps 7-8: 启动 stdout/stderr 读取 goroutine + 创建扩展日志器
-	extLogger, err := logging.NewExtensionLogger(logging.ExtensionLogConfig{
-		ExtName:        meta.Name,
-		IsServiceLevel: tc.ServiceName != "",
-		ServiceName:    tc.ServiceName,
-		RunID:          ec.runID,
-		LogRootDir:     e.logDir,
-	})
-	if err != nil {
-		// 日志器创建失败不影响主流程
-		extLogger = nil
+	// Steps 7-8: 启动 stdout/stderr 读取 goroutine + 创建扩展日志器（dry_run 不落盘，WP2-03）
+	var extLogger *logging.ExtensionLogger
+	if !tc.DryRun {
+		extLogger, err = logging.NewExtensionLogger(logging.ExtensionLogConfig{
+			ExtName:        meta.Name,
+			IsServiceLevel: tc.ServiceName != "",
+			ServiceName:    tc.ServiceName,
+			RunID:          ec.runID,
+			LogRootDir:     e.logDir,
+		})
+		if err != nil {
+			// 日志器创建失败不影响主流程
+			extLogger = nil
+		}
 	}
 
 	stdoutDone, stderrDone, protocolCh := e.startOutputGoroutines(
@@ -627,6 +685,10 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 			extTimeout = e.defaultTimeoutSeconds
 		}
 		e.mu.RUnlock()
+	}
+	// WP2-04: 试运行单次自定义超时覆盖（仍由 TimeoutGuard 受 hardLimitSeconds 钳制）
+	if tc.TimeoutOverrideSeconds > 0 {
+		extTimeout = tc.TimeoutOverrideSeconds
 	}
 	timeoutGuard := NewTimeoutGuard(TimeoutConfig{
 		ExtensionTimeout: extTimeout,
@@ -783,7 +845,9 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 	}
 
 	result.FinishedAt = time.Now()
-	e.storeResult(result)
+	if !tc.DryRun {
+		e.storeResult(result)
+	}
 
 	return result, nil
 }

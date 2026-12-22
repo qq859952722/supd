@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -92,7 +93,8 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		lines, newPos, err = s.logProvider.GetServiceLogs(name, sincePos)
 	}
 	if err != nil {
-		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to get logs: %v", err))
+		slog.Warn("failed to get service logs", "service", name, "error", err)
+		respondError(w, errors.ErrInternal, "failed to get logs")
 		return
 	}
 

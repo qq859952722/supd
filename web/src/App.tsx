@@ -13,6 +13,7 @@ import { GlobalSearch } from '@/components/GlobalSearch'
 import { NotificationBell } from '@/components/NotificationBell'
 import { useAuthStore } from '@/stores/auth'
 import { useEditorStore } from '@/stores/editor'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { TaskToastProvider } from '@/components/ui/TaskToast'
@@ -360,7 +361,7 @@ function AppLayout() {
             <kbd className="xl:ml-2 rounded border border-[var(--color-border-primary)] px-1 py-0.5 text-[10px]">⌘K</kbd>
           </button>
 
-          {/* 铃铛红点（节点 09-3）：位于全局搜索与用户菜单之间 */}
+          {/* 铃铛红点：位于全局搜索与用户菜单之间 */}
           <NotificationBell />
 
           {/* 主题切换 */}
@@ -435,7 +436,12 @@ function MinWidthGuard() {
   }, [])
   if (!tooNarrow) return null
   return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-[var(--color-bg-primary)] p-6 text-center">
+    <div
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-[var(--color-bg-primary)] p-6 text-center"
+      role="alertdialog"
+      aria-modal="true"
+      aria-label="请在桌面浏览器访问"
+    >
       <div className="space-y-2">
         <Monitor className="mx-auto h-12 w-12 text-[var(--color-text-tertiary)]" />
         <p className="text-base text-[var(--color-text-primary)]">请在桌面浏览器访问</p>
@@ -449,6 +455,7 @@ function MinWidthGuard() {
 function TokenDialog() {
   const { showLoginDialog, login, setShowLoginDialog } = useAuthStore()
   const [token, setToken] = useState('')
+  useEscapeKey(showLoginDialog, () => setShowLoginDialog(false))
 
   if (!showLoginDialog) return null
 
@@ -459,7 +466,12 @@ function TokenDialog() {
   }
 
   return (
-    <div className="fixed inset-0 z-[150] flex items-center justify-center">
+    <div
+      className="fixed inset-0 z-[150] flex items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label="需要认证"
+    >
       <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
       <div className="relative z-10 w-full max-w-sm rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-md">
         <div className="mb-4 flex items-center gap-2">

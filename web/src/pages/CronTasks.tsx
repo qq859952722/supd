@@ -12,6 +12,7 @@ import { t } from '@/lib/i18n'
 import { RefreshCw, Play, X, Loader2, CheckCircle, XCircle, AlertTriangle, AlertCircle, Ban, FileText, ChevronRight, ChevronDown, Settings, Clock } from 'lucide-react'
 import { useState, useRef, useEffect, useCallback, Fragment } from 'react'
 import { useNavigate } from 'react-router'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { getErrorMessage } from '@/lib/error-utils'
 import type { ExtSummary, RunResult } from '@/types/extension'
 
@@ -103,6 +104,7 @@ function RunFeedbackDrawer({
   onClose: () => void
 }) {
   const logEndRef = useRef<HTMLDivElement>(null)
+  useEscapeKey(true, onClose)
 
   // 自动滚动到日志底部
   useEffect(() => {
@@ -133,7 +135,12 @@ function RunFeedbackDrawer({
         onClick={onClose}
       />
       {/* 抽屉面板（右侧滑出） */}
-      <div className="fixed right-0 top-0 z-[51] h-full w-full max-w-xl bg-[var(--color-surface-secondary)] shadow-[var(--shadow-lg)] flex flex-col animate-in slide-in-from-right">
+      <div
+        className="fixed right-0 top-0 z-[51] h-full w-full max-w-xl bg-[var(--color-surface-secondary)] shadow-[var(--shadow-lg)] flex flex-col animate-in slide-in-from-right"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`执行反馈 ${feedback.extensionName}`}
+      >
         {/* 头部 */}
         <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-5 py-4">
           <div className="flex items-center gap-2">
@@ -151,6 +158,7 @@ function RunFeedbackDrawer({
           </div>
           <button
             onClick={onClose}
+            aria-label="关闭"
             className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
           >
             <X className="h-5 w-5" />
@@ -788,9 +796,15 @@ function CronRunLogDialog({ runId, onClose }: { runId: string; onClose: () => vo
   })
 
   const lines = logsData?.lines ?? []
+  useEscapeKey(true, onClose)
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label="运行日志"
+    >
       <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
       <div className="relative z-10 w-full max-w-3xl max-h-[80vh] flex flex-col rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
         <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-5 py-3">
@@ -801,6 +815,7 @@ function CronRunLogDialog({ runId, onClose }: { runId: string; onClose: () => vo
           </div>
           <button
             onClick={onClose}
+            aria-label="关闭"
             className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
           >
             <X className="h-4 w-4" />

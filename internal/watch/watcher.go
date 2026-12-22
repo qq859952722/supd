@@ -218,11 +218,14 @@ func (w *Watcher) handleNewDir(path string) {
 	if !w.shouldWatchDir(path) {
 		return
 	}
-	// 递归添加该目录及其子目录
+	// 递归添加该目录及其子目录（A-08-2：复用 shouldSkipDir 返回 filepath.SkipDir，防止遍历 rootfs/data 大树）
 	if err := filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			slog.Warn("walk new dir entry error", "path", p, "err", err)
 			return nil
+		}
+		if d.IsDir() && p != path && shouldSkipDir(w.baseDir, p) {
+			return filepath.SkipDir
 		}
 		if d.IsDir() && w.shouldWatchDir(p) {
 			if err := w.addWatch(p); err != nil {
@@ -321,6 +324,25 @@ func (w *Watcher) walkRoot(root string, shouldWatch func(string) bool) error {
 			return nil
 		}
 		if !d.IsDir() {
+			// A-08-1：支持工作区内指向实体目录的 symlink（如 services/<name> -> ...）
+			if d.Type()&os.ModeSymlink != 0 {
+				if resolved, symErr := filepath.EvalSymlinks(path); symErr == nil {
+					if info, stErr := os.Stat(resolved); stErr == nil && info.IsDir() {
+						logicalPath := path
+						if walkTarget != root {
+							if rel, relErr := filepath.Rel(walkTarget, path); relErr == nil {
+								logicalPath = filepath.Join(root, rel)
+							}
+						}
+						if shouldWatch(logicalPath) {
+							rel, relErr := filepath.Rel(walkTarget, resolved)
+							if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+								_ = w.addWatch(resolved)
+							}
+						}
+					}
+				}
+			}
 			return nil
 		}
 		// 若 walkTarget 与 root 不同，将相对路径映射回原 root 供 shouldSkipDir/shouldWatch 判定

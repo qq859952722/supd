@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -399,7 +400,19 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	}
 	if err := archive.ExtractRootFSArchive(tmpPath, rootfsDir); err != nil {
 		_ = os.RemoveAll(sysDir)
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("extract rootfs archive failed: %v", err))
+		slog.Warn("extract rootfs archive failed", "system", name, "error", err)
+		errMsg := err.Error()
+		if tmpPath != "" {
+			errMsg = strings.ReplaceAll(errMsg, tmpPath, "<upload>")
+		}
+		if rootfsDir != "" {
+			errMsg = strings.ReplaceAll(errMsg, rootfsDir, "<rootfs>")
+		}
+		if p.BaseDir != "" {
+			errMsg = strings.ReplaceAll(errMsg, strings.TrimSuffix(p.BaseDir, "/")+"/", "")
+			errMsg = strings.ReplaceAll(errMsg, p.BaseDir, "<workdir>")
+		}
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("extract rootfs archive failed: %s", errMsg))
 	}
 
 	t := true

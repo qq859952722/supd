@@ -226,3 +226,26 @@ func TestWriteServiceLog_Fallback(t *testing.T) {
 		t.Fatalf("expected fallback log file at %s: %v", logPath, err)
 	}
 }
+
+// TestWriteServiceLog_FallbackRespectsDisabled 验证 OBS-01 兜底路径：
+// 当 o.loggers 中尚无条目且 Discovery 中 logging.enabled=false 时，不创建日志目录或文件。
+func TestWriteServiceLog_FallbackRespectsDisabled(t *testing.T) {
+	logDir := t.TempDir()
+	disabled := false
+	o := newTestOperator(logDir)
+	o.Discovery = &watch.DiscoveryResult{
+		Services: map[string]*watch.ServiceEntry{
+			"nolog-svc": {
+				Name: "nolog-svc",
+				Config: &config.ServiceConfig{
+					Logging: &config.LoggingConfig{Enabled: &disabled},
+				},
+			},
+		},
+	}
+
+	o.writeServiceLog("nolog-svc", "error", "start failed")
+	if _, err := os.Stat(filepath.Join(logDir, "services", "nolog-svc")); !os.IsNotExist(err) {
+		t.Fatalf("expected no log dir when logging.enabled=false, err=%v", err)
+	}
+}

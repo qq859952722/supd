@@ -1,8 +1,13 @@
 package guard
 
 import (
+	"os"
+	"os/exec"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
@@ -148,5 +153,44 @@ func TestOrphanGuard_TempIgnoreAndUnignore(t *testing.T) {
 	g.mu.Unlock()
 	if ok {
 		t.Fatal("expected PID 12345 to be removed from tempIgnored")
+	}
+}
+
+// TestOrphanGuard_NoPID1SkipsSubreaper 验证 WP1-01：
+// 在干净子进程中以 NoPID1=true 构造 OrphanGuard 时，内核 PR_GET_CHILD_SUBREAPER 必须保持为 0，
+// 且软件标志 SubreaperEnabled=false，同时孤儿治理本身仍保持 active=true。
+func TestOrphanGuard_NoPID1SkipsSubreaper(t *testing.T) {
+	if os.Getenv("SUPD_TEST_NO_PID1_HELPER") == "1" {
+		var before int32
+		if err := unix.Prctl(unix.PR_GET_CHILD_SUBREAPER, uintptr(unsafe.Pointer(&before)), 0, 0, 0); err != nil {
+			t.Fatalf("PR_GET_CHILD_SUBREAPER before failed: %v", err)
+		}
+		if before != 0 {
+			t.Fatalf("expected fresh helper subreaper=0, got %d", before)
+		}
+		g := NewOrphanGuard(t.TempDir(), config.OrphanGuardConfig{Mode: "enabled"}, NewProcessSnapshotEngine(), OrphanGuardHooks{
+			NoPID1: true,
+		})
+		var after int32
+		if err := unix.Prctl(unix.PR_GET_CHILD_SUBREAPER, uintptr(unsafe.Pointer(&after)), 0, 0, 0); err != nil {
+			t.Fatalf("PR_GET_CHILD_SUBREAPER after failed: %v", err)
+		}
+		if after != 0 {
+			t.Fatalf("expected kernel subreaper=0 with NoPID1=true, got %d", after)
+		}
+		if g.env.SubreaperEnabled {
+			t.Fatal("expected env.SubreaperEnabled=false with NoPID1=true")
+		}
+		if !g.IsActive() {
+			t.Fatal("expected orphan guard to remain active with NoPID1=true")
+		}
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOrphanGuard_NoPID1SkipsSubreaper$")
+	cmd.Env = append(os.Environ(), "SUPD_TEST_NO_PID1_HELPER=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper subprocess failed: %v\noutput:\n%s", err, string(out))
 	}
 }

@@ -148,6 +148,7 @@ type OrphanGuardHooks struct {
 	OnNotify               func(level, content string)
 	OnEvent                func(payload map[string]any)
 	OnPersistIgnoreCommand func(cmd string, add bool) error
+	NoPID1                 bool // WP1-01：在 NewOrphanGuard 构造期即传入，防止 recomputeActiveLocked 提前调用 EnsureSubreaper
 }
 
 // OrphanGuard 容器孤儿进程自动识别、溯源与分级自动治理引擎。
@@ -157,6 +158,7 @@ type OrphanGuard struct {
 	supdPID     int
 	supdPGID    int
 	supdMountNS uint64
+	noPID1      bool // WP1-01：--no-pid1 时严格不调用 PR_SET_CHILD_SUBREAPER
 	env         RuntimeEnvInfo
 	cfg         config.OrphanGuardConfig
 	snapEngine  *ProcessSnapshotEngine
@@ -196,6 +198,7 @@ func NewOrphanGuard(baseDir string, cfg config.OrphanGuardConfig, snapEngine *Pr
 		supdPID:       myPID,
 		supdPGID:      myPGID,
 		supdMountNS:   ReadMountNSInode(myPID),
+		noPID1:        hooks.NoPID1,
 		env:           env,
 		cfg:           cfg,
 		snapEngine:    snapEngine,
@@ -226,12 +229,14 @@ func (g *OrphanGuard) recomputeActiveLocked() {
 		g.inactiveWhy = "已在配置中显式关闭 (mode: disabled)"
 		g.adaptiveMode = "dormant"
 	case "enabled":
-		if !g.env.IsPID1 {
+		if !g.env.IsPID1 && !g.noPID1 {
 			if err := core.EnsureSubreaper(); err == nil {
 				g.env.SubreaperEnabled = true
 			}
-		} else {
+		} else if g.env.IsPID1 {
 			g.env.SubreaperEnabled = true
+		} else if g.noPID1 {
+			g.env.SubreaperEnabled = false
 		}
 		g.active = true
 		g.inactiveWhy = ""
@@ -242,12 +247,14 @@ func (g *OrphanGuard) recomputeActiveLocked() {
 		}
 	default: // auto
 		if g.env.InContainer {
-			if !g.env.IsPID1 {
+			if !g.env.IsPID1 && !g.noPID1 {
 				if err := core.EnsureSubreaper(); err == nil {
 					g.env.SubreaperEnabled = true
 				}
-			} else {
+			} else if g.env.IsPID1 {
 				g.env.SubreaperEnabled = true
+			} else if g.noPID1 {
+				g.env.SubreaperEnabled = false
 			}
 			g.active = true
 			g.inactiveWhy = ""

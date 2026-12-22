@@ -79,5 +79,9 @@ tjs-bin
 tjs-wrapper
 supd-docker
 
+# Python cache
+__pycache__/
+*.pyc
+
 # 临时备份目录（历史清理时的 .git 备份，确认推送成功后可手动删除）
 .git.backup/

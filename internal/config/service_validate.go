@@ -109,9 +109,9 @@ func validateService(sc *ServiceConfig) error {
 		return fmt.Errorf("version: invalid value %q, must be a valid version (e.g. 1.0.0)", sc.Version)
 	}
 
-	// command 必填，且至少1个非空元素
+	// command 必填，且首元素（可执行文件）非空（argv[1:] 允许空字符串，符合 POSIX 语义）
 	if len(sc.Command) == 0 || strings.TrimSpace(sc.Command[0]) == "" {
-		return fmt.Errorf("command: is required and must have at least one non-empty element")
+		return fmt.Errorf("command: is required and command[0] must be non-empty")
 	}
 
 	// system 与 runtime / readonly_host_system 校验
@@ -125,6 +125,9 @@ func validateService(sc *ServiceConfig) error {
 		if sc.ReadOnlyHostSystem {
 			return fmt.Errorf("readonly_host_system cannot be true when system %q is set (use system.yaml readonly instead)", sc.System)
 		}
+	} else if sc.ReadOnlyHostSystem && len(sc.Mounts) == 0 {
+		// K-01-2：对齐规格 §2.16.1，readonly_host_system 仅在未配置 system 且配置 mounts 时有效
+		return fmt.Errorf("readonly_host_system requires at least one mount when system is not set")
 	}
 
 	// mounts 校验（格式、目标禁区、同文件去重）
@@ -201,6 +204,12 @@ func validateService(sc *ServiceConfig) error {
 
 	// 身份字段互斥校验：user（User 模式）与 uid（UID 模式）不能同时指定
 	// §2.2.13: User 模式通过用户名查找，UID 模式直接用数字，同时指定会产生歧义
+	if sc.User != "" && !isValidUserOrGroupName(sc.User) {
+		return fmt.Errorf("user: invalid characters in %q", sc.User)
+	}
+	if sc.Group != "" && !isValidUserOrGroupName(sc.Group) {
+		return fmt.Errorf("group: invalid characters in %q", sc.Group)
+	}
 	if sc.User != "" && sc.UID != 0 {
 		return fmt.Errorf("user and uid are mutually exclusive: specify either user (by name) or uid (by number), not both")
 	}

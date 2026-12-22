@@ -117,12 +117,12 @@ func (s *Server) SetProviders(
 	s.pathValidator = pathValidator
 }
 
-// SetOperationProvider 注入操作中心 Provider（节点 07-5，5 个操作端点依赖）。
+// SetOperationProvider 注入操作中心 Provider（5 个核心操作端点及执行历史端点依赖）。
 func (s *Server) SetOperationProvider(op OperationProvider) {
 	s.operationProvider = op
 }
 
-// SetNotificationProvider 注入通知中心 Provider（节点 08-3，7 个通知端点依赖）。
+// SetNotificationProvider 注入通知中心 Provider（通知中心 7 个端点依赖）。
 func (s *Server) SetNotificationProvider(np NotificationProvider) {
 	s.notificationProvider = np
 }
@@ -354,25 +354,26 @@ func (s *Server) StateProvider() (StateProvider, bool) {
 	return s.stateProvider, s.stateProvider != nil
 }
 
-// setupRoutes 注册所有 API 路由（含服务/扩展/文件/设置/操作/通知/虚拟系统共 97 端点）。
+// setupRoutes 注册所有 API 路由（含服务/扩展/文件/设置/操作/通知/虚拟系统共 106 端点，含 /api/health/、/api/auth/verify/ 尾斜杠兼容路由）。
 func (s *Server) setupRoutes() {
 	r := s.router
 
 	r.Route("/api", func(r chi.Router) {
-		// 健康检查
-		r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-			// N-01-I1 修复：设置 Content-Type 为 application/json
+		// 健康检查（兼容尾斜杠，避免反向代理/监控探针 404）
+		healthHandler := func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			// C-01-001: 记录写入错误
 			if _, err := w.Write([]byte(`{"status":"ok"}`)); err != nil {
 				slog.Warn("failed to write health check response", "error", err)
 			}
-		})
+		}
+		r.Get("/health", healthHandler)
+		r.Get("/health/", healthHandler)
 
-		// 认证
+		// 认证（兼容尾斜杠，显式注册避免 RedirectSlashes 丢失 POST 方法）
 		// REQ-I-002: POST /api/auth/verify
 		r.Post("/auth/verify", s.handleAuthVerify)
+		r.Post("/auth/verify/", s.handleAuthVerify)
 
 		// 服务管理
 		// REQ-I-001: 服务 CRUD 端点
@@ -536,7 +537,7 @@ func (s *Server) setupRoutes() {
 		// N-04-002 修复：POST /api/reload 手动触发配置热重载
 		r.Post("/reload", s.handleReload)
 
-		// 操作中心（节点 07-5 新增 5 个端点 + 2026-09-10 审计后补充 2 个删除端点）
+		// 操作中心（查询/触发与执行历史管理）
 		r.Route("/operations", func(r chi.Router) {
 			r.Get("/", s.handleListOperations) // GET /api/operations
 			r.Route("/{id}", func(r chi.Router) {
@@ -553,7 +554,7 @@ func (s *Server) setupRoutes() {
 			})
 		})
 
-		// 通知中心（节点 08-3 新增 7 个端点）
+		// 通知中心（Topic 与通知查询、已读与清理）
 		// 明确不存在通知写 API（设计稿 §八：POST /api/notifications 与
 		// POST /api/notifications/topics/{id}/notifications 均被否定）。
 		r.Route("/notifications", func(r chi.Router) {

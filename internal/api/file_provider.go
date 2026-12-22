@@ -252,8 +252,17 @@ func (p *OsFileProvider) RollbackFile(path string, version int) error {
 	return p.atomicWrite(path, data)
 }
 
-// extractYAMLErrorLine 从 yaml 错误信息中提取行号（兼容 "yaml: line 5: ..." 与 go-yaml v4 "at L5.C4"），供 C-03-1 结构化位置返回。
-func extractYAMLErrorLine(msg string) int {
+// extractYAMLErrorPos 从 yaml 错误信息中提取行号与列号（兼容 "yaml: line 5: ..." 与 go-yaml v4 "at L5.C4"）。
+func extractYAMLErrorPos(msg string) (line, col int) {
+	if idx := strings.Index(msg, "at L"); idx >= 0 {
+		rest := msg[idx+4:]
+		if _, err := fmt.Sscanf(rest, "%d.C%d", &line, &col); err == nil && line > 0 {
+			if col < 0 {
+				col = 0
+			}
+			return line, col
+		}
+	}
 	for _, prefix := range []string{"line ", "at L"} {
 		idx := strings.Index(msg, prefix)
 		if idx < 0 {
@@ -267,12 +276,23 @@ func extractYAMLErrorLine(msg string) int {
 		if end == 0 {
 			continue
 		}
-		var line int
 		if _, err := fmt.Sscanf(rest[:end], "%d", &line); err == nil && line > 0 {
-			return line
+			return line, 0
 		}
 	}
-	return 0
+	return 0, 0
+}
+
+func extractValidationField(msg string) string {
+	idx := strings.Index(msg, ":")
+	if idx <= 0 || idx > 64 {
+		return ""
+	}
+	candidate := strings.TrimSpace(msg[:idx])
+	if candidate == "" || strings.ContainsAny(candidate, " \t\n") || candidate == "yaml" {
+		return ""
+	}
+	return candidate
 }
 
 func (p *OsFileProvider) ValidateFile(path string, content []byte) ([]ValidationError, error) {
@@ -285,11 +305,18 @@ func (p *OsFileProvider) ValidateFile(path string, content []byte) ([]Validation
 		// Safe parse check
 		var raw any
 		if err := config.SafeUnmarshal(content, &raw, config.DefaultSafeYAMLOptions); err != nil {
-			errs = append(errs, ValidationError{Line: extractYAMLErrorLine(err.Error()), Message: err.Error()})
+			line, col := extractYAMLErrorPos(err.Error())
+			errs = append(errs, ValidationError{Line: line, Column: col, Message: err.Error()})
 		}
 		if len(errs) == 0 {
-			if strictErr := strictValidateByFileName(path, content); strictErr != nil {
-				errs = append(errs, ValidationError{Line: extractYAMLErrorLine(strictErr.Error()), Message: strictErr.Error()})
+			if strictErr := strictValidateByFileNameWithBase(p.BaseDir, path, content); strictErr != nil {
+				line, col := extractYAMLErrorPos(strictErr.Error())
+				errs = append(errs, ValidationError{
+					Line:    line,
+					Column:  col,
+					Field:   extractValidationField(strictErr.Error()),
+					Message: strictErr.Error(),
+				})
 			}
 		}
 	default:
@@ -314,6 +341,10 @@ func isServiceLevelExtensionPath(path string) bool {
 // struct 严格校验未知字段。未知类型（非 service.yaml/meta.yaml/env.yaml/config.yaml）
 // 只做语法校验，不做字段校验。
 func strictValidateByFileName(path string, content []byte) error {
+	return strictValidateByFileNameWithBase("", path, content)
+}
+
+func strictValidateByFileNameWithBase(baseDir, path string, content []byte) error {
 	base := strings.ToLower(filepath.Base(path))
 	switch base {
 	case "service.yaml":
@@ -337,12 +368,25 @@ func strictValidateByFileName(path string, content []byte) error {
 		var ef config.EnvFile
 		return config.StrictUnmarshal(content, &ef, config.DefaultSafeYAMLOptions)
 	case "config.yaml":
+		// K-04-3：仅对根 config.yaml（及单测传入的 "/config.yaml"/"config.yaml"）按主配置校验，
+		// 避免 services/extensions/env/assets/systems 业务子目录中的同名 config.yaml 被误当主配置校验
+		if baseDir != "" {
+			cleanPath := filepath.Clean(path)
+			cleanRoot := filepath.Clean(filepath.Join(baseDir, "config.yaml"))
+			if cleanPath != cleanRoot && cleanPath != "config.yaml" && cleanPath != "/config.yaml" {
+				return nil
+			}
+		}
 		var cfg config.Config
 		if err := config.StrictUnmarshal(content, &cfg, config.DefaultSafeYAMLOptions); err != nil {
 			return err
 		}
 		config.SetDefaults(&cfg)
-		return config.ValidateConfig(&cfg)
+		if err := config.ValidateConfig(&cfg); err != nil {
+			return err
+		}
+		// K-06-1：增量写入/校验入口严格拒绝非法 ignore_commands
+		return config.ValidateOrphanIgnoreCommands(&cfg.Settings.OrphanGuard)
 	case "system.yaml":
 		var sc config.SystemConfig
 		if err := config.StrictUnmarshal(content, &sc, config.DefaultSafeYAMLOptions); err != nil {

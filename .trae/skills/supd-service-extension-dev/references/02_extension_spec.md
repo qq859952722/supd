@@ -94,6 +94,10 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 
 ```yaml
 # 1. on_demand — 手动触发（UI 按钮或 API 调用）
+#    - enabled: false 的扩展不可通过 API/CLI/WebUI 执行（返回 400）
+#    - POST /api/extensions/<name>/run 支持可选 timeout_seconds（正整数，<= 全局硬上限，仅本次生效）
+#    - dry_run=true 会真实执行一次，但不落盘运行日志且不记入运行历史
+#    - CLI: supd ext list/show 默认表格输出，传 -o json 输出 JSON；supd orphans clean --all 非交互需加 --yes
 triggers:
   on_demand: true
 

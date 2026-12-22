@@ -10,6 +10,7 @@ import { useQuery } from '@tanstack/react-query'
 import { apiGet } from '@/lib/api-client'
 import { Play, Square, RotateCw, FileText, X, Loader2, Eraser, XCircle } from 'lucide-react'
 import { useState } from 'react'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
 import { useHTTPProbe, sortAndLimitPorts } from '@/lib/http-probe'
 import { useServiceActions } from '@/hooks/useServiceActions'
@@ -157,6 +158,7 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
 // 服务卡片的历史日志对话框
 function ServiceCardHistoryDialog({ serviceName, onClose }: { serviceName: string; onClose: () => void }) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+  useEscapeKey(true, onClose)
 
   const { data: historyData, isLoading } = useQuery({
     queryKey: ['service-ext-runs-card', serviceName],
@@ -187,7 +189,12 @@ function ServiceCardHistoryDialog({ serviceName, onClose }: { serviceName: strin
   const runs = Array.isArray(historyData) ? historyData : []
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${serviceName} 运行历史`}
+    >
       <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
       <div className="relative z-10 w-full max-w-4xl max-h-[80vh] flex flex-col rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
         <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-5 py-3">
@@ -195,7 +202,7 @@ function ServiceCardHistoryDialog({ serviceName, onClose }: { serviceName: strin
             <FileText className="h-4 w-4 text-[var(--color-text-tertiary)]" />
             <h3 className="text-sm font-semibold text-[var(--color-text-primary)]">{serviceName} — 运行历史</h3>
           </div>
-          <button onClick={onClose} className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]">
+          <button onClick={onClose} aria-label="关闭" className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]">
             <X className="h-4 w-4" />
           </button>
         </div>

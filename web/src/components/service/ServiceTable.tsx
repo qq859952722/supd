@@ -12,6 +12,7 @@ import { Play, Square, RotateCw, FileText, X, Loader2, Terminal, Eraser, XCircle
 import { toast } from '@/components/ui/Toast'
 import { useState } from 'react'
 import { useNavigate } from 'react-router'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { useHTTPProbe, sortAndLimitPorts, type ProbedPortInfo } from '@/lib/http-probe'
 import { useServiceActions } from '@/hooks/useServiceActions'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
@@ -140,9 +141,15 @@ function ServiceHistoryDialog({ serviceName, onClose }: { serviceName: string; o
   })
 
   const runs = Array.isArray(historyData) ? historyData : []
+  useEscapeKey(true, onClose)
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${serviceName} 运行历史`}
+    >
       <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
       <div className="relative z-10 w-full max-w-4xl max-h-[80vh] flex flex-col rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
         <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-5 py-3">
@@ -150,7 +157,7 @@ function ServiceHistoryDialog({ serviceName, onClose }: { serviceName: string; o
             <FileText className="h-4 w-4 text-[var(--color-text-tertiary)]" />
             <h3 className="text-sm font-semibold text-[var(--color-text-primary)]">{serviceName} — 运行历史</h3>
           </div>
-          <button onClick={onClose} className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]">
+          <button onClick={onClose} aria-label="关闭" className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]">
             <X className="h-4 w-4" />
           </button>
         </div>

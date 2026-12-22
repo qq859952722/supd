@@ -122,7 +122,7 @@
 - **DEV-003**：ProcessManager/EventRingBuffer/TaskHistory 等使用 sync.Mutex（合理例外）
 - **DEV-004**：api/interfaces.go 定义13个接口（符合Go惯用法）
 - **DEV-005**：服务级扩展默认run_as未完整接入（显式run_as已生效）
-- **DEV-008**：API端点104个 vs 初版规格65个（含操作中心/通知中心/虚拟系统/孤儿与空间防爆盘等 v0.2–v0.3 演进端点，已确认保留）
+- **DEV-008**：API端点106个 vs 初版规格65个（含操作中心/通知中心/虚拟系统/孤儿与空间防爆盘等 v0.2–v0.3 演进端点，及 `/api/health/`、`/api/auth/verify/` 尾斜杠兼容路由，已确认保留）
 
 ---
 

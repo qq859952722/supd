@@ -4,10 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/logging"
+	"github.com/supdorg/supd/internal/watch"
 )
 
 // setupTestDir 创建测试所需的临时目录和最小 config.yaml
@@ -675,5 +678,156 @@ func TestBootstrap_Cleanup_NilResult(t *testing.T) {
 	b := NewBootstrap(BootstrapConfig{})
 	// 未调用 Run，b.result 为 nil，Cleanup 应安全返回
 	b.Cleanup()
+}
+
+// TestBootstrap_UpdateServiceLoggersAndDisabledNoFile 验证 NEW-02 与 OBS-01：
+// 1. autostart 服务 logging.enabled: false 启动时不创建目录和 0 字节 current 文件；
+// 2. UpdateServiceLoggers 热切换 false→true 后开始落盘，true→false 后停止新增写入；
+// 3. rebuildLogger 尊重最新的 serviceLogEnabled 策略。
+func TestBootstrap_UpdateServiceLoggersAndDisabledNoFile(t *testing.T) {
+	baseDir, logDir := setupTestDir(t)
+	writeService(t, baseDir, "nolog-svc", `name: nolog-svc
+version: "1.0"
+command:
+  - sleep
+  - "60"
+logging:
+  enabled: false
+`)
+
+	cfg := BootstrapConfig{
+		ConfigPath: filepath.Join(baseDir, "config.yaml"),
+		BaseDir:    baseDir,
+		LogDir:     logDir,
+	}
+	b := NewBootstrap(cfg)
+	result, err := b.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Bootstrap.Run() error = %v", err)
+	}
+	defer cleanupBootstrap(t, result)
+
+	b.loggersMu.RLock()
+	logger, ok := result.Loggers["nolog-svc"]
+	b.loggersMu.RUnlock()
+	if !ok || logger == nil {
+		t.Fatal("expected ServiceLogger to be mounted for hot-toggle even when enabled=false")
+	}
+	if logger.IsEnabled() {
+		t.Fatal("expected logger.IsEnabled() == false on startup")
+	}
+
+	svcLogDir := filepath.Join(logDir, "services", "nolog-svc")
+	logger.WriteLine("info", "suppressed-initial")
+	if _, err := os.Stat(svcLogDir); !os.IsNotExist(err) {
+		t.Fatalf("disabled autostart service should not create log dir/file, err=%v", err)
+	}
+
+	makeDiscovery := func(enabled bool) *watch.DiscoveryResult {
+		e := enabled
+		return &watch.DiscoveryResult{
+			Services: map[string]*watch.ServiceEntry{
+				"nolog-svc": {
+					Config: &config.ServiceConfig{
+						Name: "nolog-svc",
+						Logging: &config.LoggingConfig{
+							Enabled:   &e,
+							MaxSizeMB: 2,
+							MaxFiles:  3,
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// 热切换 false → true
+	b.UpdateServiceLoggers(makeDiscovery(true))
+	if !logger.IsEnabled() {
+		t.Fatal("expected logger.IsEnabled() == true after UpdateServiceLoggers(true)")
+	}
+	logger.WriteLine("info", "visible-after-enable")
+
+	// 热切换 true → false
+	b.UpdateServiceLoggers(makeDiscovery(false))
+	if logger.IsEnabled() {
+		t.Fatal("expected logger.IsEnabled() == false after UpdateServiceLoggers(false)")
+	}
+	logger.WriteLine("info", "suppressed-after-disable")
+
+	if err := logger.Close(); err != nil {
+		t.Fatalf("logger.Close() failed: %v", err)
+	}
+	content, err := os.ReadFile(logger.LogPath())
+	if err != nil {
+		t.Fatalf("ReadFile(%s) failed: %v", logger.LogPath(), err)
+	}
+	text := string(content)
+	if !strings.Contains(text, "visible-after-enable") {
+		t.Fatalf("expected 'visible-after-enable' in log, got %q", text)
+	}
+	if strings.Contains(text, "suppressed-initial") || strings.Contains(text, "suppressed-after-disable") {
+		t.Fatalf("disabled log lines must not be written, got %q", text)
+	}
+
+	// 验证 rebuildLogger 尊重 serviceLogEnabled=false
+	pr1, pw1, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe stdout: %v", err)
+	}
+	pr2, pw2, err := os.Pipe()
+	if err != nil {
+		_ = pr1.Close()
+		_ = pw1.Close()
+		t.Fatalf("os.Pipe stderr: %v", err)
+	}
+	defer pw1.Close()
+	defer pw2.Close()
+	fakeProc := &Process{stdout: pr1, stderr: pr2}
+	b.rebuildLogger("nolog-svc", fakeProc, 0, 0)
+	b.loggersMu.RLock()
+	rebuilt := result.Loggers["nolog-svc"]
+	b.loggersMu.RUnlock()
+	if rebuilt == nil || rebuilt.IsEnabled() {
+		t.Fatalf("expected rebuilt logger to stay disabled (serviceLogEnabled=false)")
+	}
+	_ = pw1.Close()
+	_ = pw2.Close()
+	rebuilt.Wait()
+	_ = rebuilt.Close()
+}
+
+// TestBootstrap_WriteServiceLogFallbackRespectsDisabled 验证 OBS-01 兜底路径：
+// 当 Loggers 中尚无条目且 logging.enabled=false（来自 Discovery 或缓存）时，
+// writeServiceLog 不得创建日志目录或文件。
+func TestBootstrap_WriteServiceLogFallbackRespectsDisabled(t *testing.T) {
+	logDir := t.TempDir()
+	disabled := false
+	disc := &watch.DiscoveryResult{
+		Services: map[string]*watch.ServiceEntry{
+			"nolog-fail": {
+				Name: "nolog-fail",
+				Config: &config.ServiceConfig{
+					Logging: &config.LoggingConfig{Enabled: &disabled},
+				},
+			},
+		},
+	}
+	b := &Bootstrap{
+		cfg:    BootstrapConfig{LogDir: logDir},
+		result: &BootstrapResult{Discovery: disc, Loggers: make(map[string]*logging.ServiceLogger)},
+	}
+
+	b.writeServiceLog("nolog-fail", "error", "start failed")
+	if _, err := os.Stat(filepath.Join(logDir, "services", "nolog-fail")); !os.IsNotExist(err) {
+		t.Fatalf("expected no log dir when logging.enabled=false via Discovery, err=%v", err)
+	}
+
+	// 仅经由 serviceLogEnabled 缓存禁用的场景也不得落盘
+	b.serviceLogEnabled = map[string]bool{"cached-disabled": false}
+	b.writeServiceLog("cached-disabled", "error", "start failed")
+	if _, err := os.Stat(filepath.Join(logDir, "services", "cached-disabled")); !os.IsNotExist(err) {
+		t.Fatalf("expected no log dir when logging.enabled=false via cache, err=%v", err)
+	}
 }
 

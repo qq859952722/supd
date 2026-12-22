@@ -67,6 +67,12 @@ type TriggerContext struct {
 	OperationExecutionID string
 	// OperationPhase 操作阶段 global|service（SUPD_OPERATION_PHASE）。
 	OperationPhase string
+	// DryRun 试运行标记（内部字段，非配置文件字段）：真实执行一次，跳过磁盘日志与 runResults 落盘（WP2-03）。
+	DryRun bool
+	// TimeoutOverrideSeconds 试运行单次自定义超时（秒，内部字段；受 hardLimitSeconds 钳制，WP2-04）。
+	TimeoutOverrideSeconds int
+	// OnStart 进程真正启动执行时的回调（用于 WP2-02 pending→running 与 WP2-06 operation_run running 推进）。
+	OnStart func()
 }
 
 // shanghaiLocation SUPD_TRIGGER_TIME 注入时使用的固定时区（CST +08:00）。

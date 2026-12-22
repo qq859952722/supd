@@ -363,6 +363,8 @@ func TestIsolationReadOnlyHostSystem(t *testing.T) {
 	}
 	svcWriteTarget := filepath.Join(svcDir, "writable.txt")
 	hostROTarget := "/etc/supd-ro-host-test-should-fail"
+	extraMountSrc := t.TempDir()
+	extraMountTarget := t.TempDir()
 
 	svcEntry := &watch.ServiceEntry{
 		Name:       "ro-host-svc",
@@ -372,6 +374,7 @@ func TestIsolationReadOnlyHostSystem(t *testing.T) {
 			Version:            "1.0.0",
 			Command:            config.CommandArgs{helperBin, "inspect", svcWriteTarget, hostROTarget},
 			ReadOnlyHostSystem: true,
+			Mounts:             []string{extraMountSrc + ":" + extraMountTarget + ":ro"},
 		},
 	}
 

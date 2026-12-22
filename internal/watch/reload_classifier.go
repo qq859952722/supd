@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -128,6 +129,12 @@ func detectFileType(filePath string) string {
 		if pathContainsComponent(dir, "extensions") {
 			return "extension_env"
 		}
+		// WP4-EX-3：自定义 extension_dirs 下的 env.yaml（父目录非 env 且同级存在 meta.yaml）
+		if filepath.Base(dir) != "env" {
+			if _, err := os.Stat(filepath.Join(dir, "meta.yaml")); err == nil {
+				return "extension_env"
+			}
+		}
 		return "global_env"
 	}
 
@@ -159,8 +166,17 @@ func pathContainsComponent(dir, name string) bool {
 // classifyServiceChange 对比 ServiceConfig 各字段变更，按分类表归类
 // REQ-F-027: 需求规格说明书2.4.3节 service.yaml 分类表
 func classifyServiceChange(filePath string, old, new_ *config.ServiceConfig) []ClassifiedChange {
-	if old == nil || new_ == nil {
+	if old == nil && new_ == nil {
 		return nil
+	}
+	if old == nil || new_ == nil {
+		// WP4-EX-4：单侧 nil 表示 service.yaml 解析状态发生转换（启动损坏→修复好，或好→坏）
+		return []ClassifiedChange{{
+			File:     filePath,
+			Category: CategoryImmediate,
+			Fields:   []string{"service"},
+			Detail:   "service.yaml 解析状态变更",
+		}}
 	}
 	var changes []ClassifiedChange
 
@@ -318,6 +334,10 @@ func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) [
 	if old.Description != new_.Description {
 		immediateFields = append(immediateFields, "description")
 	}
+	// A-06-1：补齐扩展 ui.* 变更可见性（按有效默认值比较）
+	if !extensionUIEqual(old.UI, new_.UI) {
+		immediateFields = append(immediateFields, "ui")
+	}
 	if len(immediateFields) > 0 {
 		changes = append(changes, ClassifiedChange{
 			File:     filePath,
@@ -448,6 +468,23 @@ func classifyConfigChange(filePath string, old, new_ *config.Config) []Classifie
 		})
 	}
 
+	// A-06-2：env_files / runtimes 变更不影响已运行服务，仅对新启动的服务/扩展生效
+	nextStartFields := []string{}
+	if !sliceEqual(old.EnvFiles, new_.EnvFiles) {
+		nextStartFields = append(nextStartFields, "env_files")
+	}
+	if !stringMapEqual(old.Runtimes, new_.Runtimes) {
+		nextStartFields = append(nextStartFields, "runtimes")
+	}
+	if len(nextStartFields) > 0 {
+		changes = append(changes, ClassifiedChange{
+			File:     filePath,
+			Category: CategoryImmediate,
+			Fields:   nextStartFields,
+			Detail:   "不影响已运行服务，新启动的服务/扩展生效",
+		})
+	}
+
 	// defaults.restart → Immediate
 	if !restartEqual(&old.Defaults.Restart, &new_.Defaults.Restart) {
 		changes = append(changes, ClassifiedChange{
@@ -499,7 +536,32 @@ func classifySystemChange(filePath string, old, new_ *config.SystemConfig) []Cla
 			Detail:   "重启绑定该虚拟系统的服务后生效",
 		})
 	}
+	// A-06-4：description 仅展示用途，单独归 Immediate，绝不触发绑定服务「需重启」提示
+	if old.Description != new_.Description {
+		changes = append(changes, ClassifiedChange{
+			File:     filePath,
+			Category: CategoryImmediate,
+			Fields:   []string{"description"},
+			Detail:   "立即生效",
+		})
+	}
 	return changes
+}
+
+func extensionUIEqual(a, b config.UIConfig) bool {
+	showLogs := func(u config.UIConfig) bool {
+		if u.ShowLogs == nil {
+			return true
+		}
+		return *u.ShowLogs
+	}
+	btnStyle := func(u config.UIConfig) string {
+		if u.ButtonStyle == "" {
+			return "default"
+		}
+		return u.ButtonStyle
+	}
+	return showLogs(a) == showLogs(b) && btnStyle(a) == btnStyle(b) && a.Icon == b.Icon
 }
 
 func stringMapEqual(a, b map[string]string) bool {

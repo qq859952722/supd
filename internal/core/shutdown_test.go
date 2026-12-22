@@ -918,8 +918,8 @@ func TestShutdownCoordinator_SetPreStopHook(t *testing.T) {
 	sc := NewShutdownCoordinator(pm, dg, sms, stopCfgs, 30)
 
 	called := atomic.Bool{}
-	sc.SetPreStopHook(func(serviceName string, servicePID int) func() error {
-		return func() error {
+	sc.SetPreStopHook(func(serviceName string, servicePID int) func(context.Context) error {
+		return func(context.Context) error {
 			if serviceName != "test-svc" {
 				t.Errorf("expected serviceName test-svc, got %s", serviceName)
 			}

@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 
 	"github.com/supdorg/supd/internal/guard"
 )
@@ -15,6 +18,7 @@ var (
 	orphansRefresh bool
 	orphansForce   bool
 	orphansAll     bool
+	orphansYes     bool
 )
 
 var orphansCmd = &cobra.Command{
@@ -51,6 +55,7 @@ func init() {
 	orphansKillCmd.Flags().BoolVarP(&orphansForce, "force", "f", false, "直接发送 SIGKILL 强制杀死")
 	orphansCleanCmd.Flags().BoolVar(&orphansAll, "all", false, "清理全部未豁免孤儿（含关联运行中服务的脱管进程）")
 	orphansCleanCmd.Flags().BoolVarP(&orphansForce, "force", "f", false, "直接发送 SIGKILL 强制杀死")
+	orphansCleanCmd.Flags().BoolVarP(&orphansYes, "yes", "y", false, "配合 --all 使用时跳过二次确认")
 
 	orphansCmd.AddCommand(orphansListCmd)
 	orphansCmd.AddCommand(orphansKillCmd)
@@ -139,6 +144,19 @@ func runOrphansClean(cmd *cobra.Command, args []string) error {
 	scope := "residual"
 	if orphansAll {
 		scope = "all"
+		// H-07-1：--all 会清理关联运行中服务的脱管孤儿，未传 --yes 时进行二次确认（不强制绑定 --force，保留优雅 SIGTERM）
+		if !orphansYes {
+			if _, ttyErr := unix.IoctlGetTermios(int(os.Stdin.Fd()), unix.TCGETS); ttyErr == nil {
+				fmt.Fprint(os.Stderr, "警告：--all 将清理全部未豁免孤儿（含运行中服务的脱管进程）。确认继续？[y/N]: ")
+				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				ans := strings.ToLower(strings.TrimSpace(line))
+				if ans != "y" && ans != "yes" {
+					return fmt.Errorf("已取消操作")
+				}
+			} else {
+				return fmt.Errorf("--all 涉及运行中服务的脱管进程，非交互环境下请显式添加 --yes 确认")
+			}
+		}
 	}
 	client := getAPIClient()
 	if err := client.CheckSupdRunning(); err != nil {

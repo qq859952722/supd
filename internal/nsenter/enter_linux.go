@@ -428,15 +428,37 @@ func remountReadOnlyRecursive(dir string) error {
 	submounts := listSubmounts(dir)
 	for _, sub := range submounts {
 		if err := remountReadOnly(sub); err != nil {
-			// 非特权 user namespace 中部分内核虚拟或不可访问子挂载可能返回 EPERM/EINVAL，
-			// 但常规绑定挂载（如 /etc/hosts）必须成功。仅忽略不存在的瞬时挂载点。
 			if errors.Is(err, syscall.ENOENT) {
 				continue
+			}
+			// A-11-1：非特权 user namespace 下部分子挂载可能返回 EPERM/EINVAL
+			// 先确认目标是否已为只读；仍可写时仅对内核虚拟文件系统告警放行，严防常规可写 bind mount 逃逸（H-06-2）
+			if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EINVAL) {
+				var st unix.Statfs_t
+				if sErr := unix.Statfs(sub, &st); sErr == nil && st.Flags&unix.ST_RDONLY != 0 {
+					continue
+				}
+				if isVirtualFSType(sub) {
+					fmt.Fprintf(os.Stderr, "supd nsenter: warn: skip read-only remount for virtual submount %s: %v\n", sub, err)
+					continue
+				}
 			}
 			return fmt.Errorf("remount submount %s read-only: %w", sub, err)
 		}
 	}
 	return nil
+}
+
+func isVirtualFSType(target string) bool {
+	var st unix.Statfs_t
+	if err := unix.Statfs(target, &st); err != nil {
+		return false
+	}
+	switch uint64(st.Type) {
+	case unix.PROC_SUPER_MAGIC, unix.SYSFS_MAGIC, unix.CGROUP_SUPER_MAGIC, unix.CGROUP2_SUPER_MAGIC, unix.DEVPTS_SUPER_MAGIC, unix.TMPFS_MAGIC:
+		return true
+	}
+	return false
 }
 
 // listSubmounts 从 /proc/self/mountinfo 提取位于 dir 下的所有去重子挂载点路径。

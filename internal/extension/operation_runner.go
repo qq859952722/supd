@@ -392,6 +392,15 @@ func (r *OperationRunner) submitOne(ctx context.Context, data *opExec, s opSubmi
 			NotificationTopicID:  data.topicID,
 			OperationExecutionID: data.executionID,
 			OperationPhase:       s.phase,
+			OnStart: func() {
+				// WP2-06：真正启动执行时才将 operation_run 推进到 running 并记录真实 started_at
+				if r.store != nil {
+					now := time.Now().UnixMilli()
+					if err := r.store.UpdateRunState(context.Background(), s.runID, string(TaskRunning), &now, nil); err != nil {
+						r.logger.Warn("update operation run running state failed", "run_id", s.runID, "error", err)
+					}
+				}
+			},
 		},
 	}
 	accepted, _ := r.gateway.SubmitRun(spec, s.runID)

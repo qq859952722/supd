@@ -163,6 +163,61 @@ func (d *Discovery) warnMissingDependencies(result *DiscoveryResult) {
 }
 
 // discoverSystems 扫描 baseDir/systems/ 发现虚拟系统。
+// resolveEntryDir 检查目录项是否为实体目录或工作区内的合法目录 symlink（A-08-1）。
+// 悬空/循环/越界 symlink 记入 result.Errors；指向普通文件的 symlink 静默跳过。
+func (d *Discovery) resolveEntryDir(parentDir string, entry os.DirEntry, result *DiscoveryResult) (string, bool) {
+	if entry.IsDir() {
+		return filepath.Join(parentDir, entry.Name()), true
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return "", false
+	}
+	fullPath := filepath.Join(parentDir, entry.Name())
+	resolved, err := filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		result.Errors = append(result.Errors, DiscoveryError{
+			Path:    fullPath,
+			Message: fmt.Sprintf("invalid symlink directory: %v", err),
+		})
+		return "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		result.Errors = append(result.Errors, DiscoveryError{
+			Path:    fullPath,
+			Message: fmt.Sprintf("stat symlink target failed: %v", err),
+		})
+		return "", false
+	}
+	if !info.IsDir() {
+		return "", false
+	}
+	// 安全边界：仅允许跟随指向工作区或父扫描根内的目录 symlink，阻止逃逸
+	allowedRoot := d.baseDir
+	if baseAbs, bErr := filepath.EvalSymlinks(d.baseDir); bErr == nil && baseAbs != "" {
+		allowedRoot = baseAbs
+	}
+	parentAbs := parentDir
+	if pAbs, pErr := filepath.EvalSymlinks(parentDir); pErr == nil && pAbs != "" {
+		parentAbs = pAbs
+	}
+	within := func(root, target string) bool {
+		if root == "" {
+			return false
+		}
+		rel, rErr := filepath.Rel(root, target)
+		return rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if !within(allowedRoot, resolved) && !within(parentAbs, resolved) {
+		result.Errors = append(result.Errors, DiscoveryError{
+			Path:    fullPath,
+			Message: "symlink target escapes allowed workspace directory",
+		})
+		return "", false
+	}
+	return fullPath, true
+}
+
 func (d *Discovery) discoverSystems(result *DiscoveryResult) {
 	systemsDir := filepath.Join(d.baseDir, "systems")
 	entries, err := os.ReadDir(systemsDir)
@@ -178,7 +233,7 @@ func (d *Discovery) discoverSystems(result *DiscoveryResult) {
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if _, ok := d.resolveEntryDir(systemsDir, entry, result); !ok {
 			continue
 		}
 		sysName := entry.Name()
@@ -271,7 +326,7 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if _, ok := d.resolveEntryDir(servicesDir, entry, result); !ok {
 			continue
 		}
 
@@ -368,7 +423,7 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if _, ok := d.resolveEntryDir(extDir, entry, result); !ok {
 			continue
 		}
 
@@ -501,7 +556,7 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if _, ok := d.resolveEntryDir(svcExtDir, entry, result); !ok {
 			continue
 		}
 

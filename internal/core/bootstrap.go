@@ -73,8 +73,9 @@ type Bootstrap struct {
 	// B-01-RACE 修复：保护 BootstrapResult 的 Loggers/RestartEngines/CancelFuncs maps
 	// 主 goroutine 在 startAutostartServices 中写入，supervisor goroutine 在
 	// writeServiceLog/restart 路径中读取或写入，需要 mutex 防止数据竞态
-	loggersMu        sync.RWMutex
-	restartEnginesMu sync.RWMutex
+	loggersMu         sync.RWMutex
+	serviceLogEnabled map[string]bool // NEW-02：缓存各服务 logging.enabled 供热重载与崩溃重启 rebuildLogger 复用
+	restartEnginesMu  sync.RWMutex
 	cancelFuncsMu    sync.RWMutex
 	aborted          atomic.Bool
 	dependableMu     sync.RWMutex
@@ -490,7 +491,7 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 		ServiceEntry:    svcEntry,
 		EnvFiles:        b.result.Config.EnvFiles,
 		RuntimeRegistry: b.result.RuntimeRegistry,
-		Systems:         b.result.Discovery.Systems,
+		Systems:         b.result.Discovery.SystemsSnapshot(),
 		ExtraFiles:      extraFiles,
 	})
 	if err != nil {
@@ -543,29 +544,32 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 
 	// 创建并启动服务日志器
 	// REQ-F-010: per-service logger goroutine
-	// K-01-3 修复：尊重 service.yaml logging.enabled: false（禁用落盘日志时仅排水管道防阻塞）
-	var svcLogger *logging.ServiceLogger
+	// K-01-3 / NEW-02 修复：始终尽量挂载可热切换的 ServiceLogger，logging.enabled: false 时仅排水解析 notify 不落盘
 	logEnabled := svcEntry.Config.Logging == nil || svcEntry.Config.Logging.Enabled == nil || *svcEntry.Config.Logging.Enabled
-	if !logEnabled {
+	b.loggersMu.Lock()
+	if b.serviceLogEnabled == nil {
+		b.serviceLogEnabled = make(map[string]bool)
+	}
+	b.serviceLogEnabled[name] = logEnabled
+	b.loggersMu.Unlock()
+
+	var svcLogger *logging.ServiceLogger
+	logBaseDir := filepath.Join(b.cfg.LogDir, "services")
+	maxSizeMB, maxFiles := 0, 0
+	if cfg := svcEntry.Config.Logging; cfg != nil {
+		maxSizeMB, maxFiles = cfg.MaxSizeMB, cfg.MaxFiles
+	}
+	svcLogger, err = logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
+	if err != nil {
+		slog.Error("create service logger failed",
+			"service", name, "error", err)
+		// C-04-3 修复：logger 创建失败时启动轻量排水协程，防止子进程写满 64KB 管道缓冲阻塞
 		DrainProcessPipes(proc)
 	} else {
-		logBaseDir := filepath.Join(b.cfg.LogDir, "services")
-		maxSizeMB, maxFiles := 0, 0
-		if cfg := svcEntry.Config.Logging; cfg != nil {
-			maxSizeMB, maxFiles = cfg.MaxSizeMB, cfg.MaxFiles
-		}
-		svcLogger, err = logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
-		if err != nil {
-			slog.Error("create service logger failed",
-				"service", name, "error", err)
-			// C-04-3 修复：logger 创建失败时启动轻量排水协程，防止子进程写满 64KB 管道缓冲阻塞
-			DrainProcessPipes(proc)
-		} else {
-			svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
-			b.loggersMu.Lock()
-			result.Loggers[name] = svcLogger
-			b.loggersMu.Unlock()
-		}
+		svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
+		b.loggersMu.Lock()
+		result.Loggers[name] = svcLogger
+		b.loggersMu.Unlock()
 	}
 
 	// REQ-F-008: 创建并立即注册重启策略引擎
@@ -832,18 +836,28 @@ func BuildRestartEngine(cfg *config.Config, svcConfig *config.ServiceConfig) *Re
 
 // writeServiceLog 向服务日志文件写入自定义消息
 func (b *Bootstrap) writeServiceLog(name string, level, message string) {
-	// B-01-RACE 修复：读 Loggers map 时加读锁，防止与 startAutostartServices 写入竞态
 	b.loggersMu.RLock()
 	logger, ok := b.result.Loggers[name]
+	cachedEnabled, hasCached := b.serviceLogEnabled[name]
 	b.loggersMu.RUnlock()
 	if ok {
 		logger.WriteLine(level, message)
 		return
 	}
-	// 没有 ServiceLogger 实例，直接写入日志文件
-	// N-G-01 修复：使用默认轮转参数（writeServiceLog 无 svcConfig 上下文）
+	// 没有 ServiceLogger 实例时，仍须尊重服务的 logging.enabled 策略（避免启动失败创建多余文件）
+	enabled := true
+	if hasCached {
+		enabled = cachedEnabled
+	} else if b.result != nil && b.result.Discovery != nil {
+		if svcEntry, exists := b.result.Discovery.Services[name]; exists && svcEntry.Config != nil && svcEntry.Config.Logging != nil && svcEntry.Config.Logging.Enabled != nil {
+			enabled = *svcEntry.Config.Logging.Enabled
+		}
+	}
+	if !enabled {
+		return
+	}
 	logBaseDir := filepath.Join(b.cfg.LogDir, "services")
-	logger, err := logging.NewServiceLogger(name, logBaseDir, 0, 0)
+	logger, err := logging.NewServiceLoggerWithEnabled(name, logBaseDir, 0, 0, true)
 	if err != nil {
 		slog.Error("create service logger for error message failed", "service", name, "error", err)
 		return
@@ -870,7 +884,7 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 		RuntimeRegistry: b.result.RuntimeRegistry,
 		BaseDir:  b.cfg.BaseDir,
 		EnvFiles: b.result.Config.EnvFiles,
-		Systems:  b.result.Discovery.Systems,
+		Systems:  b.result.Discovery.SystemsSnapshot(),
 		BuildEnv: func(n string) []string {
 			return BuildServiceProcessEnv(b.cfg.BaseDir, n, b.result.Config.EnvFiles)
 		},
@@ -905,7 +919,7 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 					ServiceEntry:    entry,
 					EnvFiles:        b.result.Config.EnvFiles,
 					RuntimeRegistry: b.result.RuntimeRegistry,
-					Systems:         b.result.Discovery.Systems,
+					Systems:         b.result.Discovery.SystemsSnapshot(),
 				})
 				if err == nil {
 					isolation = spec
@@ -924,19 +938,63 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 	RunSupervisor(ctx, name, svcEntry, sm, proc, engine, callbacks)
 }
 
-// rebuildLogger 关闭旧日志器，创建并启动新日志器
+// UpdateServiceLoggers 热重载时原地更新由 Bootstrap 启动的运行中服务日志开关与轮转参数（NEW-02）。
+func (b *Bootstrap) UpdateServiceLoggers(discovery *watch.DiscoveryResult) {
+	if b == nil || b.result == nil || discovery == nil {
+		return
+	}
+	b.loggersMu.Lock()
+	if b.serviceLogEnabled == nil {
+		b.serviceLogEnabled = make(map[string]bool)
+	}
+	for name, svcEntry := range discovery.Services {
+		if svcEntry == nil || svcEntry.Config == nil {
+			continue
+		}
+		logEnabled := svcEntry.Config.Logging == nil || svcEntry.Config.Logging.Enabled == nil || *svcEntry.Config.Logging.Enabled
+		b.serviceLogEnabled[name] = logEnabled
+	}
+	loggers := make(map[string]*logging.ServiceLogger, len(b.result.Loggers))
+	for name, l := range b.result.Loggers {
+		loggers[name] = l
+	}
+	b.loggersMu.Unlock()
+
+	for name, logger := range loggers {
+		if logger == nil {
+			continue
+		}
+		svcEntry, ok := discovery.Services[name]
+		if !ok || svcEntry == nil || svcEntry.Config == nil {
+			continue
+		}
+		logEnabled := svcEntry.Config.Logging == nil || svcEntry.Config.Logging.Enabled == nil || *svcEntry.Config.Logging.Enabled
+		maxSizeMB, maxFiles := 0, 0
+		if lcfg := svcEntry.Config.Logging; lcfg != nil {
+			maxSizeMB, maxFiles = lcfg.MaxSizeMB, lcfg.MaxFiles
+		}
+		logger.SetEnabled(logEnabled)
+		logger.SetRotation(maxSizeMB, maxFiles)
+	}
+}
+
+// rebuildLogger 关闭旧日志器，创建并启动新日志器（NEW-02：尊重最新的 logging.enabled 策略）。
 // M-04-001 修复：从 superviseService 中提取为独立方法
 func (b *Bootstrap) rebuildLogger(name string, newProc *Process, maxSizeMB, maxFiles int) {
 	logBaseDir := filepath.Join(b.cfg.LogDir, "services")
 	b.loggersMu.Lock()
 	defer b.loggersMu.Unlock()
+	logEnabled := true
+	if enabled, ok := b.serviceLogEnabled[name]; ok {
+		logEnabled = enabled
+	}
 	if oldLogger, ok := b.result.Loggers[name]; ok && oldLogger != nil {
 		if closeErr := oldLogger.Close(); closeErr != nil {
 			slog.Warn("close old service logger failed on restart",
 				"service", name, "error", closeErr)
 		}
 	}
-	newLogger, loggerErr := logging.NewServiceLogger(name, logBaseDir, maxSizeMB, maxFiles)
+	newLogger, loggerErr := logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
 	if loggerErr != nil {
 		slog.Error("create service logger failed on restart",
 			"service", name, "error", loggerErr)

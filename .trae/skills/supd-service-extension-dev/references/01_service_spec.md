@@ -302,7 +302,7 @@ stop:
 - `command` 与 `readiness.check` 同时支持 POSIX shell-word 字符串格式（如 `command: bun run server.ts`）与 YAML 数组格式（均直接 `exec`，不经过 `/bin/sh -c`）。
 - `system`: 绑定 `<baseDir>/systems/<name>/` 虚拟系统，与外层 `runtime` 互斥；启用后自动挂载 `services/<svc>` 到虚拟系统内 `/opt/<svc>:rw`，`workdir` 缺省为 `/opt/<svc>`。
 - `mounts`: 服务私有路径映射列表，语法 `<source>:<target>[:ro|rw]`（默认 `rw`；相对源路径基于服务目录且禁止 `..` 逃逸；目标禁止 `/`、`/proc`、`/dev`、`/sys` 及其子路径）；叠加优先级为系统级 `mounts` < 默认 `/opt/<svc>` < 服务级 `mounts`。
-- `readonly_host_system`: 仅未配置 `system` 且配置 `mounts` 时可用，将外层系统目录 remount 为只读防止污染容器镜像层。
+- `readonly_host_system`: 仅未配置 `system` 且**至少配置 1 条 `mounts`** 时可用（无 `mounts` 时校验将拒绝），将外层系统目录 remount 为只读防止污染容器镜像层。
 - 依赖 Linux `CAP_SYS_ADMIN`（`docker-compose.yml` 需配置 `cap_add: [SYS_ADMIN]`）；维护虚拟系统使用 `supd sys import/list/clone/rm/shell` 或 Web UI 顶层菜单「虚拟系统」（支持上传 RootFS 压缩包与复制已有系统）。
 - **最佳实践**：
   1. 单静态二进制无需隔离，保持 `system` 与 `mounts` 留空（零开销原生 `fork+exec`）。
@@ -317,7 +317,7 @@ logging:
   max_size_mb: 10          # 单个日志文件上限 (默认 10MB，须 > 0)
   max_files: 5             # 轮转文件保留个数 (默认 5 个，须 > 0)
 ```
-> 服务日志写入 `<logDir>/<service>/` 目录，由 supd 进程管理；服务进程的 stdout/stderr 被重定向到日志文件。
+> 服务日志写入 `<logDir>/<service>/` 目录，由 supd 进程管理；服务进程的 stdout/stderr 被重定向到日志文件。`logging.enabled: false` 启动时采用懒创建策略，不创建目录与 0 字节 `current` 文件，仅排水并解析 stdout `::notify::`；热重载启用后首次写入按最新轮转参数落盘。
 > **stdout 通知协议**：服务进程的 **stdout** 同样支持 `::notify:: <info|success|warning|error> "<content>"`（与扩展一致，stderr 不解析），解析出的通知自动归入该服务默认通知 Topic；协议行上限 8KB，超长行按截断普通日志处理。详见 `references/02_extension_spec.md` §5 与 `05_env_spec.md` §4。
 
 ### 3.5 自定义信号 (`signals`)

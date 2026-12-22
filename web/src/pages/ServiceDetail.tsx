@@ -3,6 +3,7 @@
 // 11种边界操作 (REQ-F-040)
 
 import { useState, useMemo, useEffect } from 'react'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { useParams, Link, useSearchParams, useNavigate } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
@@ -258,6 +259,13 @@ export function ServiceDetail() {
   const [envDrawerExt, setEnvDrawerExt] = useState<string | null>(null)
   const [envDrawerAction, setEnvDrawerAction] = useState<string | undefined>(undefined)
   const [envDrawerPath, setEnvDrawerPath] = useState<string | undefined>(undefined)
+  useEscapeKey(showSignalDialog, () => setShowSignalDialog(false))
+  useEscapeKey(showExportDialog, () => setShowExportDialog(false))
+  useEscapeKey(showDeleteDialog, () => setShowDeleteDialog(false))
+  useEscapeKey(showForceStopDialog, () => setShowForceStopDialog(false))
+  useEscapeKey(showExtFormDialog, () => setShowExtFormDialog(false))
+  useEscapeKey(!!showExtDeleteDialog, () => setShowExtDeleteDialog(null))
+  useEscapeKey(!!extLogExt, () => { setExtLogExt(null); setExtLogSelectedRunId(null) })
 
   // REQ-I-006 / G-03-2 修复：服务详情与资源轮询对齐规格 10s（操作后由 invalidateQueries 即时刷新）
   const { data: service, isLoading, isError } = useQuery({
@@ -997,8 +1005,8 @@ export function ServiceDetail() {
                     </div>
                   </div>
                   {resources?.dir_quota_mb ? (
-                    <Badge variant={resources.dir_quota_exceeded ? 'danger' : 'secondary'}>
-                      配额 {formatMB(resources.dir_quota_mb)}
+                    <Badge variant={resources.dir_quota_exceeded ? 'danger' : (!resources.dir_last_scanned_at ? 'warning' : 'secondary')}>
+                      配额 {formatMB(resources.dir_quota_mb)}{!resources.dir_last_scanned_at ? ' · 待扫描/未知' : ''}
                     </Badge>
                   ) : null}
                 </div>
@@ -1558,7 +1566,12 @@ export function ServiceDetail() {
 
       {/* 发送信号对话框 */}
       {showSignalDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.service.sendSignal}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setShowSignalDialog(false)} />
           <div className="relative z-10 w-full max-w-lg rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-[var(--shadow-lg)]">
             <DialogHeader>
@@ -1621,7 +1634,12 @@ export function ServiceDetail() {
 
       {/* 导出对话框 — 默认导出 + 按规则文件导出 */}
       {showExportDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.service.export}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
           <div className="relative z-10 w-full max-w-md rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-[var(--shadow-lg)]">
             <DialogHeader>
@@ -1683,7 +1701,12 @@ export function ServiceDetail() {
 
       {/* 删除确认对话框 — REQ-2.9.12: 危险操作点击遮罩不关闭 */}
       {showDeleteDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.service.delete}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
           <div className="relative z-10 w-full max-w-lg rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-[var(--shadow-lg)]">
             <DialogHeader>
@@ -1704,7 +1727,12 @@ export function ServiceDetail() {
 
       {/* 强制停止确认弹窗 — 危险操作，点击遮罩不关闭 */}
       {showForceStopDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.service.forceStop}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
           <div className="relative z-10 w-full max-w-sm rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-md">
             <DialogHeader>
@@ -1730,9 +1758,14 @@ export function ServiceDetail() {
         </div>
       )}
 
-      {/* E-09-001: 扩展创建/编辑对话框 — 可视化表单，头部含保存按钮 */}
+      {/* 扩展创建/编辑对话框 — 可视化表单，头部含保存按钮 */}
       {showExtFormDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={editingExtName ? `编辑扩展: ${editingExtName}` : '添加扩展'}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setShowExtFormDialog(false)} />
           <div className="relative z-10 w-full max-w-2xl max-h-[80vh] flex flex-col rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
             {/* 头部 — 含标题与操作按钮（保存/关闭） */}
@@ -1970,9 +2003,14 @@ export function ServiceDetail() {
         </div>
       )}
 
-      {/* E-09-001: 扩展删除确认对话框 */}
+      {/* 扩展删除确认对话框 */}
       {showExtDeleteDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label="删除扩展"
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
           <div className="relative z-10 w-full max-w-sm rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-md">
             <DialogHeader>
@@ -1998,7 +2036,12 @@ export function ServiceDetail() {
 
       {/* 扩展运行日志对话框 — 统一左右分栏：左侧运行列表 + 右侧日志内容 */}
       {extLogExt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`扩展运行日志 ${extLogExt}`}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => { setExtLogExt(null); setExtLogSelectedRunId(null) }} />
           <div className="relative z-10 w-full max-w-5xl max-h-[85vh] flex flex-col rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
             {/* 头部 */}

@@ -431,9 +431,35 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 	if info.Meta == nil {
 		return nil, fmt.Errorf("extension %s has no meta", name)
 	}
+	// WP2-01：对齐 §2.2.14，enabled: false 的扩展完全不工作，不触发、不执行
+	if info.Meta.Enabled != nil && !*info.Meta.Enabled {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("extension %s is disabled", name))
+	}
 
 	resolvedActionID := extension.FindActionByID(info.Meta, actionID)
 	svcName := info.Service
+
+	// WP2-02 / WP2-16：serialize 策略下预检忙碌与队列满状态
+	initialState := extension.TaskRunning
+	if p.Dispatcher != nil {
+		concStr := info.Meta.Concurrency
+		if concStr == "" {
+			concStr = "replace"
+		}
+		if concCfg, parseErr := extension.ParseConcurrency(concStr); parseErr == nil && concCfg.Policy == extension.PolicySerialize {
+			trackerScope := ""
+			if svcName != "" {
+				trackerScope = svcName
+			}
+			busy, queueFull := p.Dispatcher.GetConcurrencyManager().PeekSerializeState(trackerScope, name, resolvedActionID)
+			if queueFull {
+				return nil, errors.NewServiceError(errors.ErrExtensionFailed, fmt.Sprintf("extension %s serialize queue full", name))
+			}
+			if busy {
+				initialState = extension.TaskPending
+			}
+		}
+	}
 
 	// 预生成 run_id — 异步执行模式：
 	// 1. 预记录 TaskRunning 状态到 TaskManager，使 runs API 立即返回此任务
@@ -465,12 +491,16 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 
 	triggerSource := "webui"
 	triggerUser := "webui"
+	timeoutOverride := 0
 	if tm, ok := ctx.Value(triggerMetaCtxKey{}).(triggerMeta); ok {
 		if tm.source != "" {
 			triggerSource = tm.source
 		}
 		if tm.user != "" {
 			triggerUser = tm.user
+		}
+		if tm.timeoutSeconds > 0 {
+			timeoutOverride = tm.timeoutSeconds
 		}
 	}
 
@@ -491,21 +521,34 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 		ExtensionEnvPath:          info.EnvPath,
 		ServiceLevel:              svcName != "",
 		RunID:                     runID,
+		DryRun:                    dryRun,
+		TimeoutOverrideSeconds:    timeoutOverride,
 	}
 
-	// 预记录 TaskRunning 状态（A-03-5 修复：dry_run=true 按规格 §2.11.9 真实执行一次、支持临时 env 与实时日志，
-	// 仅跳过 TaskMgr.RecordRun 不记入正式运行历史）
+	// 预记录 TaskRunning/TaskPending 状态（A-03-5 / WP2-02 / WP2-03：dry_run=true 按规格 §2.11.9 真实执行一次、
+	// 支持临时 env 与自定义超时，跳过 TaskMgr.RecordRun 与磁盘日志落盘）
 	preliminary := &extension.RunResult{
 		RunID:         runID,
 		ExtensionName: name,
 		ActionID:      resolvedActionID,
-		State:         extension.TaskRunning,
+		State:         initialState,
 		StartedAt:     time.Now(),
 		TriggerType:   "on_demand",
 		ServiceName:   svcName,
 	}
 	if !dryRun && p.TaskMgr != nil {
-		p.TaskMgr.RecordRun(preliminary)
+		taskMgr := p.TaskMgr
+		if initialState == extension.TaskPending {
+			tc.OnStart = func() {
+				if existing := taskMgr.GetRun(runID); existing != nil && existing.State == extension.TaskPending {
+					updated := *existing
+					updated.State = extension.TaskRunning
+					updated.StartedAt = time.Now()
+					taskMgr.RecordRun(&updated)
+				}
+			}
+		}
+		taskMgr.RecordRun(preliminary)
 	}
 
 	// 异步执行扩展 — 使用 AppCtx 派生的 context，不受 HTTP 请求生命周期影响

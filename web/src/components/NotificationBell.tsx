@@ -1,4 +1,4 @@
-// 节点 09-3：顶栏铃铛红点。位于全局搜索与用户菜单之间，点击导航到 /notifications。
+// 顶栏铃铛红点。位于全局搜索与用户菜单之间，点击导航到 /notifications。
 
 import { Bell } from 'lucide-react'
 import { useNavigate } from 'react-router'

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -86,10 +87,12 @@ func (s *Server) handleStartService(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(errMsg, "already running") {
 			respondError(w, errors.ErrServiceRunning, errMsg)
 		} else if strings.Contains(errMsg, "no such file") || strings.Contains(errMsg, "executable file not found") {
-			// N-01-I3 修复：命令不存在属于配置错误，返回 400 而非 500
-			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("failed to start service %s: %v", name, err))
+			// N-01-I3 / H-04-1 修复：命令不存在属于配置错误，返回 400 且脱敏宿主机绝对路径
+			slog.Warn("start service failed: executable not found", "service", name, "error", err)
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("failed to start service %s: executable not found", name))
 		} else {
-			respondError(w, errors.ErrInternal, fmt.Sprintf("failed to start service %s: %v", name, err))
+			slog.Error("start service failed", "service", name, "error", err)
+			respondError(w, errors.ErrInternal, fmt.Sprintf("failed to start service %s", name))
 		}
 		return
 	}

@@ -1,5 +1,6 @@
 import { useState, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPut, apiPost, apiDelete } from '@/lib/api-client'
 import { useAuthStore } from '@/stores/auth'
@@ -533,6 +534,8 @@ function CreateVirtualSystemModal({
     onError: (err) => toast.error(getErrorMessage(err, '复制虚拟系统失败')),
   })
 
+  useEscapeKey(!uploading && !cloneMutation.isPending, onClose)
+
   const handleFilePick = (file: File | null) => {
     setSelectedFile(file)
     if (file && !uploadName.trim()) {
@@ -594,7 +597,12 @@ function CreateVirtualSystemModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="创建虚拟系统"
+    >
       <div className="w-full max-w-lg rounded-xl border border-[var(--color-border-primary)] bg-[var(--color-surface-primary)] shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--color-border-primary)]">
@@ -606,6 +614,7 @@ function CreateVirtualSystemModal({
             type="button"
             onClick={onClose}
             disabled={uploading || cloneMutation.isPending}
+            aria-label="关闭"
             className="rounded-md p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)]"
           >
             <X className="h-4 w-4" />
@@ -844,6 +853,7 @@ function EditVirtualSystemDrawer({
   onNavigateService: (svc: string) => void
 }) {
   const [activeTab, setActiveTab] = useState<'basic' | 'env' | 'mounts'>('basic')
+  useEscapeKey(true, onClose)
   const [description, setDescription] = useState(system.description ?? '')
   const [readonly, setReadonly] = useState(!!system.readonly)
   const [inheritNet, setInheritNet] = useState(system.inherit_host_net_files ?? true)
@@ -894,7 +904,12 @@ function EditVirtualSystemDrawer({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]">
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`虚拟系统配置 ${system.name}`}
+    >
       <div className="w-full max-w-2xl h-full bg-[var(--color-surface-primary)] border-l border-[var(--color-border-primary)] shadow-2xl flex flex-col">
         {/* 抽屉头部 */}
         <div className="px-6 py-4 border-b border-[var(--color-border-primary)] flex items-start justify-between gap-3">
@@ -920,6 +935,7 @@ function EditVirtualSystemDrawer({
           <button
             type="button"
             onClick={onClose}
+            aria-label="关闭"
             className="rounded-md p-1.5 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)]"
           >
             <X className="h-4 w-4" />

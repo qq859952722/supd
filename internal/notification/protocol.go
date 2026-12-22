@@ -90,6 +90,10 @@ type PendingNotification struct {
 	ActionID      string
 	RunID         string
 	ExecutionID   string
+	// TopicKind / SourceType / SourceName 仅供后端内部模块（如守护引擎）显式指定 Topic 归类（WP2-07），脚本协议不可触达。
+	TopicKind  string
+	SourceType string
+	SourceName string
 }
 
 // NotifySink 通知接收点。实现方以有界队列/持久化写入为底层。

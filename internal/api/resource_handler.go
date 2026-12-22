@@ -253,9 +253,11 @@ func (s *Server) handleServiceProcesses(w http.ResponseWriter, r *http.Request) 
 		respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
 		return
 	}
-	var escaped []guard.OrphanProcessTree
+	escaped := []guard.OrphanProcessTree{}
 	if s.orphanGuard != nil {
-		escaped = s.orphanGuard.EscapedOrphansForService(name)
+		if got := s.orphanGuard.EscapedOrphansForService(name); got != nil {
+			escaped = got
+		}
 	}
 	if info.PID == 0 {
 		respondJSON(w, http.StatusOK, ProcessListResponse{Processes: []ProcessInfo{}, EscapedOrphans: escaped})

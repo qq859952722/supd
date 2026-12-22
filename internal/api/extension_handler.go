@@ -76,9 +76,10 @@ type ExtensionDetail struct {
 // N-03-01 修复：支持 dry_run 字段（REQ-F-037 A.2）
 // Env 字段：运行时临时环境变量（仅本次执行，不持久化到 env.yaml）
 type RunExtensionRequest struct {
-	Action string            `json:"action"`
-	DryRun bool              `json:"dry_run,omitempty"`
-	Env    map[string]string `json:"env,omitempty"`
+	Action         string            `json:"action"`
+	DryRun         bool              `json:"dry_run,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 }
 
 // ExtensionImportPreviewResponse 扩展导入预览响应（§2.12.5 两阶段导入）
@@ -447,9 +448,18 @@ func (s *Server) handleRunExtension(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	runCtx := withTriggerMetaFromRequest(r)
+	runCtx, errMsg := s.buildRunContextWithTimeout(r, req.TimeoutSeconds)
+	if errMsg != "" {
+		respondError(w, errors.ErrInvalidRequest, errMsg)
+		return
+	}
 	result, err := s.extProvider.RunExtension(runCtx, name, req.Action, serviceQuery, req.DryRun, req.Env)
 	if err != nil {
+		var se *errors.ServiceError
+		if stderrors.As(err, &se) {
+			respondProviderError(w, err)
+			return
+		}
 		respondError(w, errors.ErrExtensionFailed, err.Error())
 		return
 	}
@@ -1060,14 +1070,48 @@ func (s *Server) handleRunServiceExtension(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	runCtx := withTriggerMetaFromRequest(r)
+	// WP2-04: 服务级端点统一校验并注入可选 timeout_seconds，且识别 *ServiceError（如禁用扩展 400）
+	runCtx, errMsg := s.buildRunContextWithTimeout(r, req.TimeoutSeconds)
+	if errMsg != "" {
+		respondError(w, errors.ErrInvalidRequest, errMsg)
+		return
+	}
 	result, err := s.extProvider.RunExtension(runCtx, extName, req.Action, svcName, req.DryRun, req.Env)
 	if err != nil {
+		var se *errors.ServiceError
+		if stderrors.As(err, &se) {
+			respondProviderError(w, err)
+			return
+		}
 		respondError(w, errors.ErrExtensionFailed, err.Error())
 		return
 	}
 
 	respondJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) buildRunContextWithTimeout(r *http.Request, timeoutSeconds int) (context.Context, string) {
+	if timeoutSeconds < 0 {
+		return nil, "timeout_seconds must be positive"
+	}
+	if timeoutSeconds > 0 {
+		hardLimit := config.ExtensionHardLimitSeconds
+		if s.settingsProvider != nil {
+			if st := s.settingsProvider.GetSettings(); st != nil && st.ExtensionHardLimitSeconds > 0 {
+				hardLimit = st.ExtensionHardLimitSeconds
+			}
+		}
+		if timeoutSeconds > hardLimit {
+			return nil, fmt.Sprintf("timeout_seconds (%d) exceeds extension hard limit (%d)", timeoutSeconds, hardLimit)
+		}
+	}
+	runCtx := withTriggerMetaFromRequest(r)
+	if timeoutSeconds > 0 {
+		tm, _ := runCtx.Value(triggerMetaCtxKey{}).(triggerMeta)
+		tm.timeoutSeconds = timeoutSeconds
+		runCtx = context.WithValue(runCtx, triggerMetaCtxKey{}, tm)
+	}
+	return runCtx, ""
 }
 
 // getDisplayStateFromMeta 从 ExtensionMeta 获取展示状态
@@ -1084,8 +1128,9 @@ func getDisplayStateFromMeta(meta *config.ExtensionMeta) string {
 type triggerMetaCtxKey struct{}
 
 type triggerMeta struct {
-	source string
-	user   string
+	source         string
+	user           string
+	timeoutSeconds int
 }
 
 // withTriggerMetaFromRequest 从 HTTP 请求头提取触发来源与用户（A-05-1 修复：支持 CLI 传递 cli + 系统用户名）。

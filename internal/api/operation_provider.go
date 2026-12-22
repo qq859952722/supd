@@ -95,6 +95,11 @@ type RunOperationResult struct {
 // idemTTL Idempotency-Key 内存 TTL（硬编码 10 分钟，§十二.5.3）。
 const idemTTL = 10 * time.Minute
 
+type idemMapKey struct {
+	operationID string
+	key         string
+}
+
 type idemEntry struct {
 	executionID string
 	topicID     string
@@ -113,7 +118,7 @@ type CoreOperationProvider struct {
 	store    *store.Store
 
 	idemMu sync.Mutex
-	idem   map[string]idemEntry
+	idem   map[idemMapKey]idemEntry
 }
 
 // NewCoreOperationProvider 创建 OperationProvider。
@@ -122,7 +127,7 @@ func NewCoreOperationProvider(registry *extension.OperationRegistry, runner oper
 		registry: registry,
 		runner:   runner,
 		store:    st,
-		idem:     make(map[string]idemEntry),
+		idem:     make(map[idemMapKey]idemEntry),
 	}
 }
 
@@ -208,7 +213,8 @@ func (p *CoreOperationProvider) RunOperation(_ context.Context, id string, param
 	defer p.idemMu.Unlock()
 	if idemKey != "" {
 		p.purgeExpiredLocked()
-		if entry, ok := p.idem[idemKey]; ok {
+		mk := idemMapKey{operationID: id, key: idemKey}
+		if entry, ok := p.idem[mk]; ok {
 			return &RunOperationResult{ExecutionID: entry.executionID, TopicID: entry.topicID}, nil
 		}
 	}
@@ -226,7 +232,7 @@ func (p *CoreOperationProvider) RunOperation(_ context.Context, id string, param
 	}
 
 	if idemKey != "" {
-		p.idem[idemKey] = idemEntry{
+		p.idem[idemMapKey{operationID: id, key: idemKey}] = idemEntry{
 			executionID: outcome.ExecutionID,
 			topicID:     outcome.TopicID,
 			createdAt:   time.Now(),

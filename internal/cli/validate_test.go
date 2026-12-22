@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/supdorg/supd/internal/config"
 )
 
 // TestDoValidate_EmptyFile 测试空文件应返回错误（YAML 解析为 nil，根节点非映射）
@@ -579,5 +581,90 @@ func TestValidateResult_JSONMarshal(t *testing.T) {
 	// Errors 为空时应省略（omitempty）
 	if strings.Contains(s, `"errors"`) {
 		t.Errorf("空 errors 应被 omitempty 省略, got %s", s)
+	}
+}
+
+// TestRunValidate_ConfigExtensionHardLimit 验证 NEW-01：supd validate 同步主配置
+// extension_hard_limit_seconds 校验扩展，并在退出后恢复进程内全局硬上限。
+func TestRunValidate_ConfigExtensionHardLimit(t *testing.T) {
+	origLimit := config.GetExtensionHardLimit()
+	config.SetExtensionHardLimit(1800)
+	defer config.SetExtensionHardLimit(origLimit)
+
+	origType := validateType
+	origJSON := validateOutputJSON
+	defer func() {
+		validateType = origType
+		validateOutputJSON = origJSON
+	}()
+	validateType = ""
+	validateOutputJSON = false
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	cfgContent := `settings:
+  auth_mode: none
+  extension_hard_limit_seconds: 700
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+
+	extDir := filepath.Join(tmpDir, "extensions", "slow-ext")
+	if err := os.MkdirAll(extDir, 0755); err != nil {
+		t.Fatalf("mkdir extDir: %v", err)
+	}
+	scriptPath := filepath.Join(extDir, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho ok\n"), 0755); err != nil {
+		t.Fatalf("write run.sh: %v", err)
+	}
+	metaPath := filepath.Join(extDir, "meta.yaml")
+	metaTooHigh := `name: slow-ext
+version: "1.0.0"
+description: test
+entry: run.sh
+runtime: sh
+timeout_seconds: 900
+triggers:
+  on_demand: true
+`
+	if err := os.WriteFile(metaPath, []byte(metaTooHigh), 0644); err != nil {
+		t.Fatalf("write meta.yaml: %v", err)
+	}
+
+	origStderr := os.Stderr
+	stderrR, stderrW, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		t.Fatalf("os.Pipe: %v", pipeErr)
+	}
+	os.Stderr = stderrW
+	valErr := runValidate(nil, []string{cfgPath})
+	_ = stderrW.Close()
+	os.Stderr = origStderr
+	var stderrBuf [4096]byte
+	n, _ := stderrR.Read(stderrBuf[:])
+	_ = stderrR.Close()
+	stderrOut := string(stderrBuf[:n])
+
+	if valErr == nil {
+		t.Fatal("expected runValidate to reject timeout_seconds=900 when hard limit is 700")
+	}
+	if !strings.Contains(stderrOut, "must be <= 700") {
+		t.Fatalf("expected stderr to mention 'must be <= 700', got %q", stderrOut)
+	}
+	if got := config.GetExtensionHardLimit(); got != 1800 {
+		t.Fatalf("expected global extension hard limit to be restored to 1800, got %d", got)
+	}
+
+	// 未超上限应校验通过，且全局硬上限仍保持 1800
+	metaOK := strings.Replace(metaTooHigh, "timeout_seconds: 900", "timeout_seconds: 650", 1)
+	if err := os.WriteFile(metaPath, []byte(metaOK), 0644); err != nil {
+		t.Fatalf("rewrite meta.yaml: %v", err)
+	}
+	if err := runValidate(nil, []string{cfgPath}); err != nil {
+		t.Fatalf("expected runValidate to accept timeout_seconds=650 when hard limit is 700, got %v", err)
+	}
+	if got := config.GetExtensionHardLimit(); got != 1800 {
+		t.Fatalf("expected global extension hard limit to remain 1800, got %d", got)
 	}
 }

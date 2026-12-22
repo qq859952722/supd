@@ -11,7 +11,7 @@ import (
 func nowAPI() int64 { return time.Now().UnixMilli() }
 
 // NotificationProvider 通知中心 API 的最小依赖面（store 查询/写 + changes epoch/seq）。
-// handler 不直接依赖 core 实现（§十二.5.3）；实现由 Node 08-3 的 CoreNotificationProvider 提供。
+// handler 不直接依赖 core 实现；默认由 CoreNotificationProvider 提供。
 type NotificationProvider interface {
 	ListTopics(ctx context.Context, f store.TopicFilter) ([]store.TopicItem, error)
 	GetTopic(ctx context.Context, id string) (*store.TopicDetail, error)

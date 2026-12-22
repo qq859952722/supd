@@ -19,7 +19,7 @@ jobs:
           version: 11
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - name: Build frontend for go:embed
@@ -33,7 +33,7 @@ jobs:
         run: |
           go build ./...
           go vet ./...
-          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
           staticcheck ./...
           go test -race -count=1 ./...
       - name: Mount namespace isolation tests (unshare)

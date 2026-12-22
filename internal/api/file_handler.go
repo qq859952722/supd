@@ -307,6 +307,10 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrFileAccessDenied, err.Error())
 		return
 	}
+	if s.pathValidator.IsTopLevelDir(validatedPath) {
+		respondError(w, errors.ErrFileAccessDenied, "cannot delete top-level workspace directory")
+		return
+	}
 
 	if err := s.fileProvider.DeleteFile(validatedPath); err != nil {
 		slog.Warn("delete file failed", "path", path, "error", err)
@@ -335,6 +339,10 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrFileAccessDenied, err.Error())
 		return
 	}
+	if s.pathValidator.IsTopLevelDir(oldPath) {
+		respondError(w, errors.ErrFileAccessDenied, "cannot move top-level workspace directory")
+		return
+	}
 
 	var req MoveFileRequest
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -349,6 +357,10 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request) {
 	newPath, err := s.pathValidator.ValidateWritePath(req.Destination)
 	if err != nil {
 		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		return
+	}
+	if s.pathValidator.IsTopLevelDir(newPath) {
+		respondError(w, errors.ErrFileAccessDenied, "cannot move into top-level workspace directory")
 		return
 	}
 

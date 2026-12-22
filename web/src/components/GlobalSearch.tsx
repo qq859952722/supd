@@ -146,7 +146,12 @@ export function GlobalSearch({ open, onClose, onSearch, onSelect }: GlobalSearch
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-[100]">
+    <div
+      className="fixed inset-0 z-[100]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="全局搜索"
+    >
       {/* 遮罩 */}
       <div className="absolute inset-0 bg-black/50" onClick={onClose} />
 

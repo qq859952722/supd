@@ -15,6 +15,7 @@ import (
 var (
 	validateOutputFormat = string(OutputTable)
 	validateOutputJSON   bool // 测试兼容；CLI 使用 validateOutputFormat
+	validateType         string
 )
 
 var validateCmd = &cobra.Command{
@@ -35,6 +36,7 @@ var validateCmd = &cobra.Command{
 
 func init() {
 	validateCmd.Flags().StringVarP(&validateOutputFormat, "output", "o", string(OutputTable), "输出格式 (table|json)")
+	validateCmd.Flags().StringVar(&validateType, "type", "", "显式指定配置文件类型 (config|service|extension|system)，默认按文件名推断")
 }
 
 // ValidateResult 校验结果结构
@@ -64,19 +66,30 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		cfgPath = getConfigPath()
 	}
 
-	// WP7-010 修复：若传入的是单文件 service.yaml/meta.yaml/system.yaml，按对应配置类型分流校验，
-	// 避免误按主 config.yaml 校验给出虚假的“校验通过 + 缺少 settings 字段”。
+	// WP7-010 / M-08 修复：支持 --type 显式指定类型，默认按文件名分流校验
 	var result ValidateResult
 	var extraCount int
-	base := strings.ToLower(filepath.Base(cfgPath))
-	switch base {
-	case "service.yaml":
+	targetType := strings.ToLower(strings.TrimSpace(validateType))
+	if targetType == "" {
+		switch strings.ToLower(filepath.Base(cfgPath)) {
+		case "service.yaml":
+			targetType = "service"
+		case "meta.yaml":
+			targetType = "extension"
+		case "system.yaml":
+			targetType = "system"
+		default:
+			targetType = "config"
+		}
+	}
+	switch targetType {
+	case "service":
 		result = ValidateResult{File: cfgPath, Valid: true}
 		if _, loadErr := config.LoadService(cfgPath); loadErr != nil {
 			result.Valid = false
 			result.Errors = append(result.Errors, loadErr.Error())
 		}
-	case "meta.yaml":
+	case "extension":
 		result = ValidateResult{File: cfgPath, Valid: true}
 		meta, loadErr := config.LoadExtension(cfgPath)
 		if loadErr != nil {
@@ -89,24 +102,33 @@ func runValidate(cmd *cobra.Command, args []string) error {
 				result.Errors = append(result.Errors, scopeErr.Error())
 			}
 		}
-	case "system.yaml":
+	case "system":
 		result = ValidateResult{File: cfgPath, Valid: true}
 		expectedName := filepath.Base(filepath.Dir(cfgPath))
 		if _, loadErr := config.LoadSystem(cfgPath, expectedName); loadErr != nil {
 			result.Valid = false
 			result.Errors = append(result.Errors, loadErr.Error())
 		}
-	default:
+	case "config":
 		result = doValidate(cfgPath)
 
 		// P-02-02: 校验 services 和 extensions 配置文件
 		workDir := filepath.Dir(cfgPath)
 		var extensionDirs []string
+		// NEW-01 修复：supd validate 在加载主配置后显式同步 extension_hard_limit_seconds，
+		// 确保后续校验 extensions/*/meta.yaml 与运行期一致（退出函数前恢复原值避免污染进程内单测）。
+		prevHardLimit := config.GetExtensionHardLimit()
+		defer config.SetExtensionHardLimit(prevHardLimit)
 		if cfg, loadErr := config.LoadConfig(cfgPath); loadErr == nil {
 			extensionDirs = cfg.ExtensionDirs
+			if cfg.Settings.ExtensionHardLimitSeconds > 0 {
+				config.SetExtensionHardLimit(cfg.Settings.ExtensionHardLimitSeconds)
+			}
 		}
 		extraCount = validateServicesAndExtensionsAt(workDir, extensionDirs, &result)
 		result.Valid = len(result.Errors) == 0
+	default:
+		return fmt.Errorf("未知的 --type 值 %q（可选：config|service|extension|system）", validateType)
 	}
 
 	if format == OutputJSON {

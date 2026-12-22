@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -34,8 +35,40 @@ func ValidateConfig(cfg *Config) error {
 		return err
 	}
 
-	// K-NEW-01 修复：将 config.yaml 的 extension_hard_limit_seconds 注入校验器
-	SetExtensionHardLimit(s.ExtensionHardLimitSeconds)
+	// K-04-3：ValidateConfig 保持纯校验无全局副作用；SetExtensionHardLimit 由真正采用配置的调用点显式执行
+	return nil
+}
+
+// isValidUserOrGroupName 轻量 POSIX 用户名/组名字符校验（K-02-1）。
+// 不调用 user.Lookup，以免破坏虚拟系统 rootfs 用户与离线校验场景。
+func isValidUserOrGroupName(name string) bool {
+	if name == "" {
+		return true
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || r == ':' || r == '/' || r == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateHTTPListen(addr string) error {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("settings.http_listen: invalid address %q: %w", addr, err)
+	}
+	if strings.ContainsAny(host, " \t\r\n") {
+		return fmt.Errorf("settings.http_listen: host must not contain whitespace: %q", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("settings.http_listen: port must be integer 0..65535, got %q", portStr)
+	}
 	return nil
 }
 
@@ -56,6 +89,9 @@ func validateAuthSettings(s *Settings) error {
 }
 
 func validateLogAndTimeoutSettings(s *Settings) error {
+	if err := validateHTTPListen(s.HTTPListen); err != nil {
+		return err
+	}
 	validLogLevels := map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
 	if !validLogLevels[s.LogLevel] {
 		return fmt.Errorf("settings.log_level: invalid value %q, must be one of: debug, info, warn, error", s.LogLevel)

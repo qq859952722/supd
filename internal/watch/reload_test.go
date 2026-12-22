@@ -1,6 +1,8 @@
 package watch
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
@@ -283,11 +285,11 @@ func TestClassifyServiceChange_NilConfig_NoPanic(t *testing.T) {
 		Command: config.CommandArgs{"/bin/true"},
 	}
 
-	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", nilCfg, validCfg); got != nil {
-		t.Fatalf("expected nil for nil->valid service config, got %v", got)
+	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", nilCfg, validCfg); len(got) != 1 || got[0].Category != CategoryImmediate {
+		t.Fatalf("expected immediate change for nil->valid service config, got %v", got)
 	}
-	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", validCfg, nilCfg); got != nil {
-		t.Fatalf("expected nil for valid->nil service config, got %v", got)
+	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", validCfg, nilCfg); len(got) != 1 || got[0].Category != CategoryImmediate {
+		t.Fatalf("expected immediate change for valid->nil service config, got %v", got)
 	}
 	if got := ClassifyChange("/etc/supd/services/bad/service.yaml", nilCfg, nilCfg); got != nil {
 		t.Fatalf("expected nil for nil->nil service config, got %v", got)
@@ -990,5 +992,63 @@ func assertCategoryForField(t *testing.T, changes []ClassifiedChange, expectedCa
 	}
 	if !found {
 		t.Errorf("field %q not found with category %s in changes: %+v", expectedField, expectedCategory, changes)
+	}
+}
+
+// TestClassifyChange_GuardFieldsUIEnvSystemDescription A-06-1/2/3/4 & WP4-EX-3
+func TestClassifyChange_GuardFieldsUIEnvSystemDescription(t *testing.T) {
+	// Service guard fields
+	oldSvc := &config.ServiceConfig{Name: "s", MaxDirSizeMB: 100, OnDiskExceeded: "alert", OrphanPolicy: "inherit"}
+	newSvc := &config.ServiceConfig{Name: "s", MaxDirSizeMB: 200, OnDiskExceeded: "stop", OrphanPolicy: "ignore"}
+	svcChanges := ClassifyChange("/etc/supd/services/s/service.yaml", oldSvc, newSvc)
+	if len(svcChanges) == 0 {
+		t.Fatal("expected guard fields change for service.yaml")
+	}
+
+	// Extension ui.*
+	f := false
+	oldExt := &config.ExtensionMeta{Name: "e", UI: config.UIConfig{Icon: "a"}}
+	newExt := &config.ExtensionMeta{Name: "e", UI: config.UIConfig{Icon: "b", ShowLogs: &f, ButtonStyle: "danger"}}
+	extChanges := ClassifyChange("/etc/supd/extensions/e/meta.yaml", oldExt, newExt)
+	assertCategoryForField(t, extChanges, CategoryImmediate, "ui")
+
+	// Config env_files, runtimes, orphan_guard, storage_guard
+	oldCfg := &config.Config{EnvFiles: []string{"env/a.yaml"}, Runtimes: map[string]string{"r": "/bin/sh"}}
+	newCfg := &config.Config{
+		EnvFiles: []string{"env/b.yaml"},
+		Runtimes: map[string]string{"r": "/bin/bash"},
+		Settings: config.Settings{
+			OrphanGuard:  config.OrphanGuardConfig{Mode: "enabled"},
+			StorageGuard: config.StorageGuardConfig{WriteTriggerMB: 200},
+		},
+	}
+	cfgChanges := ClassifyChange("/etc/supd/config.yaml", oldCfg, newCfg)
+	assertCategoryForField(t, cfgChanges, CategoryImmediate, "env_files")
+	assertCategoryForField(t, cfgChanges, CategoryImmediate, "runtimes")
+	assertCategoryForField(t, cfgChanges, CategoryImmediate, "settings.orphan_guard")
+	assertCategoryForField(t, cfgChanges, CategoryImmediate, "settings.storage_guard")
+
+	// System description -> CategoryImmediate (never NeedRestart)
+	oldSys := &config.SystemConfig{Name: "deb", Description: "old"}
+	newSys := &config.SystemConfig{Name: "deb", Description: "new"}
+	sysChanges := ClassifyChange("/etc/supd/systems/deb/system.yaml", oldSys, newSys)
+	assertCategoryForField(t, sysChanges, CategoryImmediate, "description")
+	for _, c := range sysChanges {
+		if c.Category == CategoryNeedRestart {
+			t.Fatalf("system description change must not trigger NeedRestart: %+v", sysChanges)
+		}
+	}
+
+	// Custom extension_dirs env.yaml with sibling meta.yaml -> extension_env
+	tmpDir := t.TempDir()
+	extDir := filepath.Join(tmpDir, "custom-ext", "hello")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "meta.yaml"), []byte("name: hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectFileType(filepath.Join(extDir, "env.yaml")); got != "extension_env" {
+		t.Fatalf("expected extension_env for custom extension dir env.yaml, got %q", got)
 	}
 }

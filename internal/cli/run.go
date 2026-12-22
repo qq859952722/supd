@@ -173,6 +173,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if hardLimit <= 0 {
 		hardLimit = config.ExtensionHardLimitSeconds // O-05-001 修复：使用常量替代字面量 1800
 	}
+	// K-04-3：启动加载确认采用主配置后，显式注入进程级扩展硬上限
+	config.SetExtensionHardLimit(hardLimit)
 	executor := extension.NewExecutor(logDir, dir)
 	if cfg.Settings.ExtensionDefaultTimeoutSeconds > 0 {
 		executor.SetDefaultTimeoutSeconds(cfg.Settings.ExtensionDefaultTimeoutSeconds)
@@ -250,10 +252,13 @@ func runRun(cmd *cobra.Command, args []string) error {
 	api.RecoverInterruptedImports(dir)
 	// 提前提升 RLIMIT_NOFILE 与设置 Subreaper，确保 autostart 服务继承高 FD 软限并由 supd 收养启动期孤儿
 	core.BumpNoFileLimit()
-	if cfg.Settings.OrphanGuard.Mode == "enabled" || (cfg.Settings.OrphanGuard.Mode == "auto" && guard.DetectRuntimeEnv().InContainer) {
+	// WP1-01：--no-pid1 时严格不调用 PR_SET_CHILD_SUBREAPER（对齐规格 §2.1.9）
+	if !runNoPID1 && (cfg.Settings.OrphanGuard.Mode == "enabled" || (cfg.Settings.OrphanGuard.Mode == "auto" && guard.DetectRuntimeEnv().InContainer)) {
 		if serr := core.EnsureSubreaper(); serr != nil {
 			slog.Warn("设置 PR_SET_CHILD_SUBREAPER 失败", "error", serr)
 		}
+	} else if runNoPID1 && cfg.Settings.OrphanGuard.Mode == "enabled" {
+		slog.Warn("--no-pid1 已启用：跳过 PR_SET_CHILD_SUBREAPER 设置（孤儿收养能力受限）")
 	}
 	bootstrap := core.NewBootstrap(bsCfg)
 	result, err := bootstrap.Run(ctx)
@@ -274,23 +279,23 @@ func runRun(cmd *cobra.Command, args []string) error {
 	infof("%s", formatStartupSummary(summary))
 	logStartupSummary(summary)
 
-	// 节点 06：打开 SQLite 存储层（失败阻止启动，错误含路径与迁移版本）。
+	// 打开 SQLite 存储层（失败阻止启动，错误含路径与迁移版本）。
 	// A-EXP-001 修复：失败时清理已启动服务与 watcher，避免孤儿进程残留
 	dbStore, err := store.Open(dir)
 	if err != nil {
 		bootstrap.Cleanup()
 		return fmt.Errorf("打开存储失败 (%s): %w", filepath.Join(dir, "data", "supd.db"), err)
 	}
-	// 节点 08：创建通知路由器（NotificationSink），替换节点 03 测试 Sink。
+	// 创建通知路由器（NotificationSink）。
 	notifyRouter := notification.NewRouter(dbStore)
 	executor.SetNotifySink(notifyRouter)
-	// 节点 07：操作注册表 + RunGateway + 两阶段 OperationRunner。
+	// 操作注册表 + RunGateway + 两阶段 OperationRunner。
 	opRegistry := extension.NewOperationRegistry()
 	opRegistry.Rebuild(result.Discovery)
 	opGateway := extension.NewRunGateway(dispatcher, taskMgr, result.Discovery)
 	opRunner := extension.NewOperationRunner(opGateway, dbStore, opRegistry)
 	opRunner.SetAppContext(ctx)
-	// 重启恢复（07-6）：将未完成 Execution 标记为中断（执行记录 interrupted_at；run 状态保留原值；
+	// 重启恢复：将未完成 Execution 标记为中断（执行记录 interrupted_at；run 状态保留原值；
 	// 不恢复子进程——supd 重启不恢复子进程）。Runner 内存态由进程重建，无子进程恢复逻辑。
 	if rerr := opRunner.RecoverInterruptedExecutions(ctx); rerr != nil {
 		slog.Warn("加载未完成操作执行失败", "error", rerr)
@@ -305,9 +310,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// Step 5: 创建并启动 HTTP API 服务器
 	// REQ-F-033 Step 8: 启动 HTTP 服务器
 	apiServer := api.NewServer(cfg)
-	// 节点 07-5/07-7：注入操作中心 Provider（registry/runner/store 最小面）。
+	// 注入操作中心 Provider（registry/runner/store 最小面）。
 	apiServer.SetOperationProvider(api.NewCoreOperationProvider(opRegistry, opRunner, dbStore))
-	// 节点 08-3：注入通知中心 Provider（store 最小面，含 changes epoch/seq）。
+	// 注入通知中心 Provider（store 最小面，含 changes epoch/seq）。
 	apiServer.SetNotificationProvider(api.NewCoreNotificationProvider(dbStore))
 	// 虚拟系统管理 Provider（仅元数据与生命周期，不暴露命令执行接口）
 	vsysProvider := &api.CoreVirtualSystemProvider{
@@ -335,7 +340,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 	registerCronJobs(cronScheduler, result.Discovery)
 
 	svcOperator := injectProviders(apiServer, result, cfg, dir, logDir, eventRing, executor, cronScheduler, serviceLifecycleTrigger, supdLifecycleTrigger, dispatcher, taskMgr, ctx, lifecycleLocks)
-	// 节点 08-2：服务侧通知接入落库路由（API 启动/重启的服务 stdout ::notify:: 入 store）。
+	// NEW-02：打通 Bootstrap 启动的 autostart 服务日志器热更新
+	svcOperator.OnUpdateExternalLoggers = bootstrap.UpdateServiceLoggers
+	// 服务侧通知接入落库路由（API 启动/重启的服务 stdout ::notify:: 入 store）。
 	svcOperator.SetNotifySink(notifyRouter)
 
 	// v0.3.0: 初始化单遍进程快照引擎、容器孤儿治理引擎与低唤醒目录空间防爆盘引擎
@@ -374,12 +381,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	orphanGuard := guard.NewOrphanGuard(dir, cfg.Settings.OrphanGuard, snapEngine, guard.OrphanGuardHooks{
+		NoPID1:      runNoPID1,
 		GetServices: getGuardServices,
 		OnNotify: func(level, content string) {
 			notifyRouter.TryEnqueue(notification.PendingNotification{
-				Level:         notification.NotifyLevel(level),
-				Content:       content,
-				ExtensionName: "orphan-guard",
+				Level:      notification.NotifyLevel(level),
+				Content:    content,
+				TopicKind:  notification.TopicKindSystem,
+				SourceType: notification.SrcTypeSystem,
+				SourceName: "orphan-guard",
 			})
 		},
 		OnEvent: func(payload map[string]any) {
@@ -431,9 +441,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 		},
 		OnNotify: func(level, content string) {
 			notifyRouter.TryEnqueue(notification.PendingNotification{
-				Level:         notification.NotifyLevel(level),
-				Content:       content,
-				ExtensionName: "storage-guard",
+				Level:      notification.NotifyLevel(level),
+				Content:    content,
+				TopicKind:  notification.TopicKindSystem,
+				SourceType: notification.SrcTypeSystem,
+				SourceName: "storage-guard",
 			})
 		},
 		OnEvent: func(payload map[string]any) {
@@ -538,20 +550,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 		supdLifecycleTrigger.OnPreShutdown(ctx)
 		return nil
 	})
-	shutdownCoord.SetPreStopHook(func(serviceName string, servicePID int) func() error {
+	shutdownCoord.SetPreStopHook(func(serviceName string, servicePID int) func(context.Context) error {
 		trigger := sltDeref
-		return func() error {
-			graceSec := graceSeconds
-			if sp, ok := apiServer.SettingsProvider(); ok {
-				if latest := sp.GetSettings(); latest != nil && latest.ShutdownGraceSeconds > 0 {
-					graceSec = latest.ShutdownGraceSeconds
-				}
-			}
-			if graceSec <= 0 {
-				graceSec = 30
-			}
-			preCtx, preCancel := context.WithTimeout(context.Background(), time.Duration(graceSec)*time.Second)
-			defer preCancel()
+		return func(preCtx context.Context) error {
+			// WP1-EX-03：直接继承 StopServiceWithPreStopCtx 传入的 totalCtx（派生自关机 graceCtx 且受 stop.timeout_seconds 约束）
 			trigger.OnPreStop(preCtx, serviceName, servicePID)
 			return nil
 		}
@@ -566,6 +568,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	shutdownCoord.SetExtensionWaiter(func(timeout time.Duration) int {
 		return dispatcher.GetConcurrencyManager().WaitForAllRunning(timeout)
 	})
+	shutdownCoord.SetExtensionKiller(executor.KillAllRunning)
 	shutdownCoord.SetHTTPStopper(func(ctx context.Context) error {
 		return apiServer.Stop(ctx)
 	})
@@ -637,7 +640,7 @@ shutdown:
 		slog.Error("优雅退出出错", "error", err)
 	}
 
-	// 节点 06：排空 writer 队列并关闭存储，纳入 shutdown_grace_seconds 剩余预算。
+	// 排空 writer 队列并关闭存储，纳入 shutdown_grace_seconds 剩余预算。
 	if dbStore != nil {
 		closeBudget := 10 * time.Second
 		if deadline, ok := graceCtx.Deadline(); ok {

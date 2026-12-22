@@ -174,6 +174,10 @@ func (h *TaskHistory) lazyCleanupLocked() {
 	cutoff := time.Now().AddDate(0, 0, -h.retentionDays)
 	var evicted []*RunResult
 	for id, r := range h.runs {
+		// WP2-09：惰性清理跳过非终态记录，与 ClearByFilter 语义一致
+		if r.State == TaskRunning || r.State == TaskPending {
+			continue
+		}
 		if r.StartedAt.Before(cutoff) {
 			delete(h.runs, id)
 			if h.onEvict != nil {

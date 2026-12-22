@@ -199,58 +199,37 @@ func TestStopService_APIError(t *testing.T) {
 	}
 }
 
-// TestStartAllServices_Success 测试 startAllServices 启动所有服务
+// TestStartAllServices_Success 测试 startAllServices 调用批量端点并汇总失败返回非零错误（M-01）
 func TestStartAllServices_Success(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]any{
-			"services": []map[string]any{
-				{"name": "svc1"},
-				{"name": "svc2"},
-				{"name": "svc3"},
-			},
-		})
-	})
-	startedCount := 0
-	mux.HandleFunc("/api/services/svc1/start", func(w http.ResponseWriter, r *http.Request) {
-		startedCount++
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "started"})
-	})
-	mux.HandleFunc("/api/services/svc2/start", func(w http.ResponseWriter, r *http.Request) {
-		startedCount++
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "started"})
-	})
-	// svc3 返回错误
-	mux.HandleFunc("/api/services/svc3/start", func(w http.ResponseWriter, r *http.Request) {
-		startedCount++
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"服务器内部错误"}}`))
+	called := false
+	mux.HandleFunc("/api/services/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]int{"started": 2, "skipped": 1, "failed": 1})
 	})
 
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
 	client := NewAPIClient(server.URL, "")
-	// WP7-005 修复：单个服务失败时继续启动其他服务，但最终应返回汇总错误（非零退出码）
 	if err := startAllServices(client); err == nil {
 		t.Errorf("startAllServices 存在失败服务时应返回错误")
 	}
-	if startedCount != 3 {
-		t.Errorf("应尝试启动 3 个服务，实际 %d", startedCount)
+	if !called {
+		t.Errorf("应调用 POST /api/services/start")
 	}
 }
 
 // TestStartAllServices_EmptyList 测试空服务列表
 func TestStartAllServices_EmptyList(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]any{
-			"services": []map[string]any{},
-		})
+	mux.HandleFunc("/api/services/start", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]int{"started": 0, "skipped": 0, "failed": 0})
 	})
 
 	server := httptest.NewServer(mux)
@@ -262,10 +241,10 @@ func TestStartAllServices_EmptyList(t *testing.T) {
 	}
 }
 
-// TestStartAllServices_ListError 测试获取服务列表失败
+// TestStartAllServices_ListError 测试批量启动请求失败
 func TestStartAllServices_ListError(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/services/start", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"服务器内部错误"}}`))
 	})
@@ -274,27 +253,17 @@ func TestStartAllServices_ListError(t *testing.T) {
 	defer server.Close()
 
 	client := NewAPIClient(server.URL, "")
-	err := startAllServices(client)
-	if err == nil {
-		t.Errorf("获取服务列表失败应返回错误")
+	if err := startAllServices(client); err == nil {
+		t.Errorf("批量启动失败应返回错误")
 	}
 }
 
-// TestStartAllServices_SkipsEmptyName 测试服务列表中空 name 被跳过
+// TestStartAllServices_SkipsEmptyName 测试仅跳过 autostart:false（全部成功返回 nil）
 func TestStartAllServices_SkipsEmptyName(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]any{
-			"services": []map[string]any{
-				{"name": ""}, // 空 name 应跳过
-				{"name": "svc1"},
-			},
-		})
-	})
-	mux.HandleFunc("/api/services/svc1/start", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "started"})
+	mux.HandleFunc("/api/services/start", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]int{"started": 1, "skipped": 1, "failed": 0})
 	})
 
 	server := httptest.NewServer(mux)

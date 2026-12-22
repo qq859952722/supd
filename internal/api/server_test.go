@@ -26,8 +26,7 @@ func TestNewServer(t *testing.T) {
 	}
 }
 
-// TestRouteCount 注册的路由数量验证
-// REQ-I-001: 65 个 API 端点 + 1 个 health 端点 = 66
+// TestRouteCount 精确校验注册的路由数量与规格 §2.6.5（106 端点）一致，防误删或未同步规格的新增。
 func TestRouteCount(t *testing.T) {
 	s := NewServer(nil)
 	r := s.Router()
@@ -46,9 +45,10 @@ func TestRouteCount(t *testing.T) {
 		t.Fatalf("Walk error: %v", err)
 	}
 
-	// D-01-2 修复：v1.7 规格共 104 个活跃 API 端点，收紧断言防路由误删
-	if routeCount < 104 {
-		t.Errorf("expected at least 104 routes, got %d", routeCount)
+	// v1.7 规格 §2.6.5 共 106 个注册路由（含 /api/health/、/api/auth/verify/ 尾斜杠兼容路由）
+	const wantRoutes = 106
+	if routeCount != wantRoutes {
+		t.Errorf("expected exactly %d routes, got %d", wantRoutes, routeCount)
 	}
 }
 
@@ -154,6 +154,15 @@ func TestAuthModes_RequestLevel(t *testing.T) {
 		t.Errorf("always_token: /api/health 应绕过认证(200)，实际 %d", hr.Code)
 	}
 
+	// /api/health/ 尾斜杠变体同样应绕过认证且返回 200（兼容反向代理与探针）
+	healthSlashReq := httptest.NewRequest(http.MethodGet, "/api/health/", nil)
+	healthSlashReq.Header.Set("Authorization", "Bearer wrong")
+	hsr := httptest.NewRecorder()
+	r.ServeHTTP(hsr, healthSlashReq)
+	if hsr.Code != http.StatusOK {
+		t.Errorf("always_token: /api/health/ 应绕过认证且返回 200，实际 %d", hsr.Code)
+	}
+
 	// /api/auth/verify 亦为公共端点 → 不应返回 401
 	verifyReq := httptest.NewRequest(http.MethodPost, "/api/auth/verify", nil)
 	verifyReq.Header.Set("Content-Type", "application/json")
@@ -161,6 +170,15 @@ func TestAuthModes_RequestLevel(t *testing.T) {
 	r.ServeHTTP(vr, verifyReq)
 	if vr.Code == http.StatusUnauthorized {
 		t.Errorf("always_token: /api/auth/verify 应绕过认证，实际 401")
+	}
+
+	// /api/auth/verify/ 尾斜杠变体应保留 POST 方法且不返回 401/404
+	verifySlashReq := httptest.NewRequest(http.MethodPost, "/api/auth/verify/", nil)
+	verifySlashReq.Header.Set("Content-Type", "application/json")
+	vsr := httptest.NewRecorder()
+	r.ServeHTTP(vsr, verifySlashReq)
+	if vsr.Code == http.StatusUnauthorized || vsr.Code == http.StatusNotFound || vsr.Code == http.StatusMethodNotAllowed {
+		t.Errorf("always_token: /api/auth/verify/ 应绕过认证并路由到 POST handler，实际 %d", vsr.Code)
 	}
 
 	// 受保护路由无 token → 401 AUTH_REQUIRED

@@ -39,7 +39,7 @@ func NewRouter(st *store.Store) *NotifyRouter {
 }
 
 // TryEnqueue 非阻塞提交一条通知。
-// 返回值语义（与节点 03 接口一致）：true=已受理（含迟交拒绝、内容超限丢弃等"自主处理"）；
+// 返回值语义：true=已受理（含迟交拒绝、内容超限丢弃等"自主处理"）；
 // false=底层有界队列满，通知被丢弃（调用方可计数）。
 // 所有路径均不阻塞 stdout reader，且不影响 Run/服务状态。
 func (r *NotifyRouter) TryEnqueue(pn PendingNotification) bool {
@@ -52,6 +52,19 @@ func (r *NotifyRouter) TryEnqueue(pn PendingNotification) bool {
 	// 情形 a：操作扩展 Run。
 	if pn.ExecutionID != "" {
 		return r.routeOperation(pn)
+	}
+
+	// WP2-07：后端内部显式指定的系统类 Topic（如 orphan-guard / storage-guard）。
+	if pn.TopicKind != "" {
+		srcName := pn.SourceName
+		if srcName == "" {
+			srcName = pn.TopicKind
+		}
+		srcType := pn.SourceType
+		if srcType == "" {
+			srcType = SrcTypeSystem
+		}
+		return r.appendDefault(pn.TopicKind, srcName, srcType, pn)
 	}
 
 	// 情形 b2：非操作全局扩展 Run → 扩展默认 Topic。
@@ -139,8 +152,10 @@ func strPtr(s string) *string {
 const (
 	TopicKindService   = store.TopicKindService
 	TopicKindExtension = store.TopicKindExtension
+	TopicKindSystem    = store.TopicKindSystem
 	SrcTypeExtension   = store.SrcTypeExtension
 	SrcTypeService     = store.SrcTypeService
+	SrcTypeSystem      = store.SrcTypeSystem
 )
 
 // 断言编译期实现接口。

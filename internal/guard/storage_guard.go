@@ -96,6 +96,7 @@ type StorageGuard struct {
 
 	entries          map[string]ServiceStorageEntry
 	lastWriteBytes   map[string]uint64
+	accumWriteBytes  map[string]uint64 // 跨服务重启累计写增量（防止重启归零丢失慢速写入）
 	lastScanTime     map[string]time.Time
 	quotaAlerted     map[string]bool
 	stopping         map[string]bool // A15-01/02：防爆盘停服防重入标记
@@ -117,6 +118,7 @@ func NewStorageGuard(baseDir, logDir string, cfg config.StorageGuardConfig, snap
 		hooks:          hooks,
 		entries:        make(map[string]ServiceStorageEntry),
 		lastWriteBytes: make(map[string]uint64),
+		accumWriteBytes: make(map[string]uint64),
 		lastScanTime:   make(map[string]time.Time),
 		quotaAlerted:   make(map[string]bool),
 		stopping:       make(map[string]bool),
@@ -257,24 +259,49 @@ func (sg *StorageGuard) tickCheck(ctx context.Context) {
 	for name, sm := range services {
 		curWrite := curWrites[name]
 		prevWrite := sg.lastWriteBytes[name]
-		var delta uint64
+		var stepDelta uint64
 		if curWrite >= prevWrite {
-			delta = curWrite - prevWrite
+			stepDelta = curWrite - prevWrite
 		} else {
-			// 服务重启后 write_bytes 归零重新累计
-			delta = curWrite
+			// 服务重启后 /proc/<pid>/io write_bytes 归零，累加新进程写入量避免丢失历史累计
+			stepDelta = curWrite
 		}
+		sg.lastWriteBytes[name] = curWrite
+		accum := sg.accumWriteBytes[name] + stepDelta
+		sg.accumWriteBytes[name] = accum
 
+		entry, hasEntry := sg.entries[name]
+		neverScanned := !hasEntry || entry.NeverScanned
 		// 更新展示用最近写入增量
-		if entry, ok := sg.entries[name]; ok {
-			entry.RecentWriteMB = float64(delta) / (1024 * 1024)
+		if hasEntry {
+			entry.RecentWriteMB = float64(accum) / (1024 * 1024)
 			sg.entries[name] = entry
 		}
 
+		quotaMB := sm.MaxDirSizeMB
+		if quotaMB == 0 {
+			quotaMB = cfg.DefaultServiceQuotaMB
+		}
+		effectiveTrigger := triggerBytes
+		if quotaMB > 0 {
+			// 小配额服务按配额 10%（下限 1MB）自适应触发，避免 1MB 配额需写满 100MB 才核验
+			adaptive := uint64(quotaMB) * 1024 * 1024 / 10
+			if adaptive < (1 << 20) {
+				adaptive = 1 << 20
+			}
+			if adaptive < effectiveTrigger {
+				effectiveTrigger = adaptive
+			}
+		}
+
 		lastAt := sg.lastScanTime[name]
-		if (delta >= triggerBytes && now.Sub(lastAt) >= cooldown) || (urgentPartition && now.Sub(lastAt) >= cooldown) {
+		// A-15-1：对显式/默认配额 >0 且从未扫描过的服务执行一次性基线首扫（绝不周期扫空闲盘，保 NAS 休眠）
+		needBaselineScan := quotaMB > 0 && neverScanned
+		needWriteScan := accum >= effectiveTrigger && now.Sub(lastAt) >= cooldown
+		needUrgentScan := urgentPartition && now.Sub(lastAt) >= cooldown
+		if needBaselineScan || needWriteScan || needUrgentScan {
 			toScan = append(toScan, sm)
-			sg.lastWriteBytes[name] = curWrite
+			sg.accumWriteBytes[name] = 0
 		}
 	}
 	sg.mu.Unlock()
@@ -283,7 +310,7 @@ func (sg *StorageGuard) tickCheck(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		sg.scanAndEvaluateService(sm)
+		sg.scanAndEvaluateService(sm, true)
 	}
 }
 
@@ -415,17 +442,18 @@ func (sg *StorageGuard) RefreshService(serviceName string) ([]ServiceStorageEntr
 		if !ok {
 			return nil, fmt.Errorf("service %q not found", serviceName)
 		}
-		entry := sg.scanAndEvaluateService(sm)
+		entry := sg.scanAndEvaluateService(sm, true)
 		return []ServiceStorageEntry{entry}, nil
 	}
 	res := make([]ServiceStorageEntry, 0, len(services))
 	for _, sm := range services {
-		res = append(res, sg.scanAndEvaluateService(sm))
+		res = append(res, sg.scanAndEvaluateService(sm, false))
 	}
+	sg.saveCacheToDisk()
 	return res, nil
 }
 
-func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta) ServiceStorageEntry {
+func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta, persist bool) ServiceStorageEntry {
 	sg.scanMu.Lock()
 
 	dir := sm.ServiceDir
@@ -504,7 +532,9 @@ func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta) ServiceStorageEnt
 	}
 	sg.mu.Unlock()
 
-	sg.saveCacheToDisk()
+	if persist {
+		sg.saveCacheToDisk()
+	}
 	// A15-02 修复：释放 scanMu 后再执行耗时的 OnStopService，避免停服阻塞其他目录扫描与刷新 API
 	sg.scanMu.Unlock()
 

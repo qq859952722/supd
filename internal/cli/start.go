@@ -56,28 +56,18 @@ func startService(client *APIClient, name string) error {
 }
 
 func startAllServices(client *APIClient) error {
-	// 获取所有服务列表
+	// M-01：直接调用批量启动端点 POST /api/services/start，与 WebUI/API 语义统一（自动跳过 autostart: false）
 	var response struct {
-		Services []map[string]any `json:"services"`
+		Started int `json:"started"`
+		Failed  int `json:"failed"`
+		Skipped int `json:"skipped"`
 	}
-	if err := client.GetJSON("/api/services", &response); err != nil {
-		return fmt.Errorf("获取服务列表失败: %w", err)
+	if err := client.PostJSON("/api/services/start", nil, &response); err != nil {
+		return fmt.Errorf("批量启动服务失败: %w", err)
 	}
-
-	services := response.Services
-	var failed int
-	for _, svc := range services {
-		name, _ := svc["name"].(string)
-		if name == "" {
-			continue
-		}
-		if err := startService(client, name); err != nil {
-			failed++
-			infof("  启动 %s 失败: %v", name, err)
-		}
-	}
-	if failed > 0 {
-		return fmt.Errorf("%d 个服务启动失败", failed)
+	infof("批量启动完成：已启动 %d，跳过 %d（autostart: false），失败 %d", response.Started, response.Skipped, response.Failed)
+	if response.Failed > 0 {
+		return fmt.Errorf("%d 个服务启动失败", response.Failed)
 	}
 	return nil
 }

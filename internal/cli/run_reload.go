@@ -196,6 +196,8 @@ func applyReload(
 				dispatcher.SetHardLimitSeconds(newCfg.Settings.ExtensionHardLimitSeconds)
 				dispatcher.SetDefaultTimeoutSeconds(newCfg.Settings.ExtensionDefaultTimeoutSeconds)
 			}
+			// K-04-3：热重载确认采用新主配置后显式同步全局扩展硬上限
+			config.SetExtensionHardLimit(newCfg.Settings.ExtensionHardLimitSeconds)
 			if taskMgr != nil && newCfg.Settings.RunHistoryRetentionSeconds > 0 {
 				retentionDays := newCfg.Settings.RunHistoryRetentionSeconds / 86400
 				if retentionDays <= 0 {
@@ -224,7 +226,7 @@ func applyReload(
 	if supdLifecycleTrigger != nil {
 		supdLifecycleTrigger.SetDiscovery(newDiscovery)
 	}
-	// 节点 07-2/07-3：热重载重建操作注册表（新 Execution 用新快照）；更新 RunGateway 的 Discovery 引用。
+	// 热重载重建操作注册表（新 Execution 用新快照）；更新 RunGateway 的 Discovery 引用。
 	if opRegistry != nil {
 		opRegistry.Rebuild(newDiscovery)
 	}
@@ -242,6 +244,7 @@ func applyReload(
 	// 例如 max_retries 从 0（无限）改为 5 后，重试中的服务达到上限即停止。
 	if svcOperator != nil {
 		svcOperator.UpdateRestartEngines(result.Config, newDiscovery)
+		svcOperator.UpdateServiceLoggers(newDiscovery)
 	}
 
 	// N-04-001 修复：更新 API Server 中各 provider 的 Discovery 引用

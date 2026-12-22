@@ -43,7 +43,10 @@ func (p *CoreStateProvider) SetDiscovery(d *watch.DiscoveryResult) {
 	p.Discovery = d
 	// 为新发现的服务创建状态机（已存在的保留运行状态）
 	if d.Services != nil {
-		for name := range d.Services {
+		for name, svc := range d.Services {
+			if svc == nil || svc.Config == nil {
+				continue
+			}
 			if _, ok := p.StateMachines[name]; !ok {
 				sm := core.NewStateMachine()
 				sm.SetName(name)

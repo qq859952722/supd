@@ -41,6 +41,11 @@ func SetExtensionHardLimit(seconds int) {
 	}
 }
 
+// GetExtensionHardLimit 返回当前生效的扩展执行时长硬上限（秒）。
+func GetExtensionHardLimit() int {
+	return getExtensionHardLimit()
+}
+
 func getExtensionHardLimit() int {
 	v := int(extensionHardLimit.Load())
 	if v <= 0 {
@@ -192,6 +197,9 @@ func ValidateExtension(meta *ExtensionMeta) error {
 
 	// 身份字段互斥校验：run_as（User 模式）与 run_as_uid（UID 模式）不能同时指定
 	// §2.2.13: User 模式通过用户名查找，UID 模式直接用数字，同时指定会产生歧义
+	if meta.RunAs != "" && !isValidUserOrGroupName(meta.RunAs) {
+		return fmt.Errorf("run_as: invalid characters in %q", meta.RunAs)
+	}
 	if meta.RunAs != "" && meta.RunAsUID != 0 {
 		return fmt.Errorf("run_as and run_as_uid are mutually exclusive: specify either run_as (by name) or run_as_uid (by number), not both")
 	}

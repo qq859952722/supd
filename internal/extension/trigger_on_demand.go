@@ -41,6 +41,9 @@ func (t *OnDemandTrigger) Trigger(ctx context.Context, extName, actionID, trigge
 	if extEntry.Meta == nil {
 		return nil, fmt.Errorf("extension %s: meta.yaml parse failed, cannot trigger", extName)
 	}
+	if extEntry.Meta.Enabled != nil && !*extEntry.Meta.Enabled {
+		return nil, fmt.Errorf("extension %s is disabled", extName)
+	}
 	if extEntry.Meta.Triggers.OnDemand == nil || !*extEntry.Meta.Triggers.OnDemand {
 		return nil, fmt.Errorf("extension %s: on_demand trigger not enabled", extName)
 	}

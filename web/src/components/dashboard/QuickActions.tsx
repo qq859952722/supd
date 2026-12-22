@@ -8,10 +8,12 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Play, Square, RefreshCw } from 'lucide-react'
 import { useState } from 'react'
+import { useEscapeKey } from '@/hooks/useEscapeKey'
 
 export function QuickActions() {
   const queryClient = useQueryClient()
   const [showStopConfirm, setShowStopConfirm] = useState(false)
+  useEscapeKey(showStopConfirm, () => setShowStopConfirm(false))
 
   // E-02-003 修复：silent=true 避免与 onError 重复 toast，提取后端错误消息
   const startAllMutation = useMutation({
@@ -84,7 +86,12 @@ export function QuickActions() {
 
         {/* REQ-2.9.3: 停止全部需确认弹窗（点击遮罩不关闭） */}
         {showStopConfirm && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center">
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center"
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认停止全部服务"
+          >
             <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
             <div className="relative z-10 w-full max-w-sm rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-md">
               <h3 className="text-base font-semibold text-[var(--color-text-primary)]">确认停止全部服务</h3>

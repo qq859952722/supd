@@ -114,27 +114,21 @@ func TestRunStart_AllSuccess(t *testing.T) {
 	resetCommandGlobals(t)
 	startAll = true
 	_, mux := newCLITestServer(t)
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"services":[{"name":"a"},{"name":"b"}]}`))
-	})
-	started := map[string]bool{}
-	mux.HandleFunc("/api/services/a/start", func(w http.ResponseWriter, r *http.Request) {
-		started["a"] = true
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("{}"))
-	})
-	mux.HandleFunc("/api/services/b/start", func(w http.ResponseWriter, r *http.Request) {
-		started["b"] = true
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("{}"))
+	called := false
+	mux.HandleFunc("/api/services/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"started":2,"skipped":1,"failed":0}`))
 	})
 
 	if err := runStart(nil, []string{}); err != nil {
 		t.Errorf("runStart --all 失败: %v", err)
 	}
-	if !started["a"] || !started["b"] {
-		t.Error("runStart --all 应启动所有服务")
+	if !called {
+		t.Error("runStart --all 应调用 POST /api/services/start")
 	}
 }
 

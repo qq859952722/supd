@@ -2,6 +2,8 @@ package logging
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -451,5 +453,114 @@ func TestServiceLogger_RealSubprocess(t *testing.T) {
 	}
 	if lineCount != 3 {
 		t.Errorf("got %d lines, want 3", lineCount)
+	}
+}
+
+// TestServiceLogger_DisabledLazyOpen 验证 OBS-01：enabled=false 启动时不创建目录与 0 字节文件，
+// 且仍解析 stdout ::notify::；热切换为 true 后首次写入按最新轮转参数懒创建。
+func TestServiceLogger_DisabledLazyOpen(t *testing.T) {
+	dir := t.TempDir()
+	sink := &memSink{}
+
+	logger, err := NewServiceLoggerWithEnabled("disabled-svc", dir, 1, 2, false)
+	if err != nil {
+		t.Fatalf("NewServiceLoggerWithEnabled failed: %v", err)
+	}
+	logger.SetNotifySink(sink)
+
+	svcDir := filepath.Join(dir, "disabled-svc")
+	if _, err := os.Stat(svcDir); !os.IsNotExist(err) {
+		t.Fatalf("service dir should not exist when enabled=false, err=%v", err)
+	}
+	if _, err := os.Stat(logger.LogPath()); !os.IsNotExist(err) {
+		t.Fatalf("log file should not exist when enabled=false, err=%v", err)
+	}
+
+	// 启动管道并发送普通日志、合法 ::notify::、非法 ::notify::
+	pr, pw := io.Pipe()
+	logger.Start(pr, nil)
+	pw.Write([]byte("suppressed line\n"))
+	pw.Write([]byte("::notify:: info \"still delivered\"\n"))
+	pw.Write([]byte("::notify:: badlevel \"ignored\"\n"))
+	pw.Close()
+	logger.Wait()
+
+	// WriteLine 在禁用态也不应创建文件
+	logger.WriteLine("info", "suppressed writeline")
+
+	if _, err := os.Stat(svcDir); !os.IsNotExist(err) {
+		t.Fatalf("service dir should still not exist while disabled, err=%v", err)
+	}
+	if got := sink.notifications(); len(got) != 1 || got[0].Content != "still delivered" {
+		t.Fatalf("expected 1 delivered notification while disabled, got %+v", got)
+	}
+
+	// 禁用态更新轮转参数，再热启用并写入
+	logger.SetRotation(5, 3)
+	logger.SetEnabled(true)
+	logger.WriteLine("info", "after enable")
+
+	logger.writerMu.RLock()
+	w := logger.writer
+	logger.writerMu.RUnlock()
+	if w == nil {
+		t.Fatal("expected lazy writer to be initialized after enable + write")
+	}
+	w.mu.Lock()
+	gotMaxSize, gotMaxFiles := w.maxSizeMB, w.maxFiles
+	w.mu.Unlock()
+	if gotMaxSize != 5 || gotMaxFiles != 3 {
+		t.Fatalf("expected updated rotation (5, 3), got (%d, %d)", gotMaxSize, gotMaxFiles)
+	}
+
+	// 再次禁用后写入不应追加
+	logger.SetEnabled(false)
+	logger.WriteLine("info", "suppressed again")
+
+	if err := logger.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	content, err := os.ReadFile(logger.LogPath())
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	text := string(content)
+	if !strings.Contains(text, "after enable") {
+		t.Errorf("expected log to contain 'after enable', got %q", text)
+	}
+	if strings.Contains(text, "suppressed line") || strings.Contains(text, "suppressed writeline") || strings.Contains(text, "suppressed again") {
+		t.Errorf("disabled lines must not be written, got %q", text)
+	}
+
+	// 从未启用直接 Close 也必须安全返回 nil
+	neverOpened, err := NewServiceLoggerWithEnabled("never-open", dir, 0, 0, false)
+	if err != nil {
+		t.Fatalf("NewServiceLoggerWithEnabled(never-open) failed: %v", err)
+	}
+	if err := neverOpened.Close(); err != nil {
+		t.Fatalf("Close on never-opened logger failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "never-open")); !os.IsNotExist(err) {
+		t.Fatalf("never-opened service dir must not exist, err=%v", err)
+	}
+}
+
+// TestIsBenignPipeErr 验证 isBenignPipeErr 正确识别 os.ErrClosed、os.ErrInvalid 与 io.ErrClosedPipe。
+func TestIsBenignPipeErr(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"os.ErrClosed", os.ErrClosed, true},
+		{"os.ErrInvalid", os.ErrInvalid, true},
+		{"io.ErrClosedPipe", io.ErrClosedPipe, true},
+		{"wrapped io.ErrClosedPipe", fmt.Errorf("read failed: %w", io.ErrClosedPipe), true},
+		{"unrelated error", errors.New("permission denied"), false},
+	}
+	for _, tc := range cases {
+		if got := isBenignPipeErr(tc.err); got != tc.want {
+			t.Errorf("%s: isBenignPipeErr(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
 	}
 }
