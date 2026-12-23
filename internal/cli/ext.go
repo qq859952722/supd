@@ -21,7 +21,8 @@ var (
 var extCmd = &cobra.Command{
 	Use:   "ext",
 	Short: "扩展操作",
-	Long:  "管理全局扩展：列出、查看详情、运行、查看状态。",
+	Long:    "管理全局或服务级扩展（通过 HTTP API 与运行中的 supd 通信）：列出、查看详情、运行、查看状态。",
+	Example: "  supd ext list\n  supd ext run backup --action start\n  supd ext run sync -s nginx --action reload",
 }
 
 var extListCmd = &cobra.Command{

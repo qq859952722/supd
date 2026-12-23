@@ -1,9 +1,11 @@
 package api
 
 import (
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -71,8 +73,8 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 			respondError(w, errors.ErrInvalidRequest, "invalid limit parameter")
 			return
 		}
-		if parsedLimit > 1000 {
-			parsedLimit = 1000
+		if parsedLimit > logging.DefaultMaxLines {
+			parsedLimit = logging.DefaultMaxLines
 		}
 		limit = parsedLimit
 	}
@@ -93,6 +95,10 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		lines, newPos, err = s.logProvider.GetServiceLogs(name, sincePos)
 	}
 	if err != nil {
+		if stderrors.Is(err, os.ErrPermission) {
+			respondError(w, errors.ErrFilePermission, "permission denied reading service logs")
+			return
+		}
 		slog.Warn("failed to get service logs", "service", name, "error", err)
 		respondError(w, errors.ErrInternal, "failed to get logs")
 		return

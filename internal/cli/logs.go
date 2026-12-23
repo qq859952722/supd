@@ -25,7 +25,8 @@ var (
 var logsCmd = &cobra.Command{
 	Use:   "logs <name>",
 	Short: "查看服务日志",
-	Long:  "查看指定服务的运行日志。通过 HTTP API 与运行中的 supd 通信。",
+	Long:    "查看指定服务的运行日志。通过 HTTP API 与运行中的 supd 通信。",
+	Example: "  supd logs nginx -n 50\n  supd logs nginx -f --since 10m",
 	Args:  exactArgs(1),
 	RunE:  runLogs,
 }
@@ -58,6 +59,39 @@ type serviceLogPollResp struct {
 		Content string `json:"content"`
 	} `json:"data"`
 	NextSince flexString `json:"next_since"`
+	HasMore   bool       `json:"has_more"`
+}
+
+// fetchLogTailPages 循环按 next_since + limit=1000 翻页读取直至 !has_more（F-07-01），
+// 本地仅保留尾部 maxLines 行以防大日志 OOM，同时返回最终游标供 follow 续读。
+func fetchLogTailPages(client *APIClient, name string, cutoff time.Time, maxLines int) ([]string, string, error) {
+	cursor := "0"
+	var tail []string
+	const pageLimit = 1000
+	for {
+		pollResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=%s&limit=%d", name, cursor, pageLimit))
+		if err != nil {
+			return nil, cursor, err
+		}
+		pageLines := filterLogLines(pollResp, cutoff)
+		if len(pageLines) > 0 {
+			tail = append(tail, pageLines...)
+			if maxLines > 0 && len(tail) > maxLines {
+				tail = tail[len(tail)-maxLines:]
+			}
+		}
+		nextCursor := string(pollResp.NextSince)
+		if nextCursor != "" {
+			cursor = nextCursor
+		}
+		if !pollResp.HasMore || nextCursor == "" {
+			break
+		}
+		if len(pollResp.Data) == 0 {
+			break
+		}
+	}
+	return tail, cursor, nil
 }
 
 // runLogs 执行 logs 命令
@@ -82,13 +116,9 @@ func runLogs(cmd *cobra.Command, args []string) error {
 		return followLogs(client, name, cutoff, logsLines)
 	}
 
-	pollResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=0", name))
+	lines, _, err := fetchLogTailPages(client, name, cutoff, logsLines)
 	if err != nil {
 		return err
-	}
-	lines := filterLogLines(pollResp, cutoff)
-	if logsLines > 0 && len(lines) > logsLines {
-		lines = lines[len(lines)-logsLines:]
 	}
 	for _, line := range lines {
 		fmt.Println(line)
@@ -118,9 +148,6 @@ func fetchLogPollContext(ctx context.Context, client *APIClient, path string) (*
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusServiceUnavailable {
-		return nil, fmt.Errorf("supd 未运行")
-	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return nil, parseAPIError(resp.StatusCode, body)
@@ -169,18 +196,13 @@ func filterLogLines(pollResp *serviceLogPollResp, cutoff time.Time) []string {
 
 // followLogs 实时跟踪日志输出，使用后端原生 since=<cursor>&wait=true 长轮询协议（WP7-003）。
 func followLogs(client *APIClient, name string, cutoff time.Time, initialLines int) error {
-	pollResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=0", name))
+	lines, cursor, err := fetchLogTailPages(client, name, cutoff, initialLines)
 	if err != nil {
 		return err
-	}
-	lines := filterLogLines(pollResp, cutoff)
-	if initialLines > 0 && len(lines) > initialLines {
-		lines = lines[len(lines)-initialLines:]
 	}
 	for _, line := range lines {
 		fmt.Println(line)
 	}
-	cursor := string(pollResp.NextSince)
 	if cursor == "" {
 		cursor = "0"
 	}
@@ -189,6 +211,8 @@ func followLogs(client *APIClient, name string, cutoff time.Time, initialLines i
 	pollCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()
 
+	backoff := 2 * time.Second
+	const maxBackoff = 30 * time.Second
 	for {
 		if pollCtx.Err() != nil {
 			return nil
@@ -202,10 +226,15 @@ func followLogs(client *APIClient, name string, cutoff time.Time, initialLines i
 			select {
 			case <-pollCtx.Done():
 				return nil
-			case <-time.After(2 * time.Second):
+			case <-time.After(backoff):
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
 				continue
 			}
 		}
+		backoff = 2 * time.Second
 		for _, line := range filterLogLines(nextResp, cutoff) {
 			fmt.Println(line)
 		}

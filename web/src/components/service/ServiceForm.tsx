@@ -824,14 +824,14 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
             <button
               type="button"
               onClick={() => set('identityMode', 'user')}
-              className={`px-3 py-1.5 text-sm rounded-md border transition-colors ${form.identityMode === 'user' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+              className={`px-3 py-1.5 text-sm rounded-md border transition-colors ${form.identityMode === 'user' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
             >
               按用户名（user/group）
             </button>
             <button
               type="button"
               onClick={() => set('identityMode', 'uid')}
-              className={`px-3 py-1.5 text-sm rounded-md border transition-colors ${form.identityMode === 'uid' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+              className={`px-3 py-1.5 text-sm rounded-md border transition-colors ${form.identityMode === 'uid' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
             >
               按 UID（uid/gid/groups）
             </button>

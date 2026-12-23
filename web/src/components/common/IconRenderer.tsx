@@ -25,6 +25,7 @@ const iconMap: Record<string, LucideIcon> = {
   storage: HardDrive,
   disk: HardDrive,
   box: Box,
+  'git-branch': GitBranch,
   container: Container,
   docker: Container,
   cpu: Cpu,
@@ -215,7 +216,7 @@ interface IconRendererProps {
   fallback?: LucideIcon
 }
 
-export function IconRenderer({ name, className, fallback: Fallback = Server }: IconRendererProps) {
+export function IconRenderer({ name, className, fallback: Fallback = Box }: IconRendererProps) {
   if (!name) {
     return <Fallback className={className} />
   }

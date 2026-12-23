@@ -51,9 +51,9 @@ export function EnvEditorDialog() {
   const [entries, setEntries] = useState<EnvEntry[]>([])
   const [showSecrets, setShowSecrets] = useState(false)
 
-  const { data } = useQuery({
+  const { data, isError, isLoading } = useQuery({
     queryKey: ['global-env'],
-    queryFn: () => apiGet<EnvFileResponse>('/api/settings/env'),
+    queryFn: () => apiGet<EnvFileResponse>('/api/settings/env', undefined, true),
   })
 
   // 弹窗打开时加载最新数据
@@ -105,6 +105,10 @@ export function EnvEditorDialog() {
   }
 
   function handleSave() {
+    if (isLoading || isError) {
+      toast.error('环境变量尚未成功加载，无法保存以免覆盖原文件')
+      return
+    }
     const emptyKeys = entries.filter((e) => !e.key.trim())
     if (emptyKeys.length > 0) {
       toast.error('变量名不能为空')

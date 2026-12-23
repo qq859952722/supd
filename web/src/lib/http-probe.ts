@@ -46,6 +46,11 @@ function probePort(port: number): Promise<boolean> {
     return probingPromises.get(port)!
   }
 
+  // R-04-EX-003 修复：HTTPS 反代下浏览器会阻断 Mixed Content 的 http:// 探测，直接跳过避免控制台报错
+  if (window.location.protocol === 'https:') {
+    return Promise.resolve(false)
+  }
+
   // 用当前页面 host 探测：远程访问时为 NAS IP，而非浏览器本机 127.0.0.1
   const url = `http://${window.location.hostname}:${port}/`
   const promise = (async (): Promise<boolean> => {

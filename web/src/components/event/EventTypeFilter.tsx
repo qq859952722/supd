@@ -84,7 +84,7 @@ export function EventTypeFilter({
             onClick={() => toggleType(type)}
             className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
               selected.has(type)
-                ? 'bg-[var(--color-brand-primary)] text-white'
+                ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)]'
                 : 'bg-[var(--color-surface-tertiary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]'
             }`}
           >

@@ -6,6 +6,8 @@ import { apiLongPoll, ApiException } from '@/lib/api-client'
 import { EventCard, type EventItem } from '@/components/event/EventCard'
 import { EventTypeFilter } from '@/components/event/EventTypeFilter'
 import { Button } from '@/components/ui/Button'
+import { Input } from '@/components/ui/Input'
+import { Skeleton } from '@/components/ui/Skeleton'
 import { t } from '@/lib/i18n'
 import { Radio, Pause, Play, RefreshCw, AlertTriangle } from 'lucide-react'
 
@@ -120,9 +122,27 @@ export default function EventsPage() {
     }
   }
 
-  const filteredEvents = selectedTypes.size === 0
-    ? events
-    : events.filter((e) => selectedTypes.has(e.type))
+  const [keyword, setKeyword] = useState('')
+  const [category, setCategory] = useState<'all' | 'service' | 'extension' | 'system' | 'error'>('all')
+  const [timeRangeMin, setTimeRangeMin] = useState<number>(0)
+
+  const filteredEvents = events.filter((e) => {
+    if (selectedTypes.size > 0 && !selectedTypes.has(e.type)) return false
+    if (category === 'service' && !e.type.startsWith('service_')) return false
+    if (category === 'extension' && !e.type.startsWith('extension_')) return false
+    if (category === 'system' && !e.type.startsWith('system_') && !e.type.startsWith('config_') && !e.type.startsWith('supd_')) return false
+    if (category === 'error' && !e.type.includes('failed') && !e.type.includes('warning') && !e.type.includes('error')) return false
+    if (timeRangeMin > 0) {
+      const ts = new Date(e.timestamp).getTime()
+      if (Number.isFinite(ts) && Date.now() - ts > timeRangeMin * 60_000) return false
+    }
+    if (keyword.trim()) {
+      const q = keyword.trim().toLowerCase()
+      const hay = `${e.type} ${JSON.stringify(e.payload ?? {})}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
 
   return (
     <div className="space-y-4">
@@ -140,7 +160,43 @@ export default function EventsPage() {
         </div>
       </div>
 
-      {/* 事件类型筛选 */}
+      {/* 事件类型筛选（E-09-02：大类快捷筛选 + 时间范围 + 关键字搜索） */}
+      <div className="flex flex-wrap items-center gap-2">
+        {([
+          { id: 'all', label: '全部' },
+          { id: 'service', label: '服务' },
+          { id: 'extension', label: '扩展' },
+          { id: 'system', label: '系统' },
+          { id: 'error', label: '错误/告警' },
+        ] as const).map((c) => (
+          <Button
+            key={c.id}
+            size="sm"
+            variant={category === c.id ? 'primary' : 'default'}
+            onClick={() => setCategory(c.id)}
+          >
+            {c.label}
+          </Button>
+        ))}
+        <select
+          value={timeRangeMin}
+          onChange={(e) => setTimeRangeMin(Number(e.target.value))}
+          className="h-8 rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-secondary)] px-2 text-xs text-[var(--color-text-primary)]"
+          aria-label="时间范围"
+        >
+          <option value={0}>全部时间</option>
+          <option value={5}>近 5 分钟</option>
+          <option value={30}>近 30 分钟</option>
+          <option value={60}>近 1 小时</option>
+          <option value={1440}>近 24 小时</option>
+        </select>
+        <Input
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+          placeholder="搜索事件关键字…"
+          className="h-8 w-56 text-xs"
+        />
+      </div>
       <EventTypeFilter selected={selectedTypes} onChange={setSelectedTypes} />
 
       {/* 实时状态指示 */}
@@ -168,10 +224,16 @@ export default function EventsPage() {
 
       {/* 事件流列表 */}
       <div className="space-y-2">
-        {filteredEvents.length === 0 ? (
+        {!hasReceivedFirstBatch && isStreaming ? (
+          <div className="space-y-2">
+            <Skeleton className="h-14 w-full" />
+            <Skeleton className="h-14 w-full" />
+            <Skeleton className="h-14 w-full" />
+          </div>
+        ) : filteredEvents.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-12 text-sm text-[var(--color-text-secondary)]">
             <Radio className="h-8 w-8 mb-2 text-[var(--color-text-tertiary)]" />
-            <p>{!hasReceivedFirstBatch && isStreaming ? '正在加载事件...' : t.events.empty}</p>
+            <p>{t.events.empty}</p>
           </div>
         ) : (
           filteredEvents.map((event) => (

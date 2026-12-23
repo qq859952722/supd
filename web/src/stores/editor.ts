@@ -14,6 +14,8 @@ export interface EditorTab {
   path: string
   content: string
   isDirty: boolean
+  /** 标记内容是否已从后端加载；从 localStorage 恢复的标签初始为 false，防止误存空串覆盖文件（E-04-03）。 */
+  loaded?: boolean
 }
 
 interface EditorState {
@@ -27,15 +29,26 @@ interface EditorState {
   closeTabsToRight: (id: string) => void
   setActiveTab: (id: string) => void
   updateTabContent: (id: string, content: string) => void
+  setTabLoadedContent: (id: string, content: string) => void
   markTabSaved: (id: string) => void
+  renameTabsByPathPrefix: (oldPrefix: string, newPrefix: string) => void
+  closeTabsByPathPrefix: (prefix: string) => void
 }
 
+// E-04-03 修复：仅持久化标签元信息 { id, name, path }，不持久化完整 content/isDirty（遵守 §2.11.6 不做草稿持久化）
 function loadTabs(): EditorTab[] {
   try {
     const stored = localStorage.getItem(EDITOR_TABS_KEY)
     if (stored) {
-      const parsed = JSON.parse(stored) as EditorTab[]
-      return parsed.slice(0, MAX_TABS)
+      const parsed = JSON.parse(stored) as Array<{ id: string; name: string; path: string }>
+      return parsed.slice(0, MAX_TABS).map((t) => ({
+        id: t.id,
+        name: t.name,
+        path: t.path,
+        content: '',
+        isDirty: false,
+        loaded: false,
+      }))
     }
   } catch {
     // localStorage不可用
@@ -45,7 +58,8 @@ function loadTabs(): EditorTab[] {
 
 function saveTabs(tabs: EditorTab[]) {
   try {
-    localStorage.setItem(EDITOR_TABS_KEY, JSON.stringify(tabs.slice(0, MAX_TABS)))
+    const meta = tabs.slice(0, MAX_TABS).map((t) => ({ id: t.id, name: t.name, path: t.path }))
+    localStorage.setItem(EDITOR_TABS_KEY, JSON.stringify(meta))
   } catch {
     // localStorage不可用时静默失败
   }
@@ -97,7 +111,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         toast.warning(`标签页已达上限 ${MAX_TABS} 个，请先关闭部分标签`)
         return
       }
-      newTabs.push({ ...tab, isDirty: tab.isDirty ?? false })
+      newTabs.push({ ...tab, isDirty: tab.isDirty ?? false, loaded: tab.loaded ?? true })
       set({ tabs: newTabs, activeTabId: tab.id })
       saveTabs(newTabs)
       saveActiveTabId(tab.id)
@@ -157,10 +171,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
     updateTabContent: (id, content) => {
       const { tabs } = get()
       const newTabs = tabs.map((t) =>
-        t.id === id ? { ...t, content, isDirty: true } : t,
+        t.id === id ? { ...t, content, isDirty: true, loaded: true } : t,
       )
       set({ tabs: newTabs })
-      saveTabs(newTabs)
+    },
+
+    setTabLoadedContent: (id, content) => {
+      const { tabs } = get()
+      const newTabs = tabs.map((t) =>
+        t.id === id && !t.isDirty ? { ...t, content, isDirty: false, loaded: true } : t,
+      )
+      set({ tabs: newTabs })
     },
 
     markTabSaved: (id) => {
@@ -169,22 +190,64 @@ export const useEditorStore = create<EditorState>((set, get) => {
         t.id === id ? { ...t, isDirty: false } : t,
       )
       set({ tabs: newTabs })
+    },
+
+    // E-03-05 修复：重命名/删除文件时同步更新已打开标签
+    renameTabsByPathPrefix: (oldPrefix, newPrefix) => {
+      const { tabs, activeTabId } = get()
+      let nextActive = activeTabId
+      const newTabs = tabs.map((t) => {
+        if (t.path === oldPrefix || t.path.startsWith(oldPrefix + '/')) {
+          const updatedPath = newPrefix + t.path.slice(oldPrefix.length)
+          const updatedName = updatedPath.split('/').pop() || t.name
+          const updatedId = updatedPath
+          if (activeTabId === t.id) nextActive = updatedId
+          return { ...t, id: updatedId, path: updatedPath, name: updatedName }
+        }
+        return t
+      })
+      set({ tabs: newTabs, activeTabId: nextActive })
       saveTabs(newTabs)
+      saveActiveTabId(nextActive)
+    },
+
+    closeTabsByPathPrefix: (prefix) => {
+      const { tabs, activeTabId } = get()
+      const newTabs = tabs.filter((t) => !(t.path === prefix || t.path.startsWith(prefix + '/')))
+      const nextActive =
+        activeTabId && newTabs.some((t) => t.id === activeTabId)
+          ? activeTabId
+          : newTabs[0]?.id ?? null
+      set({ tabs: newTabs, activeTabId: nextActive })
+      saveTabs(newTabs)
+      saveActiveTabId(nextActive)
     },
   }
 })
 
-// R-04-EX-1 裁决 4A：监听跨页签 storage 事件，同步编辑器标签列表避免互覆盖
+// R-04-EX-1 / R-04-EX-001 修复：监听跨页签 storage 事件时按 tab id 合并，绝不覆盖本页签 isDirty 缓冲区
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
     if (e.key === EDITOR_TABS_KEY) {
-      const nextTabs = loadTabs()
-      const currentActive = useEditorStore.getState().activeTabId
+      const remoteTabs = loadTabs()
+      const localState = useEditorStore.getState()
+      const localById = new Map(localState.tabs.map((t) => [t.id, t]))
+      const merged: EditorTab[] = []
+      for (const rt of remoteTabs) {
+        const lt = localById.get(rt.id)
+        merged.push(lt ? lt : rt)
+      }
+      // 保留本页签尚未保存的脏标签，防止跨页签关闭/切换丢失数据
+      for (const lt of localState.tabs) {
+        if (lt.isDirty && !merged.some((t) => t.id === lt.id)) {
+          merged.push(lt)
+        }
+      }
       const nextActive =
-        currentActive && nextTabs.some((t) => t.id === currentActive)
-          ? currentActive
-          : nextTabs[0]?.id ?? null
-      useEditorStore.setState({ tabs: nextTabs, activeTabId: nextActive })
+        localState.activeTabId && merged.some((t) => t.id === localState.activeTabId)
+          ? localState.activeTabId
+          : merged[0]?.id ?? null
+      useEditorStore.setState({ tabs: merged.slice(0, MAX_TABS), activeTabId: nextActive })
     } else if (e.key === EDITOR_ACTIVE_KEY) {
       const nextActive = e.newValue
       const tabs = useEditorStore.getState().tabs

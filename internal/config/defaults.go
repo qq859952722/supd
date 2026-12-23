@@ -42,7 +42,8 @@ func SetDefaults(cfg *Config) {
 	if s.AuthMode == "" {
 		s.AuthMode = "local_skip"
 	}
-	if len(s.LocalNetworks) == 0 {
+	// HD-7：仅省略（nil）时填默认，显式 [] 保留为空
+	if s.LocalNetworks == nil {
 		s.LocalNetworks = []string{
 			"192.168.0.0/16",
 			"10.0.0.0/8",
@@ -128,13 +129,13 @@ func SetDefaults(cfg *Config) {
 		sg.MinRescanMinutes = 15
 	}
 
-	// 默认env文件
-	if len(cfg.EnvFiles) == 0 {
+	// HD-7：仅省略（nil）时填默认，显式 [] 保留为空
+	if cfg.EnvFiles == nil {
 		cfg.EnvFiles = []string{"env/00-base.yaml"}
 	}
 
 	// 默认扩展目录
-	if len(cfg.ExtensionDirs) == 0 {
+	if cfg.ExtensionDirs == nil {
 		cfg.ExtensionDirs = []string{"extensions/"}
 	}
 

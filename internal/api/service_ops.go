@@ -495,6 +495,11 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("service config validation failed: %v", err))
 		return
 	}
+	// D-07-01 修复：确保 service.yaml 内 name 与 URL 路径/目录名一致
+	if parsedSvc.Name != name {
+		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("service name %q must match directory name %q", parsedSvc.Name, name))
+		return
+	}
 
 	// 获取配置文件路径
 	var configPath string

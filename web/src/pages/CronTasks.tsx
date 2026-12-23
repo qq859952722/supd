@@ -369,6 +369,8 @@ export default function CronTasksPage() {
         try {
           const run = await apiGet<RunResult>(
             `/api/extensions/runs/${encodeURIComponent(runId)}`,
+            undefined,
+            true,
           )
           if (run && TERMINAL_STATES.has(run.state)) {
             setFeedback((prev) =>
@@ -579,6 +581,7 @@ export default function CronTasksPage() {
                 <TableHead>{t.cron.colNextRun}</TableHead>
                 <TableHead>{t.cron.colLastRun}</TableHead>
                 <TableHead>{t.cron.colStatus}</TableHead>
+                <TableHead>今日统计</TableHead>
                 <TableHead className="text-right">操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -654,6 +657,26 @@ export default function CronTasksPage() {
                           <span className="text-xs text-[var(--color-text-tertiary)]">-</span>
                         )}
                       </TableCell>
+                      <TableCell className="text-xs font-mono whitespace-nowrap">
+                        {(() => {
+                          const todayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
+                          const todayRuns = taskHistory.filter((h) => {
+                            if (!h.started_at) return false
+                            const d = new Date(h.started_at)
+                            if (Number.isNaN(d.getTime())) return false
+                            return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(d) === todayKey
+                          })
+                          const ok = todayRuns.filter((h) => h.state === 'success').length
+                          const fail = todayRuns.filter((h) => h.state === 'failed' || h.state === 'timeout' || h.state === 'killed').length
+                          return todayRuns.length > 0 ? (
+                            <>
+                              <span className="text-[var(--color-text-success)]">{ok}</span>
+                              {' / '}
+                              <span className="text-[var(--color-text-error)]">{fail}</span>
+                            </>
+                          ) : <span className="text-[var(--color-text-tertiary)]">-</span>
+                        })()}
+                      </TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-1.5">
                           <Button
@@ -685,7 +708,7 @@ export default function CronTasksPage() {
                     </TableRow>
                     {isExpanded && (
                       <TableRow className="bg-[var(--color-bg-tertiary)]">
-                        <TableCell colSpan={7} className="p-3">
+                        <TableCell colSpan={8} className="p-3">
                           <div className="rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-secondary)]">
                             <div className="flex items-center justify-between border-b border-[var(--color-border-secondary)] px-3 py-1.5">
                               <span className="text-xs font-medium text-[var(--color-text-secondary)]">

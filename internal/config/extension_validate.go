@@ -116,9 +116,10 @@ func ValidateExtension(meta *ExtensionMeta) error {
 	if meta.TimeoutSeconds <= 0 {
 		return fmt.Errorf("timeout_seconds: must be positive, got %d", meta.TimeoutSeconds)
 	}
-	// K-02-001: 使用可配置的 extensionHardLimit 而非编译期常量
+	// K-02-001 / K-02-1: 使用可配置的 extensionHardLimit 而非编译期常量；
+	// 省略 timeout_seconds 时（TimeoutOmitted==true），运行期会按全局默认/硬上限钳制，不应被硬编码默认 600 阻断加载。
 	hardLimit := getExtensionHardLimit()
-	if meta.TimeoutSeconds > hardLimit {
+	if !meta.TimeoutOmitted && meta.TimeoutSeconds > hardLimit {
 		return fmt.Errorf("timeout_seconds: must be <= %d, got %d", hardLimit, meta.TimeoutSeconds)
 	}
 
@@ -205,17 +206,30 @@ func ValidateExtension(meta *ExtensionMeta) error {
 	}
 
 	// UID 模式数值校验：run_as_uid > 0（0=未设置），run_as_gid >= 0（0=等于 uid），groups 元素 > 0
-	// K-01-001 修复：无论 run_as_uid 是否设置均拦截负数 gid 与非正 groups
+	// K-01-1 / A-13-1 修复：拦截上界溢出与缺少 run_as_uid 的孤立 run_as_gid/run_as_groups。
+	const maxUIDGID = 0xfffffffe
 	if meta.RunAsUID < 0 {
 		return fmt.Errorf("run_as_uid: must be positive, got %d", meta.RunAsUID)
 	}
+	if meta.RunAsUID > maxUIDGID {
+		return fmt.Errorf("run_as_uid: must be <= %d, got %d", maxUIDGID, meta.RunAsUID)
+	}
 	if meta.RunAsGID < 0 {
 		return fmt.Errorf("run_as_gid: must be non-negative, got %d (0 means = run_as_uid)", meta.RunAsGID)
+	}
+	if meta.RunAsGID > maxUIDGID {
+		return fmt.Errorf("run_as_gid: must be <= %d, got %d", maxUIDGID, meta.RunAsGID)
 	}
 	for i, g := range meta.RunAsGroups {
 		if g <= 0 {
 			return fmt.Errorf("run_as_groups[%d]: must be positive, got %d", i, g)
 		}
+		if g > maxUIDGID {
+			return fmt.Errorf("run_as_groups[%d]: must be <= %d, got %d", i, maxUIDGID, g)
+		}
+	}
+	if (meta.RunAsGID > 0 || len(meta.RunAsGroups) > 0) && meta.RunAsUID == 0 {
+		return fmt.Errorf("run_as_gid/run_as_groups require run_as_uid to be specified")
 	}
 
 	return nil

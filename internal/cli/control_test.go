@@ -366,9 +366,9 @@ func TestParseAPIError_WithKnownCode(t *testing.T) {
 	if err == nil {
 		t.Errorf("应返回 error")
 	}
-	// SERVICE_NOT_FOUND 应映射到中文消息
-	if err.Error() != "服务不存在" {
-		t.Errorf("错误消息 = %q, want '服务不存在'", err.Error())
+	// P-01-01：保留中文错误码文案并透出后端具体原因
+	if err.Error() != "服务不存在: service not found" {
+		t.Errorf("错误消息 = %q, want '服务不存在: service not found'", err.Error())
 	}
 }
 

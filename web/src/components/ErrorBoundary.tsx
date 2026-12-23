@@ -48,9 +48,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <p className="mt-2 text-sm text-[var(--color-text-secondary)]">
               应用发生错误，请重试或刷新页面
             </p>
-            {import.meta.env.DEV && this.state.error?.message && (
+            {/* E-02-04 修复：生产环境也显示单行错误摘要（不露堆栈） */}
+            {this.state.error?.message && (
               <p className="mt-2 break-all font-mono text-xs text-[var(--color-text-tertiary)]">
-                {this.state.error.message}
+                {this.state.error.message.split('\n')[0]}
               </p>
             )}
             <div className="mt-4 flex justify-center gap-2">

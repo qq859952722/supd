@@ -177,7 +177,7 @@ settings:
   extension_default_timeout_seconds: 600
 
   # 扩展执行硬上限（秒）
-  # 即使 meta.yaml 中 timeout_seconds 超过此值也会被截断
+  # 超过此值校验报错（配置非法）；仅单次运行覆盖值会被钳制
   # 规格 §2.2.8 数值锁定：1800
   extension_hard_limit_seconds: 1800
 

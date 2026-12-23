@@ -219,17 +219,31 @@ func validateService(sc *ServiceConfig) error {
 	}
 
 	// UID 模式数值校验：uid > 0（0=未设置），gid >= 0（0=等于 uid），groups 元素 > 0
-	// K-01-001 修复：无论 uid 是否设置均拦截负数 gid 与非正 groups，防止孤立非法值绕过校验
+	// A-13-1 修复：增加上界校验 <= math.MaxUint32-1 (0xfffffffe)，防止 2^32 截断为 root(0)。
+	// K-01-1 修复：gid/groups 仅在 uid>0 时有效且不可与 user 混用。
+	const maxUIDGID = 0xfffffffe
 	if sc.UID < 0 {
 		return fmt.Errorf("uid: must be positive, got %d", sc.UID)
 	}
+	if sc.UID > maxUIDGID {
+		return fmt.Errorf("uid: must be <= %d, got %d", maxUIDGID, sc.UID)
+	}
 	if sc.GID < 0 {
 		return fmt.Errorf("gid: must be non-negative, got %d (0 means = uid)", sc.GID)
+	}
+	if sc.GID > maxUIDGID {
+		return fmt.Errorf("gid: must be <= %d, got %d", maxUIDGID, sc.GID)
 	}
 	for i, g := range sc.Groups {
 		if g <= 0 {
 			return fmt.Errorf("groups[%d]: must be positive, got %d", i, g)
 		}
+		if g > maxUIDGID {
+			return fmt.Errorf("groups[%d]: must be <= %d, got %d", i, maxUIDGID, g)
+		}
+	}
+	if (sc.GID > 0 || len(sc.Groups) > 0) && sc.UID == 0 {
+		return fmt.Errorf("gid/groups require uid to be specified")
 	}
 
 	return nil
@@ -242,9 +256,9 @@ func validateReadiness(r *ReadinessConfig) error {
 
 	switch r.Type {
 	case "fd_notify":
-		// A-13-4 修复：fd 省略（0）默认使用 fd 3（§2.1.6），显式指定时须 >= 3（避免覆盖 stdin/stdout/stderr）
-		if r.Fd != 0 && r.Fd < 3 {
-			return fmt.Errorf("readiness.fd: must be >= 3 for fd_notify type (or 0 for default 3), got %d", r.Fd)
+		// A-11-1 修复：运行时固定使用 ExtraFiles[0]（fd=3，规格 §2.16.3），仅允许 0（默认）或 3。
+		if r.Fd != 0 && r.Fd != 3 {
+			return fmt.Errorf("readiness.fd: only 0 (default) or 3 is supported for fd_notify type, got %d", r.Fd)
 		}
 	case "tcp_check":
 		if r.Port <= 0 || r.Port > 65535 {
@@ -258,8 +272,8 @@ func validateReadiness(r *ReadinessConfig) error {
 			return fmt.Errorf("readiness.expected_status: must be in range 100..599, got %d", r.ExpectedStatus)
 		}
 	case "script":
-		if len(r.Check) == 0 {
-			return fmt.Errorf("readiness.check: required for script type and must have at least one element")
+		if len(r.Check) == 0 || strings.TrimSpace(r.Check[0]) == "" {
+			return fmt.Errorf("readiness.check: required for script type and command[0] must not be empty")
 		}
 		// K-01-002 说明：readiness script 的 Check 是命令数组（如 ["bash", "script.sh"]），
 		// 由 ProcessManager 通过 exec.Command 直接执行（不经 shell），

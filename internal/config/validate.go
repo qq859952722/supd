@@ -66,8 +66,8 @@ func validateHTTPListen(addr string) error {
 		return fmt.Errorf("settings.http_listen: host must not contain whitespace: %q", addr)
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
-		return fmt.Errorf("settings.http_listen: port must be integer 0..65535, got %q", portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("settings.http_listen: port must be integer 1..65535, got %q", portStr)
 	}
 	return nil
 }

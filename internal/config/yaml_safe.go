@@ -167,7 +167,7 @@ func SafeUnmarshal(data []byte, out any, opts SafeYAMLOptions) error {
 
 // StrictUnmarshal 严格YAML解析，在 SafeUnmarshal 基础上开启 KnownFields(true)，
 // 拒绝目标结构体中未定义的未知字段。
-// 适用于用户创建/更新配置的API校验场景；内部配置加载使用 SafeUnmarshal。
+// 适用于 API 校验与统一配置加载场景（C-03-1 已对齐启动/热重载与写入口均为 StrictUnmarshal）。
 // REQ-E-003: YAML解析防护 + 严格模式
 func StrictUnmarshal(data []byte, out any, opts SafeYAMLOptions) error {
 	if _, err := safeParse(data, opts); err != nil {

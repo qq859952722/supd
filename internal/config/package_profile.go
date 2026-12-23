@@ -34,7 +34,7 @@ func LoadPackageProfile(svcDir, name string) (*PackageConfig, error) {
 	}
 
 	pc := &PackageConfig{}
-	if err := SafeUnmarshal(data, pc, DefaultSafeYAMLOptions); err != nil {
+	if err := StrictUnmarshal(data, pc, DefaultSafeYAMLOptions); err != nil {
 		return nil, fmt.Errorf("parse package profile %s: %w", path, err)
 	}
 

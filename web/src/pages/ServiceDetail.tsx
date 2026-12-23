@@ -4,6 +4,7 @@
 
 import { useState, useMemo, useEffect } from 'react'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
+import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
 import { useParams, Link, useSearchParams, useNavigate } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
@@ -223,17 +224,28 @@ function formatMB(mb: number): string {
 
 export function ServiceDetail() {
   const { name } = useParams<{ name: string }>()
-  const serviceName = name ?? ''
+  return <ServiceDetailInner key={name ?? ''} serviceName={name ?? ''} />
+}
+
+function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const { runExtension: runExtensionToast } = useTaskToast()
-  // 读取 URL 查询参数 ?tab=... 支持跳转特定页签（如 ?tab=logs / ?tab=extensions）
-  const [searchParams] = useSearchParams()
+  // E-03-03 修复：读取并双向同步 URL 查询参数 ?tab=... 支持刷新/前进后退保留页签
+  const [searchParams, setSearchParams] = useSearchParams()
   const initialTab = searchParams.get('tab') || 'overview'
-  const [activeTab, setActiveTab] = useState(initialTab)
+  const [activeTab, setActiveTabState] = useState(initialTab)
+  const setActiveTab = (tab: string) => {
+    setActiveTabState(tab)
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.set('tab', tab)
+      return next
+    }, { replace: true })
+  }
   useEffect(() => {
     const tab = searchParams.get('tab')
-    if (tab) setActiveTab(tab)
+    if (tab && tab !== activeTab) setActiveTabState(tab)
   }, [searchParams])
   const [configContent, setConfigContent] = useState('')
   const [configInitialized, setConfigInitialized] = useState(false)
@@ -317,8 +329,8 @@ export function ServiceDetail() {
     enabled: !!serviceName,
   })
 
-  // 获取服务级 env.yaml（通过统一文件接口，silent 避免不存在时弹 toast）
-  const { data: serviceEnvContent } = useQuery({
+  // 获取服务级 env.yaml（E-02-01 修复：仅 404/FILE_NOT_FOUND 视为空文件，其余错误透出 isError 禁保存）
+  const { data: serviceEnvContent, isError: serviceEnvError, isLoading: serviceEnvLoading } = useQuery({
     queryKey: ['service-env-file', serviceName],
     queryFn: async () => {
       try {
@@ -328,8 +340,13 @@ export function ServiceDetail() {
           true,
         )
         return res.content
-      } catch {
-        return ''
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = (err as { status?: number })?.status
+        if (status === 404 || msg.includes('FILE_NOT_FOUND') || msg.includes('not found') || msg.includes('不存在')) {
+          return ''
+        }
+        throw err
       }
     },
     enabled: !!serviceName,
@@ -368,8 +385,9 @@ export function ServiceDetail() {
     retry: false,
   })
 
-  // 同步配置内容：优先使用原始 YAML，否则 fallback 到 JSON
-  if (!configInitialized) {
+  // 同步配置内容：优先使用原始 YAML，否则 fallback 到 JSON（避免 render 期 setState）
+  useEffect(() => {
+    if (configInitialized) return
     if (yamlContent) {
       setConfigContent(yamlContent)
       setConfigInitialized(true)
@@ -377,7 +395,7 @@ export function ServiceDetail() {
       setConfigContent(JSON.stringify(service.config, null, 2))
       setConfigInitialized(true)
     }
-  }
+  }, [configInitialized, yamlContent, service?.config, service?.config_path])
 
   // 操作mutations — E-02 修复：silent=true 避免重复 toast，提取后端错误消息
   const startMutation = useMutation({
@@ -652,26 +670,11 @@ export function ServiceDetail() {
     : extRuns[0] ?? null
   const extSelectedRunId = extSelectedRun?.run_id ?? null
 
-  // 获取选中 run 的日志内容
-  const { data: extRunLogsData, isLoading: extRunLogsLoading } = useQuery({
-    queryKey: ['ext-run-logs', extSelectedRunId],
-    queryFn: () =>
-      apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
-        `/api/extensions/runs/${encodeURIComponent(extSelectedRunId!)}/logs`,
-        { since_pos: 0, wait: 'true' },
-        true,
-      ),
-    enabled: !!extSelectedRunId,
-    refetchInterval: (query) => {
-      const data = query.state.data
-      if (data?.has_more) return 1000
-      // 选中 run 还在运行中时持续轮询
-      if (extSelectedRun && (extSelectedRun.state === 'running' || extSelectedRun.state === 'pending')) {
-        return 1500
-      }
-      return false
-    },
-  })
+  // 获取选中 run 的日志内容（E-05-01：增量游标 + apiLongPoll）
+  const { data: extRunLogsData, isLoading: extRunLogsLoading } = useExtensionRunLog(
+    extSelectedRunId,
+    !!(extSelectedRun && (extSelectedRun.state === 'running' || extSelectedRun.state === 'pending')),
+  )
 
   const handleExport = async (profile?: string) => {
     if (!service) return
@@ -1185,14 +1188,47 @@ export function ServiceDetail() {
                     </button>
                   </div>
                   {configEditMode === 'yaml' && (
-                    <Button
-                      variant="default"
-                      size="sm"
-                      onClick={() => saveConfigMutation.mutate(configContent)}
-                      disabled={saveConfigMutation.isPending}
-                    >
-                      {t.service.save}
-                    </Button>
+                    <>
+                      <Button
+                        variant="default"
+                        size="sm"
+                        onClick={async () => {
+                          const targetPath = service.config_path || `services/${serviceName}/service.yaml`
+                          try {
+                            const res = await apiPost<{ valid: boolean; errors?: Array<{ line?: number; message: string }> }>(
+                              '/api/files/validate?path=' + encodeURIComponent(targetPath),
+                              { content: configContent },
+                              true,
+                            )
+                            if (res.valid) {
+                              toast.success('配置校验通过')
+                            } else {
+                              const msg = res.errors?.map((e) => (e.line ? `第 ${e.line} 行: ${e.message}` : e.message)).join('；')
+                              toast.error(`配置校验失败：${msg || '格式错误'}`, { duration: 6000 })
+                            }
+                          } catch (err: unknown) {
+                            toast.error(getErrorMessage(err, '配置校验请求失败'))
+                          }
+                        }}
+                      >
+                        校验
+                      </Button>
+                      <Link
+                        to={`/files?path=${encodeURIComponent(service.config_path || `services/${serviceName}/service.yaml`)}`}
+                        className="inline-flex h-8 items-center rounded-md border border-[var(--color-border-primary)] px-2.5 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-secondary)] hover:text-[var(--color-text-primary)]"
+                        title="在文件管理页查看版本历史与快照"
+                      >
+                        文件历史
+                      </Link>
+                      <Button
+                        variant="default"
+                        size="sm"
+                        onClick={() => saveConfigMutation.mutate(configContent)}
+                        disabled={saveConfigMutation.isPending}
+                      >
+                        {t.service.save}
+                      </Button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1226,12 +1262,25 @@ export function ServiceDetail() {
 
         {/* 环境变量 */}
         <TabsContent value="env">
-          <EnvEditor
-            serviceName={serviceName}
-            serviceEnv={serviceEnvEntries}
-            inheritedEnv={inheritedEnvEntries}
-            mergedEnv={mergedEnvEntries}
-          />
+          {serviceEnvLoading ? (
+            <Card><CardContent className="py-8 text-center text-sm text-[var(--color-text-secondary)]">正在加载环境变量…</CardContent></Card>
+          ) : serviceEnvError ? (
+            <Card>
+              <CardContent className="py-8 text-center space-y-3">
+                <div className="text-sm text-[var(--color-text-error)]">环境变量文件加载失败，为防止覆盖原文件已禁用保存。</div>
+                <Button size="sm" variant="default" onClick={() => queryClient.invalidateQueries({ queryKey: ['service-env-file', serviceName] })}>
+                  重试
+                </Button>
+              </CardContent>
+            </Card>
+          ) : (
+            <EnvEditor
+              serviceName={serviceName}
+              serviceEnv={serviceEnvEntries}
+              inheritedEnv={inheritedEnvEntries}
+              mergedEnv={mergedEnvEntries}
+            />
+          )}
         </TabsContent>
 
         {/* 扩展 — 服务级扩展列表（增强版：详情+操作+触发器+日志入口+CRUD） */}
@@ -1301,8 +1350,11 @@ export function ServiceDetail() {
                       triggerBadges.push({ key: ext.trigger_type, label: triggerLabelMap[ext.trigger_type] ?? ext.trigger_type, variant: 'default' })
                     }
 
-                    // 动作按钮列表
-                    const actionList = ext.actions ?? []
+                    // 动作按钮列表（E-09-05：与 Extensions.tsx 对齐按 button_style 排序 primary -> default -> danger）
+                    const buttonStyleOrder: Record<string, number> = { primary: 0, default: 1, danger: 2 }
+                    const actionList = [...(ext.actions ?? [])].sort(
+                      (a, b) => (buttonStyleOrder[a.button_style ?? 'default'] ?? 1) - (buttonStyleOrder[b.button_style ?? 'default'] ?? 1),
+                    )
                     const actionButtonVariant = (style?: string): 'primary' | 'default' | 'danger' => {
                       if (style === 'primary') return 'primary'
                       if (style === 'danger') return 'danger'
@@ -1390,16 +1442,7 @@ export function ServiceDetail() {
                               ))
                             ) : (
                               <div className="flex items-center gap-0.5">
-                                <Button
-                                  variant="primary"
-                                  size="sm"
-                                  onClick={() => runExtensionWithLog(ext.name)}
-                                  disabled={!ext.enabled}
-                                  title={ext.enabled ? '运行扩展' : '扩展已禁用'}
-                                >
-                                  <Play className="h-3 w-3" />
-                                  运行
-                                </Button>
+                                <span className="text-xs text-[var(--color-text-tertiary)] px-1">无手动操作</span>
                                 {ext.env_path && ext.enabled && (
                                   <Button
                                     variant="default"
@@ -1923,14 +1966,14 @@ export function ServiceDetail() {
                       <button
                         type="button"
                         onClick={() => setExtForm(f => f ? { ...f, identityMode: 'user' } : f)}
-                        className={`px-2.5 py-1 text-xs rounded border transition-colors ${extForm?.identityMode === 'user' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+                        className={`px-2.5 py-1 text-xs rounded border transition-colors ${extForm?.identityMode === 'user' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
                       >
                         按用户名（run_as）
                       </button>
                       <button
                         type="button"
                         onClick={() => setExtForm(f => f ? { ...f, identityMode: 'uid' } : f)}
-                        className={`px-2.5 py-1 text-xs rounded border transition-colors ${extForm?.identityMode === 'uid' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+                        className={`px-2.5 py-1 text-xs rounded border transition-colors ${extForm?.identityMode === 'uid' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
                       >
                         按 UID（run_as_uid）
                       </button>

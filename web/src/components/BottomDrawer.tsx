@@ -7,6 +7,7 @@
 // 瞬时启动/完成通知由 TaskToast 负责（事件驱动，非持久列表）。
 
 import { useState, useEffect, useCallback } from 'react'
+import { Link } from 'react-router'
 import { ChevronUp, X, Loader2, CheckCircle2, AlertCircle, AlertTriangle, Ban, Clock, XCircle } from 'lucide-react'
 import { t } from '@/lib/i18n'
 
@@ -64,12 +65,12 @@ function TaskItem({
       {/* 信息 */}
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
-          <a
-            href={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
+          <Link
+            to={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
             className="text-sm font-medium text-[var(--color-text-primary)] hover:text-[var(--color-brand-primary)] truncate"
           >
             {task.extensionName}
-          </a>
+          </Link>
           {task.serviceName && (
             <span className="text-xs text-[var(--color-text-tertiary)]">({task.serviceName})</span>
           )}
@@ -82,12 +83,12 @@ function TaskItem({
                 {task.resultMsg}
               </p>
             )}
-            <a
-              href={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
+            <Link
+              to={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
               className="shrink-0 text-[var(--color-brand-primary)] hover:underline"
             >
               查看日志
-            </a>
+            </Link>
           </div>
         )}
         <div className="mt-1 flex items-center gap-2">

@@ -202,7 +202,7 @@ func TestValidateFile_DoesNotPolluteHardLimit(t *testing.T) {
 	if _, err := fp.ValidateFile(filepath.Join(baseDir, "extensions", "zz", "config.yaml"), badLimitYAML); err != nil {
 		t.Fatal(err)
 	}
-	metaYAML := []byte("name: test-ext\nversion: 1.0.0\nentry: run.sh\ntimeout_seconds: 900\n")
+	metaYAML := []byte("name: zz\nversion: 1.0.0\nentry: run.sh\ntimeout_seconds: 900\n")
 	errs, err := fp.ValidateFile(filepath.Join(baseDir, "extensions", "zz", "meta.yaml"), metaYAML)
 	if err != nil {
 		t.Fatal(err)

@@ -47,6 +47,23 @@ func (b *DiskFullBuffer) Flush(writer func(string)) int {
 	return flushed
 }
 
+// FlushChecked 磁盘恢复后按序写出缓冲内容；遇首个写入错误即停止并保留失败行及后续未写行（G-01-01）。
+// 返回成功写出的行数。
+func (b *DiskFullBuffer) FlushChecked(writer func(string) error) int {
+	flushed := 0
+	for i, line := range b.lines {
+		if err := writer(line); err != nil {
+			remaining := len(b.lines) - i
+			copy(b.lines, b.lines[i:])
+			b.lines = b.lines[:remaining]
+			return flushed
+		}
+		flushed++
+	}
+	b.lines = b.lines[:0]
+	return flushed
+}
+
 // Dropped 返回因缓冲满而丢弃的行数
 func (b *DiskFullBuffer) Dropped() int {
 	return b.dropped
@@ -86,13 +103,14 @@ func TryWriteWithFallback(writer *LogWriter, rotator *RotatingLogWriter, buffer 
 		return nil
 	}
 
-	// 磁盘正常：先flush缓冲
+	// 磁盘正常：先flush缓冲（保留失败行及后续未写行，防止持续写失败时静默丢弃）
 	if buffer.Len() > 0 {
-		buffer.Flush(func(s string) {
-			// C-01-001 修复：flush 回调中写入失败仅记录到 stderr fallback
+		buffer.FlushChecked(func(s string) error {
 			if _, err := writer.Write([]byte(s)); err != nil {
-				stderrWarn("disk check buffer flush write failed (ignored)", err)
+				stderrWarn("disk check buffer flush write failed (retained)", err)
+				return err
 			}
+			return nil
 		})
 	}
 

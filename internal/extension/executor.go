@@ -236,6 +236,8 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 	envSlice = append(envSlice, supdEnv...)
 	// 注入只读血缘来源标记（覆盖继承自服务的 SUPD_ORIGIN，防止扩展脱管孤儿被误归因给服务）
 	envSlice = append(envSlice, "SUPD_ORIGIN=extension:"+meta.Name)
+	// A-03-EX-06 修复：统一执行 last-wins 去重，确保隔离路径下 Python/Node/glibc 等 first-wins 运行时层级优先级与 os/exec 一致。
+	envSlice = dedupEnvLastWins(envSlice)
 
 	// 工作目录与 entry 路径解析
 	workDir := e.baseDir
@@ -516,8 +518,17 @@ func (e *Executor) enqueueNotify(pn *notification.ParsedNotify, meta *config.Ext
 		RunID:         runID,
 		ExecutionID:   tc.OperationExecutionID,
 	}) {
-		e.notifyDropped.Add(1)
+		dropped := e.notifyDropped.Add(1)
+		// A-10-EX-09 修复：首次及每 100 次丢弃输出告警，提供可观测性
+		if dropped == 1 || dropped%100 == 0 {
+			slog.Warn("extension notification dropped (queue full)", "extension", meta.Name, "dropped_total", dropped)
+		}
 	}
+}
+
+// NotifyDropped 返回累计被丢弃的扩展通知数量（A-10-EX-09）。
+func (e *Executor) NotifyDropped() int64 {
+	return e.notifyDropped.Load()
 }
 
 // executorLineLimit 扩展 stdout/stderr 单行读取字节上限（复用 protocol.go maxLineLen=8192）。
@@ -902,4 +913,30 @@ func (e *Executor) storeResult(result *RunResult) {
 		e.insertOrder = append(e.insertOrder, result.RunID)
 	}
 	e.runResults[result.RunID] = result
+}
+
+// dedupEnvLastWins 按环境变量 key 执行 last-wins 去重，
+// 避免隔离路径直传重复 key 给 syscall.Exec 导致 first-wins 运行时层级优先级反转（A-03-EX-06）。
+func dedupEnvLastWins(env []string) []string {
+	if len(env) <= 1 {
+		return env
+	}
+	lastIdx := make(map[string]int, len(env))
+	for i, kv := range env {
+		if eq := strings.IndexByte(kv, '='); eq > 0 {
+			lastIdx[kv[:eq]] = i
+		}
+	}
+	out := make([]string, 0, len(lastIdx))
+	for i, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			out = append(out, kv)
+			continue
+		}
+		if lastIdx[kv[:eq]] == i {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

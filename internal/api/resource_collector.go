@@ -316,7 +316,7 @@ func processToInfo(p *process.Process) (*ProcessInfo, error) {
 // readProcessInfoFromProc 从 /proc 读取进程信息（降级方案）
 func readProcessInfoFromProc(pid int) (*ProcessInfo, error) {
 	statPath := filepath.Join("/proc", strconv.Itoa(pid), "stat")
-	data, err := readFileWithTimeout(statPath)
+	data, err := os.ReadFile(statPath)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +336,7 @@ func readProcessInfoFromProc(pid int) (*ProcessInfo, error) {
 
 	// 获取命令行
 	cmdlinePath := filepath.Join("/proc", strconv.Itoa(pid), "cmdline")
-	cmdData, err := readFileWithTimeout(cmdlinePath)
+	cmdData, err := os.ReadFile(cmdlinePath)
 	if err != nil {
 		cmdData = []byte{}
 	}
@@ -377,7 +377,7 @@ func readProcessInfoFromProc(pid int) (*ProcessInfo, error) {
 
 // readBootTime 从 /proc/stat 读取系统启动时间（秒，自 epoch 起）
 func readBootTime() int64 {
-	data, err := readFileWithTimeout("/proc/stat")
+	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0
 	}
@@ -418,7 +418,7 @@ func lookupGroupByGID(gid int) string {
 
 // readEtcGroupByGID 从 /etc/group 读取 GID→组名 映射
 func readEtcGroupByGID(gid int) string {
-	data, err := readFileWithTimeout("/etc/group")
+	data, err := os.ReadFile("/etc/group")
 	if err != nil {
 		return ""
 	}
@@ -452,7 +452,7 @@ func lookupUserByUID(uid int) string {
 
 // readEtcPasswdByUID 从 /etc/passwd 读取 UID→用户名 映射
 func readEtcPasswdByUID(uid int) string {
-	data, err := readFileWithTimeout("/etc/passwd")
+	data, err := os.ReadFile("/etc/passwd")
 	if err != nil {
 		return ""
 	}
@@ -471,7 +471,7 @@ func readEtcPasswdByUID(uid int) string {
 // 返回 uid, gid，读取失败时返回 -1, -1
 func readUIDGIDFromStatus(pid int) (int, int) {
 	statusPath := filepath.Join("/proc", strconv.Itoa(pid), "status")
-	data, err := readFileWithTimeout(statusPath)
+	data, err := os.ReadFile(statusPath)
 	if err != nil {
 		return -1, -1
 	}
@@ -636,7 +636,7 @@ func collectTreeHostPIDs(parentPID int, ppidMap map[int][]int, depth int, pids *
 func processInfoWithProcFallback(pid int, p *process.Process) (*ProcessInfo, error) {
 	procInfo, procErr := readProcessInfoFromProc(pid)
 	if procErr == nil {
-		if statm, err := readFileWithTimeout(filepath.Join("/proc", strconv.Itoa(pid), "statm")); err == nil {
+		if statm, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "statm")); err == nil {
 			fields := strings.Fields(string(statm))
 			if len(fields) >= 2 {
 				if rssPages, err := strconv.ParseInt(fields[1], 10, 64); err == nil {

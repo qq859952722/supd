@@ -197,8 +197,13 @@ func parseAPIError(statusCode int, body []byte) error {
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &errResp) == nil && errResp.Error.Code != "" {
-		if msg := cliErrorMessage(errResp.Error.Code); msg != "" {
-			return fmt.Errorf("%s", msg)
+		// P-01-01 修复：本地通用文案与后端精确 message 均存在且不同时一并输出
+		codeMsg := cliErrorMessage(errResp.Error.Code)
+		if codeMsg != "" && errResp.Error.Message != "" && codeMsg != errResp.Error.Message {
+			return fmt.Errorf("%s: %s", codeMsg, errResp.Error.Message)
+		}
+		if codeMsg != "" {
+			return fmt.Errorf("%s", codeMsg)
 		}
 		if errResp.Error.Message != "" {
 			return fmt.Errorf("%s", errResp.Error.Message)
@@ -216,15 +221,16 @@ func (c *APIClient) CheckSupdRunning() error {
 		// 保留原始错误供 --verbose 调试
 		verbosef("连接 supd 失败: %v", err)
 		// 区分网络连接类错误（连接拒绝/超时/不可达），输出友好提示
+		// F-07-04 修复：连接错误附带实际 c.baseURL，便于排查监听地址不一致
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
 			var opErr *net.OpError
 			if errors.As(urlErr.Err, &opErr) {
-				return fmt.Errorf("无法连接到 supd 服务（请确认 supd 已启动）")
+				return fmt.Errorf("无法连接到 supd 服务 %s（请确认 supd 已启动）", c.baseURL)
 			}
-			return fmt.Errorf("无法连接到 supd 服务（请确认 supd 已启动）")
+			return fmt.Errorf("无法连接到 supd 服务 %s（请确认 supd 已启动）", c.baseURL)
 		}
-		return fmt.Errorf("无法连接到 supd 服务（请确认 supd 已启动）")
+		return fmt.Errorf("无法连接到 supd 服务 %s（请确认 supd 已启动）", c.baseURL)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

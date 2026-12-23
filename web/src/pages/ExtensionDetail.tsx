@@ -4,6 +4,7 @@
 import { useParams, useNavigate, useSearchParams } from 'react-router'
 import YAML from 'yaml'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
 import { apiGet, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
 import { Badge } from '@/components/ui/Badge'
@@ -253,18 +254,9 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
                   </div>
                 ))
             ) : (
-              /* 没有 actions 时显示默认"运行"按钮 */
+              /* E-09-01 修复：无 actions 时不展示默认“运行”按钮（规格 §4.3） */
               <div className="flex items-center gap-1">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={!isExtEnabled}
-                  title={isExtEnabled ? undefined : '扩展已禁用，请先启用后再运行'}
-                  onClick={() => runExtension({ extensionName: name, serviceName: service })}
-                >
-                  <Play className="h-4 w-4" />
-                  {t.extension.run}
-                </Button>
+                <span className="text-xs text-[var(--color-text-tertiary)]">无手动操作</span>
                 {hasEnv && (
                   <Button
                     variant="default"
@@ -397,22 +389,8 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
 
 // --- 扩展配置可视化表单 ---
 
-// 简易 YAML 值解析
-function parseYamlValue(v: string): unknown {
-  if (v === 'true') return true
-  if (v === 'false') return false
-  if (v === 'null' || v === '~') return null
-  const num = Number(v)
-  if (!isNaN(num) && v.trim() !== '') return num
-  // 去引号
-  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-    return v.slice(1, -1)
-  }
-  return v
-}
-
 // 扩展配置表单状态
-interface ExtConfigForm {
+export interface ExtConfigForm {
   name: string
   version: string
   description: string
@@ -436,7 +414,7 @@ interface ExtConfigForm {
 }
 
 // 解析 meta.yaml 文本为表单状态
-function parseExtConfig(yaml: string): ExtConfigForm {
+export function parseExtConfig(yaml: string): ExtConfigForm {
   const form: ExtConfigForm = {
     name: '', version: '', description: '', enabled: true,
     runtime: '', entry: '', timeout_seconds: 600,
@@ -447,179 +425,72 @@ function parseExtConfig(yaml: string): ExtConfigForm {
     triggers_on_demand: false,
     triggers_on_schedule: [], triggers_service_lifecycle: [], triggers_supd_lifecycle: [],
   }
-
-  const lines = yaml.split('\n')
-  let i = 0
-  let currentSection = ''
-
-  while (i < lines.length) {
-    const raw = lines[i]
-    if (!raw) { i++; continue }
-    const hashIdx = raw.indexOf('#')
-    const line = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw
-    const trimmed = line.trim()
-    if (!trimmed) { i++; continue }
-
-    // 顶层字段（无缩进）
-    if (!line.startsWith(' ') && !line.startsWith('\t')) {
-      const colonIdx = trimmed.indexOf(':')
-      if (colonIdx < 0) { i++; continue }
-      const key = trimmed.slice(0, colonIdx).trim()
-      const value = trimmed.slice(colonIdx + 1).trim()
-      currentSection = key
-
-      if (value) {
-        switch (key) {
-          case 'name': form.name = String(parseYamlValue(value)); break
-          case 'version': form.version = String(parseYamlValue(value)); break
-          case 'description': form.description = String(parseYamlValue(value)); break
-          case 'enabled': form.enabled = parseYamlValue(value) === true; break
-          case 'runtime': form.runtime = String(parseYamlValue(value)); break
-          case 'entry': form.entry = String(parseYamlValue(value)); break
-          case 'timeout_seconds': form.timeout_seconds = Number(parseYamlValue(value)) || 600; break
-          case 'run_as': form.run_as = String(parseYamlValue(value)); break
-          case 'run_as_uid': form.run_as_uid = String(parseYamlValue(value)); form.identityMode = 'uid'; break
-          case 'run_as_gid': form.run_as_gid = String(parseYamlValue(value)); break
-          case 'concurrency': form.concurrency = String(parseYamlValue(value)); break
-        }
-        i++
-      } else {
-        // 块级字段，读取后续缩进行
-        i++
-        const blockLines: string[] = []
-        while (i < lines.length) {
-          const bLine = lines[i]
-          if (!bLine) { i++; continue }
-          if (!bLine.trim() || bLine.trim().startsWith('#')) { i++; continue }
-          if (bLine.startsWith(' ') || bLine.startsWith('\t')) {
-            blockLines.push(bLine)
-            i++
-          } else break
-        }
-
-        if (currentSection === 'ui') {
-          for (const bl of blockLines) {
-            const bt = bl.trim()
-            if (bt.startsWith('show_logs:')) form.ui_show_logs = parseYamlValue(bt.slice(bt.indexOf(':') + 1).trim()) === true
-            if (bt.startsWith('button_style:')) form.ui_button_style = String(parseYamlValue(bt.slice(bt.indexOf(':') + 1).trim()))
-          }
-        } else if (currentSection === 'run_as_groups') {
-          // §2.2.13: run_as_groups 为 gid 数组（如 - 27）
-          const gids: number[] = []
-          for (const bl of blockLines) {
-            const bt = bl.trim()
-            if (bt.startsWith('- ')) {
-              const v = bt.slice(2).trim()
-              const n = Number(parseYamlValue(v))
-              if (!isNaN(n) && n > 0) gids.push(n)
-            }
-          }
-          if (gids.length) form.run_as_groups = gids.join(', ')
-        } else if (currentSection === 'actions') {
-          // 解析 actions 列表（含 operations 操作 ID 子列表）。
-          // 必须用原始缩进区分：顶层 action 项缩进 2（`  - id:`），operations 子项
-          // 缩进更深（`      - op-id`）。若仅按 "- " 前缀判断，operations 子项与
-          // 后续 action 会被吞并错配，保存时覆盖丢失其余 actions（T6-2 实测）。
-          let curAction: { id: string; label: string; button_style: string; operations: string[] } | null = null
-          let collectingOps = false
-          let opsIndent = 0
-          for (const bl of blockLines) {
-            const bt = bl.trim()
-            if (!bt) continue
-            const indent = bl.length - bt.length
-            if (collectingOps) {
-              if (indent > opsIndent && bt.startsWith('- ')) {
-                curAction?.operations.push(String(parseYamlValue(bt.slice(2).trim())))
-                continue
-              }
-              collectingOps = false
-            }
-            if (indent <= 2 && bt.startsWith('- ')) {
-              curAction = { id: '', label: '', button_style: '', operations: [] }
-              form.actions.push(curAction)
-              const rest = bt.slice(2).trim()
-              if (rest.startsWith('id:')) curAction.id = String(parseYamlValue(rest.slice(3).trim()))
-            } else if (bt.includes(':') && curAction) {
-              const colonIdx = bt.indexOf(':')
-              const k = bt.slice(0, colonIdx).trim()
-              const v = bt.slice(colonIdx + 1).trim()
-              if (k === 'id') curAction.id = String(parseYamlValue(v))
-              else if (k === 'label') curAction.label = String(parseYamlValue(v))
-              else if (k === 'button_style') curAction.button_style = String(parseYamlValue(v))
-              else if (k === 'operations') {
-                curAction.operations = []
-                if (v) {
-                  // flow 形式（operations: [a, b]）
-                  const inner = v.replace(/^\[/, '').replace(/\]$/, '')
-                  for (const item of inner.split(',')) {
-                    const s = item.trim()
-                    if (s) curAction.operations.push(String(parseYamlValue(s)))
-                  }
-                } else {
-                  // 块列表形式，子项为缩进更深的 "- op-id" 行
-                  opsIndent = indent
-                  collectingOps = true
-                }
-              }
-            }
-          }
-        } else if (currentSection === 'triggers') {
-          // 解析 triggers
-          let section = ''
-          let curSched: { cron: string; action: string } | null = null
-          let curSvc: { event: string; action: string } | null = null
-          let curSupd: { event: string; action: string } | null = null
-          for (const bl of blockLines) {
-            const bt = bl.trim()
-            const indent = bl.length - bt.length
-            if (indent === 2 && bt.includes(':') && !bt.startsWith('-')) {
-              const colonIdx = bt.indexOf(':')
-              section = bt.slice(0, colonIdx).trim()
-              const val = bt.slice(colonIdx + 1).trim()
-              if (section === 'on_demand') form.triggers_on_demand = parseYamlValue(val) === true
-            } else if (indent === 4 && bt.startsWith('- ')) {
-              const rest = bt.slice(2).trim()
-              if (section === 'on_schedule') {
-                curSched = { cron: '', action: '' }
-                form.triggers_on_schedule.push(curSched)
-                if (rest.startsWith('cron:')) curSched.cron = String(parseYamlValue(rest.slice(5).trim()))
-              } else if (section === 'service_lifecycle') {
-                curSvc = { event: '', action: '' }
-                form.triggers_service_lifecycle.push(curSvc)
-                if (rest.startsWith('event:')) curSvc.event = String(parseYamlValue(rest.slice(6).trim()))
-              } else if (section === 'supd_lifecycle') {
-                curSupd = { event: '', action: '' }
-                form.triggers_supd_lifecycle.push(curSupd)
-                if (rest.startsWith('event:')) curSupd.event = String(parseYamlValue(rest.slice(6).trim()))
-              }
-            } else if (bt.includes(':') && indent >= 6) {
-              const colonIdx = bt.indexOf(':')
-              const k = bt.slice(0, colonIdx).trim()
-              const v = bt.slice(colonIdx + 1).trim()
-              if (section === 'on_schedule' && curSched) {
-                if (k === 'cron') curSched.cron = String(parseYamlValue(v))
-                else if (k === 'action') curSched.action = String(parseYamlValue(v))
-              } else if (section === 'service_lifecycle' && curSvc) {
-                if (k === 'event') curSvc.event = String(parseYamlValue(v))
-                else if (k === 'action') curSvc.action = String(parseYamlValue(v))
-              } else if (section === 'supd_lifecycle' && curSupd) {
-                if (k === 'event') curSupd.event = String(parseYamlValue(v))
-                else if (k === 'action') curSupd.action = String(parseYamlValue(v))
-              }
-            }
-          }
-        }
-      }
-    } else {
-      i++
+  let parsed: Record<string, unknown> | null = null
+  try {
+    const raw = YAML.parse(yaml)
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>
+    }
+  } catch {
+    return form
+  }
+  if (!parsed) return form
+  if (typeof parsed.name === 'string') form.name = parsed.name
+  if (parsed.version != null) form.version = String(parsed.version)
+  if (typeof parsed.description === 'string') form.description = parsed.description
+  if (typeof parsed.enabled === 'boolean') form.enabled = parsed.enabled
+  if (typeof parsed.runtime === 'string') form.runtime = parsed.runtime
+  if (typeof parsed.entry === 'string') form.entry = parsed.entry
+  if (typeof parsed.timeout_seconds === 'number' && parsed.timeout_seconds > 0) form.timeout_seconds = parsed.timeout_seconds
+  if (typeof parsed.run_as === 'string') form.run_as = parsed.run_as
+  if (parsed.run_as_uid != null && Number(parsed.run_as_uid) > 0) {
+    form.run_as_uid = String(parsed.run_as_uid)
+    form.identityMode = 'uid'
+  }
+  if (parsed.run_as_gid != null) form.run_as_gid = String(parsed.run_as_gid)
+  if (Array.isArray(parsed.run_as_groups)) {
+    form.run_as_groups = parsed.run_as_groups.filter((g) => Number(g) > 0).join(', ')
+  }
+  if (typeof parsed.concurrency === 'string') form.concurrency = parsed.concurrency
+  if (parsed.ui && typeof parsed.ui === 'object') {
+    const ui = parsed.ui as Record<string, unknown>
+    if (typeof ui.show_logs === 'boolean') form.ui_show_logs = ui.show_logs
+    if (typeof ui.button_style === 'string') form.ui_button_style = ui.button_style
+  }
+  if (Array.isArray(parsed.actions)) {
+    form.actions = parsed.actions
+      .filter((a): a is Record<string, unknown> => !!a && typeof a === 'object')
+      .map((a) => ({
+        id: typeof a.id === 'string' ? a.id : '',
+        label: typeof a.label === 'string' ? a.label : '',
+        button_style: typeof a.button_style === 'string' ? a.button_style : '',
+        operations: Array.isArray(a.operations) ? a.operations.map(String).filter(Boolean) : [],
+      }))
+  }
+  if (parsed.triggers && typeof parsed.triggers === 'object') {
+    const trig = parsed.triggers as Record<string, unknown>
+    if (typeof trig.on_demand === 'boolean') form.triggers_on_demand = trig.on_demand
+    if (Array.isArray(trig.on_schedule)) {
+      form.triggers_on_schedule = trig.on_schedule
+        .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
+        .map((s) => ({ cron: typeof s.cron === 'string' ? s.cron : '', action: typeof s.action === 'string' ? s.action : '' }))
+    }
+    if (Array.isArray(trig.service_lifecycle)) {
+      form.triggers_service_lifecycle = trig.service_lifecycle
+        .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
+        .map((s) => ({ event: typeof s.event === 'string' ? s.event : '', action: typeof s.action === 'string' ? s.action : '' }))
+    }
+    if (Array.isArray(trig.supd_lifecycle)) {
+      form.triggers_supd_lifecycle = trig.supd_lifecycle
+        .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
+        .map((s) => ({ event: typeof s.event === 'string' ? s.event : '', action: typeof s.action === 'string' ? s.action : '' }))
     }
   }
-
   return form
 }
 
 // E-03-02 修复：基于 yaml.parseDocument 原地更新已建模字段，保留注释与未建模字段（system/mounts/inherit_service_env/ui.icon/retry 等）
-function serializeExtConfig(form: ExtConfigForm, baseYaml?: string): string {
+export function serializeExtConfig(form: ExtConfigForm, baseYaml?: string): string {
   try {
     const doc = baseYaml && baseYaml.trim() ? YAML.parseDocument(baseYaml) : new YAML.Document({})
     if (!doc.contents || !YAML.isMap(doc.contents)) {
@@ -663,7 +534,19 @@ function serializeExtConfig(form: ExtConfigForm, baseYaml?: string): string {
     doc.set('ui', uiObj)
 
     if (form.actions.length > 0) {
+      // E-03-01 修复：按 id 合并原有 action 节点，无损保留 enabled 等未建模字段（doc.get 返回 YAMLSeq，不能用 Array.isArray）
+      const existingActionsRaw = doc.get('actions', true)
+      const existingMap = new Map<string, Record<string, unknown>>()
+      if (YAML.isSeq(existingActionsRaw)) {
+        for (const item of existingActionsRaw.items) {
+          if (YAML.isMap(item)) {
+            const obj = item.toJSON() as Record<string, unknown>
+            if (typeof obj.id === 'string') existingMap.set(obj.id, obj)
+          }
+        }
+      }
       doc.set('actions', form.actions.map((act) => ({
+        ...(existingMap.get(act.id) ?? {}),
         id: act.id,
         ...(act.label ? { label: act.label } : {}),
         ...(act.button_style ? { button_style: act.button_style } : {}),
@@ -965,14 +848,14 @@ function ConfigTab({
                     <button
                       type="button"
                       onClick={() => updateForm({ identityMode: 'user' })}
-                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${form.identityMode === 'user' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${form.identityMode === 'user' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
                     >
                       按用户名（run_as）
                     </button>
                     <button
                       type="button"
                       onClick={() => updateForm({ identityMode: 'uid' })}
-                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${form.identityMode === 'uid' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${form.identityMode === 'uid' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
                     >
                       按 UID（run_as_uid）
                     </button>
@@ -1629,20 +1512,8 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
   const selectedTask = tasks.find((t) => t.run_id === selectedRunId)
   const isRunning = selectedTask?.state === 'running' || selectedTask?.state === 'pending'
 
-  // 日志查询 — 运行中时每 1.5s 轮询
-  const { data: logsData, isLoading: loadingLogs } = useQuery({
-    queryKey: ['run-logs', selectedRunId],
-    queryFn: async () => {
-      const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
-        `/api/extensions/runs/${encodeURIComponent(selectedRunId!)}/logs`,
-        { since_pos: 0, wait: 'true' },
-        true,
-      )
-      return resp
-    },
-    enabled: !!selectedRunId,
-    refetchInterval: isRunning ? 1500 : false,
-  })
+  // 日志查询 — E-05-01 增量游标 + apiLongPoll
+  const { data: logsData, isLoading: loadingLogs } = useExtensionRunLog(selectedRunId, isRunning)
 
   if (tasks.length === 0) {
     return (
@@ -1789,9 +1660,22 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
 
 export default function ExtensionDetailPage() {
   const { name } = useParams<{ name: string }>()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const serviceParam = searchParams.get('service') || ''
   const initialTab = searchParams.get('tab') || 'overview'
+  const [activeTab, setActiveTab] = useState(initialTab)
+  useEffect(() => {
+    const tab = searchParams.get('tab')
+    if (tab && tab !== activeTab) setActiveTab(tab)
+  }, [searchParams])
+  const handleTabChange = (tab: string) => {
+    setActiveTab(tab)
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.set('tab', tab)
+      return next
+    }, { replace: true })
+  }
   const navigate = useNavigate()
   // E-04-01 修复：页面级保留 ConfigTab 草稿，切换标签不丢失未保存修改
   const [configDraft, setConfigDraft] = useState<string | null>(null)
@@ -1887,7 +1771,7 @@ export default function ExtensionDetailPage() {
       )}
 
       {/* 4标签页 */}
-      <Tabs defaultValue={initialTab}>
+      <Tabs value={activeTab} onValueChange={handleTabChange}>
         <TabsList>
           <TabsTrigger value="overview">{t.extension.tabOverview}</TabsTrigger>
           <TabsTrigger value="config">{t.extension.tabConfig}</TabsTrigger>

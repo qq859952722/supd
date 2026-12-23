@@ -32,7 +32,8 @@ var (
 var sysCmd = &cobra.Command{
 	Use:   "sys",
 	Short: "管理虚拟系统（systems/）",
-	Long:  "管理持久化虚拟系统根文件系统：list / import / clone / rm / shell。",
+	Long:    "管理持久化虚拟系统根文件系统（本地直操工作目录，离线可用，HD-12）：list / import / clone / rm / shell。",
+	Example: "  supd sys list\n  supd sys import debian12 ./debian-rootfs.tar.xz --description \"Debian 12\"\n  supd sys shell debian12",
 }
 
 var sysListCmd = &cobra.Command{

@@ -115,6 +115,23 @@ describe('serializeEnvYaml / parseEnvYaml 往返', () => {
   it('空 entries 序列化返回 env: {}\\n', () => {
     expect(serializeEnvYaml([])).toBe('env: {}\n')
   })
+
+  it('含反斜杠、字面 \\n/\\t/\\r 与引号的值往返保持一致（E-EX-01）', () => {
+    const cases: EnvEntry[] = [
+      { key: 'WIN_PATH', value: 'C:\\new\\tab\\raw', enabled: true, hint: '路径\\n字面' },
+      { key: 'ESCAPED_QUOTE', value: 'say "hi" \\\\ end', enabled: true, hint: '' },
+      { key: 'MULTILINE', value: 'line1\nline2\tcol\r\nend', enabled: true, hint: '' },
+      { key: 'LITERAL_SEQ', value: 'a\\nb\\tc\\rd\\"e\\\\f', enabled: true, hint: '' },
+    ]
+    const yaml = serializeEnvYaml(cases)
+    const back = parseEnvYaml(yaml)
+    expect(back).toHaveLength(cases.length)
+    for (let i = 0; i < cases.length; i++) {
+      expect(back[i].key).toBe(cases[i].key)
+      expect(back[i].value).toBe(cases[i].value)
+      expect(back[i].hint).toBe(cases[i].hint)
+    }
+  })
 })
 
 describe('entriesToEnvFileJson / envFileJsonToEntries 往返', () => {

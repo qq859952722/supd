@@ -384,29 +384,32 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	}
 	sysDir := filepath.Join(p.BaseDir, "systems", name)
 	rootfsDir := filepath.Join(sysDir, "rootfs")
-	// D-06-01 修复：使用 os.Mkdir 原子创建目录，避免 os.Stat+MkdirAll 并发 TOCTOU
-	if err := os.MkdirAll(filepath.Dir(sysDir), 0755); err != nil {
+	systemsRoot := filepath.Dir(sysDir)
+	if err := os.MkdirAll(systemsRoot, 0755); err != nil {
 		return nil, errors.NewServiceError(errors.ErrInternal, "prepare systems directory failed")
 	}
-	if err := os.Mkdir(sysDir, 0755); err != nil {
-		if os.IsExist(err) {
-			return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", name))
-		}
-		return nil, errors.NewServiceError(errors.ErrInternal, "create system directory failed")
+	if _, err := os.Stat(sysDir); err == nil {
+		return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", name))
+	} else if !os.IsNotExist(err) {
+		return nil, errors.NewServiceError(errors.ErrInternal, "check system directory failed")
 	}
-	if err := os.MkdirAll(rootfsDir, 0755); err != nil {
-		_ = os.RemoveAll(sysDir)
-		return nil, errors.NewServiceError(errors.ErrInternal, "create rootfs directory failed")
+	// R-02-001 修复：先在隐藏 staging 目录完成解压与 system.yaml 写入，最后原子 rename 至正式目录，
+	// 防止 SIGKILL/断电残留无 system.yaml 的半成品目录阻断后续重导（409）。
+	stagingDir := filepath.Join(systemsRoot, fmt.Sprintf(".staging-%s-%d", name, time.Now().UnixNano()))
+	stagingRootfs := filepath.Join(stagingDir, "rootfs")
+	if err := os.MkdirAll(stagingRootfs, 0755); err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return nil, errors.NewServiceError(errors.ErrInternal, "create staging rootfs directory failed")
 	}
-	if err := archive.ExtractRootFSArchive(tmpPath, rootfsDir); err != nil {
-		_ = os.RemoveAll(sysDir)
+	if err := archive.ExtractRootFSArchive(tmpPath, stagingRootfs); err != nil {
+		_ = os.RemoveAll(stagingDir)
 		slog.Warn("extract rootfs archive failed", "system", name, "error", err)
 		errMsg := err.Error()
 		if tmpPath != "" {
 			errMsg = strings.ReplaceAll(errMsg, tmpPath, "<upload>")
 		}
-		if rootfsDir != "" {
-			errMsg = strings.ReplaceAll(errMsg, rootfsDir, "<rootfs>")
+		if stagingRootfs != "" {
+			errMsg = strings.ReplaceAll(errMsg, stagingRootfs, "<rootfs>")
 		}
 		if p.BaseDir != "" {
 			errMsg = strings.ReplaceAll(errMsg, strings.TrimSuffix(p.BaseDir, "/")+"/", "")
@@ -428,14 +431,26 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	}
 	data, err := yaml.Marshal(sc)
 	if err != nil {
-		_ = os.RemoveAll(sysDir)
+		_ = os.RemoveAll(stagingDir)
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("marshal system.yaml: %v", err))
 	}
-	cfgPath := filepath.Join(sysDir, "system.yaml")
-	if err := atomicWriteFile(cfgPath, data, 0644); err != nil {
-		_ = os.RemoveAll(sysDir)
+	stagingCfgPath := filepath.Join(stagingDir, "system.yaml")
+	if err := atomicWriteFile(stagingCfgPath, data, 0644); err != nil {
+		_ = os.RemoveAll(stagingDir)
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write system.yaml: %v", err))
 	}
+	if err := os.Rename(stagingDir, sysDir); err != nil {
+		_ = os.RemoveAll(stagingDir)
+		if os.IsExist(err) {
+			return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", name))
+		}
+		// Linux 上目标目录非空时 rename 可能返回 ENOTEMPTY/EEXIST，二次检查是否已存在
+		if _, statErr := os.Stat(sysDir); statErr == nil {
+			return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("virtual system %q already exists", name))
+		}
+		return nil, errors.NewServiceError(errors.ErrInternal, "commit virtual system directory failed")
+	}
+	cfgPath := filepath.Join(sysDir, "system.yaml")
 
 	se := &watch.SystemEntry{
 		Name:       name,
@@ -611,6 +626,9 @@ func (s *Server) handleUpdateVirtualSystem(w http.ResponseWriter, r *http.Reques
 	respondJSON(w, http.StatusOK, item)
 }
 
+// handleCloneVirtualSystem 处理 POST /api/systems/{name}/clone 克隆虚拟系统（Q-01-001）。
+// 前置条件：请求体为有效 CloneVirtualSystemRequest，源系统存在且无冲突。
+// 副作用：复制系统目录与 system.yaml 并触发配置热重载。
 func (s *Server) handleCloneVirtualSystem(w http.ResponseWriter, r *http.Request) {
 	if s.virtualSystemProvider == nil {
 		respondError(w, errors.ErrInternal, "virtual system provider not configured")

@@ -14,7 +14,6 @@ const (
 	EventProcessStarted   StateEvent = "process_started"    // 进程启动
 	EventReadinessPassed  StateEvent = "readiness_passed"   // readiness检查通过
 	EventStopRequested    StateEvent = "stop_requested"     // 用户停止
-	EventProcessDied      StateEvent = "process_died"       // 进程死亡（由调用者判断后映射为RestartAllowed或MaxRetries）
 	EventRestartAllowed   StateEvent = "restart_allowed"    // restart.policy允许重启
 	EventMaxRetries       StateEvent = "max_retries"        // 达到最大重试次数
 	EventReadinessTimeout StateEvent = "readiness_timeout"  // readiness检查超时

@@ -23,6 +23,9 @@ const (
 // 防止 PID 1 ZombieReaper 抢收及孤儿巡检器误判。
 var TrackChildPID func(pid int) func()
 
+// StartManagedCmd 可选外部钩子（A-13-3）：在 spawn 屏障内原子启动子进程并注册 PID。
+var StartManagedCmd func(cmd *exec.Cmd) (func(), error)
+
 // ExtractRootFSArchive 流式解压虚拟系统 rootfs 归档（支持 .tar/.tar.gz/.tgz/.tar.xz/.txz/.tar.zst/.tzst），
 // 保留文件权限与软链接，统一在 Go 层校验路径穿越、软链接父目录穿透、硬链接越界与解压总大小上限。
 func ExtractRootFSArchive(archivePath, destDir string) error {
@@ -44,11 +47,19 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("创建 xz 输出管道失败: %w", err)
 		}
-		if err := c.Start(); err != nil {
-			return fmt.Errorf("启动 xz 解压失败: %w", err)
-		}
-		if TrackChildPID != nil && c.Process != nil {
-			untrack = TrackChildPID(c.Process.Pid)
+		if StartManagedCmd != nil {
+			u, err := StartManagedCmd(c)
+			if err != nil {
+				return fmt.Errorf("启动 xz 解压失败: %w", err)
+			}
+			untrack = u
+		} else {
+			if err := c.Start(); err != nil {
+				return fmt.Errorf("启动 xz 解压失败: %w", err)
+			}
+			if TrackChildPID != nil && c.Process != nil {
+				untrack = TrackChildPID(c.Process.Pid)
+			}
 		}
 		reader = stdout
 		cmd = c
@@ -63,11 +74,19 @@ func ExtractRootFSArchive(archivePath, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("创建 zstd 输出管道失败: %w", err)
 		}
-		if err := c.Start(); err != nil {
-			return fmt.Errorf("启动 zstd 解压失败: %w", err)
-		}
-		if TrackChildPID != nil && c.Process != nil {
-			untrack = TrackChildPID(c.Process.Pid)
+		if StartManagedCmd != nil {
+			u, err := StartManagedCmd(c)
+			if err != nil {
+				return fmt.Errorf("启动 zstd 解压失败: %w", err)
+			}
+			untrack = u
+		} else {
+			if err := c.Start(); err != nil {
+				return fmt.Errorf("启动 zstd 解压失败: %w", err)
+			}
+			if TrackChildPID != nil && c.Process != nil {
+				untrack = TrackChildPID(c.Process.Pid)
+			}
 		}
 		reader = stdout
 		cmd = c

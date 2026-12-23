@@ -19,7 +19,8 @@ var (
 var exportCmd = &cobra.Command{
 	Use:   "export <name>",
 	Short: "导出服务或扩展",
-	Long:  "导出指定服务或扩展的配置到文件。通过 HTTP API 与运行中的 supd 通信。",
+	Long:    "导出指定服务或扩展的配置到文件。通过 HTTP API 与运行中的 supd 通信。",
+	Example: "  supd export nginx -o nginx.tar.gz\n  supd export --extension backup -o backup.tar.gz",
 	Args:  exactArgs(1),
 	RunE:  runExport,
 }

@@ -1,5 +1,5 @@
 // REQ-U-002: 整体布局
-// 顶部7Tab导航 + 主内容区路由切换 + 底部浮窗
+// 顶部10Tab导航 + 通知铃铛 + 搜索 + 主内容区路由切换 + 底部浮窗（DEV-010 / I-04-001）
 
 import { Outlet, NavLink, useNavigate } from 'react-router'
 import { ThemeProvider, useTheme } from '@/lib/theme'
@@ -221,7 +221,7 @@ function AppLayout() {
     action: string
     startedAt: number
     progress?: number
-    status: 'running' | 'success' | 'failed' | 'timeout' | 'canceled' | 'killed'
+    status: 'pending' | 'running' | 'success' | 'failed' | 'timeout' | 'canceled' | 'killed'
     completedAt?: number
   }> = (runningRuns ?? []).map((run) => ({
     id: run.run_id,
@@ -231,8 +231,11 @@ function AppLayout() {
     action: run.action_id ?? '',
     startedAt: new Date(run.started_at).getTime(),
     progress: run.progress,
-    status: run.state === 'running' || run.state === 'pending' ? 'running'
-      : (['success', 'failed', 'timeout', 'canceled', 'killed'].includes(run.state) ? run.state as 'success' | 'failed' | 'timeout' | 'canceled' | 'killed' : 'failed'),
+    status: run.state === 'pending'
+      ? 'pending'
+      : run.state === 'running'
+        ? 'running'
+        : (['success', 'failed', 'timeout', 'canceled', 'killed'].includes(run.state) ? run.state as 'success' | 'failed' | 'timeout' | 'canceled' | 'killed' : 'failed'),
     completedAt: run.finished_at ? new Date(run.finished_at).getTime() : undefined,
   }))
 
@@ -383,18 +386,18 @@ function AppLayout() {
       )}
 
       {/* 主内容区（底部预留安全距离 pb-20 防止被底部悬浮状态栏遮挡） */}
-      {/* E-02-1 修复：将 BottomDrawer 与 GlobalSearch 一并纳入错误边界保护 */}
-      <RouteAwareErrorBoundary>
-        <main className="flex-1 overflow-auto bg-[var(--color-bg-primary)] p-4 pb-20">
+      {/* E-02-04 修复：收窄错误边界仅包裹主路由 Outlet，不连带卸载 BottomDrawer 与 GlobalSearch */}
+      <main className="flex-1 overflow-auto bg-[var(--color-bg-primary)] p-4 pb-20">
+        <RouteAwareErrorBoundary>
           <Outlet />
-        </main>
+        </RouteAwareErrorBoundary>
+      </main>
 
-        {/* REQ-U-016: 底部浮窗 — 运行中任务 */}
-        <BottomDrawer tasks={runningTasks} onCancelTask={handleCancelTask} />
+      {/* REQ-U-016: 底部浮窗 — 运行中任务 */}
+      <BottomDrawer tasks={runningTasks} onCancelTask={handleCancelTask} />
 
-        {/* REQ-U-017: 全局搜索面板 */}
-        <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} onSearch={handleSearch} onSelect={handleSelectSearch} />
-      </RouteAwareErrorBoundary>
+      {/* REQ-U-017: 全局搜索面板 */}
+      <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} onSearch={handleSearch} onSelect={handleSelectSearch} />
 
       {/* Toast通知 — REQ-2.9.12: 屏幕右下角（Sonner 默认） */}
       <Toaster

@@ -10,8 +10,8 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.3.5（v0.3.4 基线 107 项审计四轮复审问题全量收口；版本升级见 `version-upgrade-guide.md`）
-- **审计状态**：2026-12-21 v0.3.4 审计报告（4🔴/9🟠/47🟡/6🔵）经 2026-12-22 四轮复审纠偏与全量修复，四色问题 🔴0/🟠0/🟡0/🔵0 清零并已提交发版 v0.3.5（详见 [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md)）
+- **当前版本**：v0.3.6（v0.3.5 基线 107 项审计六轮验收问题全量收口；版本升级见 `version-upgrade-guide.md`）
+- **审计状态**：**2026-12-23 v0.3.5 基线 107 项审计与六轮验收问题全量收口并发布 v0.3.6**（🔴1/🟠22 与全部合理 🟡/🔵 已修复并验证，详见 [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md)）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -110,10 +110,58 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-22 | **v0.3.4 第三轮审计评估与四色问题彻底清零** | 逐项核实第三轮审计报告（澄清 3 项回归测试已存在与 `LogPath()` 有 10 处测试引用）；修复 `D-02-1`（`path.Clean`+尾斜杠路由）、`OBS-01` 兜底日志路径、`isBenignPipeErr`（`io.ErrClosedPipe`）、`E-10`（10 个前端文件弹窗 a11y + `useEscapeKey`）、`I-04`（14 文件节点编号注释清理）；登记 `DEV-012`～`DEV-016`；补齐 4 项回归测试；前端/静态/`-race`/16 包全量单测全绿并重建 `supd`（未提交/未发版） | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
 | 12-22 | **v0.3.4 第四轮审计收口与四色绝对归零** | 核实 `NEW5-01`（🟡 104→106 规格/Skill/`DEV-008`/断言同步）、`NEW5-02`（🔵 `useEscapeKey` 层级栈保护）、`NEW5-03`（🔵 5 项单测）全部属实并修复；前端 66/66 单测+build、`go build`/`supd` 重建/`vet`/`staticcheck`/`internal/api -race` 全绿；四色 🔴0/🟠0/🟡0/🔵0（未提交/未发版） | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
 | 12-22 | **v0.3.5 发版：v0.3.4 四轮审计收口成果提交与 PATCH 发布** | 将 12-22 四轮审计全量修复（4🔴+9🟠+合理🟡/🔵、`NewServiceLoggerWithEnabled`、`useEscapeKey` 层级栈、106 端点精确断言、前端依赖升级）提交 `main` 并打 tag `v0.3.5`；发布前门禁：`go build/vet/staticcheck` 0 警告、16/16 包 `go test ./... -count=1` 全 PASS、前端 `tsc --strict` + 66/66 单测 + `pnpm build`、`ldflags` 版本注入 `supd 0.3.5`、Skill 12 示例 `validate_dev.py` 0 err 0 warn | [notes/2026-12-22.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-22.md) |
+| 12-23 | **v0.3.5 全量只读审计（18 类 107 项 Phase 0～4）** | 删除全部历史审计/复审过程文件仅留 `audit_plan.md`；Phase 0 采集 21 份原始输出（0 静态警告 / 16 包 `-race -count=3` 0 竞态 / govulncheck 可达 0 / 前端 66/66 / 覆盖 65.0% / 隔离 4/4 / 106 端点 / `pnpm audit` 官方源 0 high）；Phase 1 八工作包并行（omp 并发 ≤5）产出 4891 行；Phase 2 四路独立核验（确认 23 / 降级 6 / 合并 1 / 剔除 4）；Phase 3 主 agent 确定性计分 **72.90/100 🟡 一般**；Phase 4 出 289 行报告。**🔴1（`ServiceDetail` 跨服务配置串写）+ 🟠22（`supd logs` 过期数据、磁盘满日志静默丢弃、StorageGuard 稀疏/硬链接误报、`CleanupForSystem` 误杀豁免、停止后复活、`events.log` 未落盘、系统导入非事务、镜像非 root 与文档矛盾等）+ 🟡83 + 🔵20 = 126 条**，12 条人工裁决；**存在 🔴 阻塞发布**；全程未改代码（`git status` 空） | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
+| 12-23 | **审计修复复核评审报告评估与收口（含第三轮复审）** | 逐项核实第一/三轮复审报告；完成全部 P0/P1/P2 及除零调用 `E-06-02②` 外的暂缓项修复，第三轮复审发现的唯一实质缺陷 `G-01-01` 已通过 `LogWriter.writeDirect` 穿透 `bufio` 根治并补真实 `/dev/full` 集成测试；更正 `K-06-1` 技术理由并登记 `DEV-027`/`DEV-028`；同步规格 HD-1～HD-10 与补充说明；build/vet/`-race`（含 `/dev/full`）/前端 67 测+build/重建 `supd` 全绿 | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
+| 12-23 | **第四轮审计测试报告评估与全量收口（含前端专项 §5-4～§5-8）** | 修复 `A-07-1` 拒绝重启僵尸/fd/`managedPID` 泄漏、`E-05-01` `useExtensionRunLog` 节流与退避、`A-06-1` 保留日志文案、`E-03-01` `YAML.isSeq`、`E-EX-01` 单次扫描反转义、`E-03-02` `throw` 防假成功清表单、`E-04-04` schema 枚举/字段/`fileMatch`、`F-06-01` `<=` 判据及 `ci.yml` 动作版本；评估 `HD-7` 保留规格裁决；重构 4 项恒真测试并补齐 5 项 🟠（含 `A-03-EX-06` `buildExecContext` 接入守护）与前端单测；前端 72/72+build、重建 `./supd`、`vet`/`staticcheck` 0 警告、`-race` 与 16/16 包单测全绿 | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
+| 12-23 | **第六轮全面审计验收（只读）** | 三维度独立核验（门禁实跑 + overlay 探针 + 变异测试 + A/B 基线 + 真实实例 E2E）：门禁全绿（16/16 包、7 包 `-race` 0 竞态、前端 72/72+build 0 warning、A/B 54 yaml 判决一致）；🔴1/🟠22 全部实测生效（`F-07-01` 基线 495-499 vs 修复 1495-1499；`G-01-01` 保留 1000 行；`E-03-01`/`E-03-02`/`E-EX-01`/`E-04-04`/`E-06-01` 真实库复现）；变异测试 7 项守护有效。**新发现 1 项 🟠**：`RotatingLogWriter.Close()` 不写回 `diskBuffer`，「磁盘满→恢复→Close/静默」两条路径稳定丢 1000 行；**6 项 🟡 暂缓未登记偏差**（`O-01-001`/`O-03-001`/`I-03-001`/`L-03-001`/`F-07-02`/`M-04-001`）；`A-07-1` 持锁复检与 3 项前端断言缺守护；`D-05-01` 误报经复核成立。全程仓库零改动（130 项 md5 一致） | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
+| 12-23 | **第六轮审计验收报告评估与全量收口** | 逐项核实第六轮报告（澄清 `ci.yml` Actions 版本已在第四轮对齐）；根治 `RotatingLogWriter` `Close()`/静默恢复 `diskBuffer` 排空缺口并顺带消除 `rotate()` 丢回调与 `Close()` 锁内等 `flushDone` 潜在死锁；补 `A-07-1` 持锁复检双子测试与 `E-03-01`/`E-03-02`/`F-06-01` 前端 8 项断言；`deviations.md` 补登 `DEV-029`～`DEV-035`；`build-wolfi-rootfs.sh` 支持 `WOLFI_BASE_IMAGE` 覆盖；前端 80/80+build、重建 `./supd`、`vet`/`staticcheck` 0 警告、`-race` 与 16/16 包全量单测全绿 | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
+| 12-23 | **v0.3.6 发版：v0.3.5 六轮审计收口成果提交与 PATCH 发布** | 将 12-23 六轮审计全量修复（1🔴+22🟠+合理🟡/🔵、`RotatingLogWriter` `diskBuffer` 排空根治、`DEV-027`～`DEV-035` 偏差登记与回归测试）提交 `main` 并打 tag `v0.3.6` 推送 GitHub；发布前门禁：`go build/vet/staticcheck` 0 警告、16/16 包 `go test ./... -count=1` 全 PASS（2m16s）、前端 `tsc --strict` + 80/80 单测、`ldflags` 版本注入 `supd 0.3.6`、Skill 12 示例 `validate_dev.py` 0 err 0 warn | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-22：v0.3.5 发版 — v0.3.4 四轮审计收口成果提交与 PATCH 发布）
+## 七、最近会话重点（2026-12-23：v0.3.6 发版 — v0.3.5 六轮审计收口成果提交与 PATCH 发布）
+
+- **触发**：用户要求「升级0.0.1小版本号，推送github」。工作区持有 2026-12-23 六轮审计全量修复的 132 项未提交改动，本次整体提交并发布为 `v0.3.6`（PATCH）。
+- **版本升级**：`README.md` 3 处（Docker 拉取示例 2 + 项目状态表 1）→ `v0.3.6`；`docs/devlog/version-upgrade-guide.md` 变更记录追加 `v0.3.6` 条目；本文件「当前版本」「审计状态」与索引表同步。
+- **发布前门禁（全部实跑）**：`go build ./...` + `go vet ./...` + `staticcheck ./cmd/... ./internal/...`（0 警告）；`go test ./... -count=1` **16/16 包全 PASS（2m16s）**；前端 `npx tsc --noEmit --strict`（0 错）+ `pnpm test` **12 文件 80/80 PASS**；`go build -ldflags "-X main.version=0.3.6"` 版本注入输出 `supd 0.3.6`；Skill 12/12 示例 `validate_dev.py` **0 错误 0 警告**。
+- **详情**：见 [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md)。
+
+### 更早会话重点（2026-12-23：第六轮审计验收报告评估与全量收口）
+
+- **触发**：评估 `tmp/audit-verify/审计验收报告-第六轮.md` 属实性与合理性，并对属实问题进行全面彻底修复且不引入新问题。
+- **评估结论**：`RotatingLogWriter` `diskBuffer` 排空缺口（🟠）、6 项维护期暂缓未登记 `deviations.md`（其中 3 项为 🔵、3 项为 🟡）、`A-07-1` 持锁复检与 3 项前端断言缺守护均**属实合理**；§八-4「`ci.yml` Actions 版本未对齐」为**过时项**（第四轮已对齐）。另在核查时额外发现 `rotate()` 重开 `LogWriter` 漏绑回调与 `Close()` 持 `r.mu` 等待 `<-w.flushDone` 的潜在死锁风险并一并根治。
+- **核心修复**：
+  - `internal/logging/writer.go` & `rotate.go`：新增 `onFlushTick`、`stopFlushLoop()` 与 `openWriter` 统一绑定；`Close()` 锁外停 `flushLoop` 后持锁 `drainDiskBufferLocked()` 再关文件；`onFlushTick` 用 `TryLock()` 无死锁排空静默恢复期缓冲；`disk_check_test.go` 新增 `TestRotatingLogWriter_CloseDrainsDiskBuffer` 与 `TestRotatingLogWriter_QuietRecoveryTickDrainsDiskBuffer`。
+  - `internal/core/audit_v035_regression_test.go`：新增 `TestRunSupervisor_LockRecheckPreventsResurrection`（覆盖 `down` 状态与 `ctx` 取消双场景）。
+  - `web/src/pages/{ExtensionDetail,Extensions,Settings}.tsx` + `audit-v035-regressions.test.ts`：零行为变更导出纯函数并新增 8 条前端回归断言（覆盖 `E-03-01`、`E-03-02` 真实 `QueryClient` mutation、`F-06-01`）。
+  - `docs/devlog/deviations.md` 补登 `DEV-029`～`DEV-035`；`scripts/build-wolfi-rootfs.sh` 增加 `WOLFI_BASE_IMAGE` 覆盖。
+- **验收（全部真实实跑全绿）**：前端 `tsc --strict` 0 错、`pnpm test` **80/80 PASS**、`pnpm build` 19.85s；`go build ./...` + 重建 `./supd` + `go vet` + `staticcheck` 0 警告；`internal/logging` & `internal/core` `-race` 0 竞态；全量 `go test ./... -count=1` **16/16 包全 PASS（2m16s）**。
+
+### 更早会话重点（2026-12-23：第六轮全面审计验收 — 三维度独立核验，发现 1 项新回归 + 6 项登记缺口）
+
+- **触发**：用户要求对新一轮审计报告的修复做全面审计与测试，三项重点：① 修复质量是否全面彻底、路径是否最佳；② 修复范围是否覆盖四色无遗漏；③ 是否引入新问题、防回归。
+- **方法（全程只读，仓库零改动）**：门禁实跑 + `go test -overlay` 仓库外探针 7 组 + **变异测试**（回滚生产代码看测试是否真失败）+ A/B 基线二进制 + 真实实例 E2E + WCAG 实算 + 真实 `yaml`/`@tanstack/query-core` 复现。`git status` 首末均 130 项、md5 `fa8a875b…` 一致。
+- **门禁（全绿）**：`go build`/`go vet`/`staticcheck` EXIT=0；`go test ./... -count=1` **16/16 包 ok**；7 包 `-race` **0 竞态**；前端 `tsc --strict` 0 错、`pnpm test` **72/72 PASS**、`pnpm build` 15.77s 0 warning；A/B 54 个 yaml `validate` **判决逐项一致**。
+- **🔴/🟠 实证（22/22 生效）**：`E-04-01` `key={name}` 根治串写；`A-08-1` 5 探针全过（in-base symlink 嵌套捕获/运行期新建捕获/逃逸不监听/环不挂起/基线无回归）；`A-15-1/2/4` 稀疏 0/硬链接去重/预算不误触发；`F-07-01` **基线 495-499 vs 修复 1495-1499**；`G-01-01` 4000 行 ENOSPC 保留 1000 行、恢复保序、并发无死锁；`H-06-1` 拒逃逸且不误伤；`K-02-1` hard=400 三态全对；`P-03-01` `events.log` 落盘。前端：`E-03-01` 真实 yaml 旧 map=0/新保留 `enabled:false`+未知字段；`E-03-02` 真实 query-core `throw`→success=0 error=1；`E-EX-01` 10/10 往返；`E-04-04` 51 配置 0 未列键；`E-06-01` 2.43→7.35/5.36。
+- **变异测试**：`H-07-1`/`K-02-1`/`A-07-1` 清理分支/`A-15-1`/`A-15-2`/`H-06-1`/`D-07-01` 回滚后均 **FAIL**（守护有效）；`A-07-1`「持锁复检」回滚仍 PASS（**无守护**）；`E-03-01`/`E-03-02`/`F-06-01` 仍无前端断言。
+- **新发现（🟠）**：`internal/logging/rotate.go:175-182` `Close()` 不写回 `diskBuffer`，5s tick 成功路径亦不排空 → 「磁盘满→恢复→Close」与「磁盘满→恢复→长期无新日志」**稳定丢 1000 行**（探针 file=0；有写入时正常 1001 行）。基线同样不写回但缓冲恒空故不可见，属 `G-01-01` 修复后新暴露。建议 `Close()` 内 `FlushChecked`+`writeDirect` 排空（约 8 行）+ 补 2 测试。
+- **四色覆盖**：🔴1/1、🟠22/22、🔵20/20 已处置；🟡 **77/83**——`O-01-001`、`O-03-001`、`I-03-001`、`L-03-001`、`F-07-02`、`M-04-001` 六项「维护期暂缓」**既未实施也未登记 `deviations.md`**（已核实反向依赖仍在、`slog.Warn` 170/261、142 处 `time.Sleep`、全量 `yaml.Marshal`、`run.go` 未拆分），属 `AGENTS.md §6` 流程缺口。
+- **误报复核**：`D-05-01` 独立验证**确为误报**（`queries.go:171` `out := []TopicItem{}` 非 nil；provider 显式空切片；handler 有 nil 兜底）。
+- **报告**：`tmp/audit-verify/审计验收报告-第六轮.md`（九章）。**遗留**：① `Close` 排空缺口；② 6 项偏差登记；③ `A-07-1` 持锁复检 + 3 项前端断言缺守护；④ `wolfi-base` digest 未固定。
+
+### 更早会话重点（2026-12-23：v0.3.5 全量只读审计 — 18 类 107 项 Phase 0～4，72.90/100 阻塞发布）
+
+- **触发**：用户要求「删除审计报告等过程文件，仅保留审计方案，然后根据审计方案逐项审计，严禁泛泛审查，要进行全面细致深入的审计和测试，不修改项目，生成详细的审计报告，控制 omp 并发在 5 个以内」。
+- **范围与方法**：先删除 `tmp/audit/`（旧报告+raw+results 全部）与 `tmp/review-20261222/`（5 份历次复审报告），仅保留 `tmp/audit_plan.md`。按方案执行 Phase 0（主 agent 串行采集 21 份工具链原始输出）→ Phase 1（8 工作包 omp 并行，**并发严格 ≤5**）→ Phase 2（4 路独立交叉核验）→ Phase 3（主 agent 亲自确定性计分）→ Phase 4（汇总报告）。
+- **结论**：**72.90 / 100（🟡 一般）**，🔴1 / 🟠22 / 🟡83 / 🔵20 = **126 条主问题**，另 12 条规格疑点待人工裁决。**存在 1 个 🔴 → 按方案全局限定最高 🟡、阻塞发布**。
+- **唯一 🔴**：`E-04-01` — `ServiceDetail.tsx:239` 的 `configInitialized` 永不复位 + `:236` effect 依赖仅 `[searchParams]` + `router.tsx:44-46` 无 `key` → 从 `/services/a` 切到 `/services/b` 后配置编辑器仍显示 A 内容，保存写入 B 的 `config_path`（跨服务配置串写）。主 agent 与 Phase 2 独立确认。
+- **核心 🟠（均经 Phase 2 复核，多项 E1 实测）**：`F-07-01` `supd logs` 把游标 API 当尾部快照（713 行实测返回 OLD-498~500、`--since` 空）；`G-01-01` 磁盘满日志静默丢弃（`wrote=100299 diskBuffer.Len=0`）；`A-15-1/2` 稀疏文件按逻辑大小/硬链接重复计费（可误停服）；`H-07-1` `CleanupForSystem` 缺 `!t.Ignored`；`A-07-1` 手动停止后 `resurrected ... while state=down`；`A-07-2` 总超时后等 `Background()` 无界阻塞；`H-06-1` symlink source 逃逸；`A-08-1` symlink 监听缺失；`A-03-EX-06` 隔离路径 env 不去重；`D-07-01` `/config` 校验不对称；`K-02-1` timeout 硬编码 600；`E-02-01/02`、`E-03-01`、`E-04-02`、`E-05-01`、`E-06-01`（2.43:1）、`E-10-01`、`P-03-01`（`events.log` 未落盘）、`R-02-001`（导入非事务 SIGKILL 残留 4770 文件）、`R-03-001`（镜像非 root vs 文档）。
+- **方法论教训**：主 agent 曾建议将 WP2-EX-01（`groupByService` append 别名）升 🔴，**Phase 2 追全仓调用图后否决**（`findMatchingExtensions` 在 `service_lifecycle` 只匹配单服务 → 多服务分支不可达），降 🟡。**单探针可复现 ≠ 生产可达，评级必须追调用图**。另：主 agent 台账曾误记「WP1 引用 `stop.go:276-286`」，实为台账笔误（WP1 正确引用 `stop.go:128-138`）。
+- **合规**：全程只读，`git status` 首末均为空；唯一例外 WP5 一次 `curl -o idem.$i` 误写仓库根（已移至 `/tmp` 并复查干净，WP5 报告如实披露）。omp 三次因上游超时触发 `cancel`+`-s` 续接（保留上下文），全部正常交付。
+- **交付物**：`tmp/audit/审计报告.md`（289 行九章）、`tmp/audit/results/`（8 WP + 4 Phase2 + `score.md` + `MAIN_verification_ledger.md`）、`tmp/audit/raw/`（21 份）。
+- **详情**：见 [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md)。
+
+### 更早会话重点（2026-12-22：v0.3.5 发版 — v0.3.4 四轮审计收口成果提交与 PATCH 发布）
 
 - **触发**：用户要求「升级一个 0.0.1 小版本号推送 github」。工作区持有 2026-12-22 四轮审计全量修复的 98 项未提交改动（此前各轮均标注「未提交/未发版」），故本次为把这些已验收成果整体提交并发布为 `v0.3.5`（PATCH）。
 - **版本升级**：`README.md` 3 处（Docker 拉取示例 2 + 项目状态表 1）→ `v0.3.5`；`docs/devlog/version-upgrade-guide.md` 变更记录追加 `v0.3.5` 条目；本文件「当前版本」与索引表同步。

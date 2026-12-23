@@ -56,6 +56,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&workDir, "workdir", "", "工作目录")
 	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false, "详细输出")
 	rootCmd.PersistentFlags().BoolVar(&quiet, "quiet", false, "静默")
+	// P-EX-02 说明：--no-color 保留用于脚本兼容（规格 §2.13.3）；当前 CLI 输出无 ANSI 彩色码，暂无读取点。
 	rootCmd.PersistentFlags().BoolVar(&noColor, "no-color", false, "禁用彩色")
 	rootCmd.Flags().BoolVarP(&showVersion, "version", "v", false, "显示版本信息并退出")
 

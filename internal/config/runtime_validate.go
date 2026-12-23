@@ -79,9 +79,11 @@ func validatePathLookup(entry *RuntimeEntry) {
 // 注意：当前 Resolve 函数不递归解析 Path，循环引用不会导致栈溢出，
 // 但循环引用属于配置错误，应在加载阶段告警以便用户修正。
 func ValidateAll(registry *RuntimeRegistry) {
+	activeKeys := make(map[string]bool, len(registry.entries))
 	for _, entry := range registry.entries {
 		ValidateRuntime(entry)
 		if !entry.Available {
+			activeKeys[runtimeWarnKey(entry)] = true
 			// 运行时优化方案 §3.5：对同一不可用项去重，避免 API 轮询等高频路径
 			// 反复打印同一条 WARN。
 			if warnRuntimeOnce(entry) {
@@ -96,6 +98,7 @@ func ValidateAll(registry *RuntimeRegistry) {
 			clearRuntimeWarn(entry)
 		}
 	}
+	pruneRuntimeWarnDedup(activeKeys)
 	detectAliasCycles(registry)
 }
 

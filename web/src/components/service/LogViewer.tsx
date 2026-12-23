@@ -73,6 +73,7 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
   const [showSearch, setShowSearch] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const isAutoScroll = useRef(true)
+  const [showBackToLatest, setShowBackToLatest] = useState(false)
   const sinceRef = useRef<string>('')
   const abortRef = useRef<AbortController | null>(null)
 
@@ -85,7 +86,16 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
   const handleScroll = useCallback(() => {
     if (!containerRef.current) return
     const { scrollTop, scrollHeight, clientHeight } = containerRef.current
-    isAutoScroll.current = scrollHeight - scrollTop - clientHeight < 50
+    const nearBottom = scrollHeight - scrollTop - clientHeight < 50
+    isAutoScroll.current = nearBottom
+    setShowBackToLatest(!nearBottom)
+  }, [])
+
+  const scrollToLatest = useCallback(() => {
+    if (!containerRef.current) return
+    isAutoScroll.current = true
+    containerRef.current.scrollTop = containerRef.current.scrollHeight
+    setShowBackToLatest(false)
   }, [])
 
   // E-EXP-001 修复：切换服务时清空旧日志与游标
@@ -235,7 +245,7 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
             暂无日志记录
           </div>
         ) : (
-          filteredLogs.map((log, idx) => {
+          filteredLogs.slice(-1000).map((log, idx) => {
             const time = new Date(log.timestamp * 1000)
             const timeStr = `${time.getHours().toString().padStart(2, '0')}:${time.getMinutes().toString().padStart(2, '0')}:${time.getSeconds().toString().padStart(2, '0')}`
             return (
@@ -255,6 +265,14 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
           })
         )}
       </div>
+      {/* E-05-02 修复：向上滚动后展示“回到最新”按钮 */}
+      {showBackToLatest && (
+        <div className="flex justify-end mt-1.5">
+          <Button size="sm" variant="default" onClick={scrollToLatest}>
+            回到最新
+          </Button>
+        </div>
+      )}
     </div>
   )
 }

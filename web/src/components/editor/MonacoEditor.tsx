@@ -7,6 +7,7 @@ import { configureMonacoYaml } from 'monaco-yaml'
 import { Save, Wand2, Search, Replace, Code } from 'lucide-react'
 import { useTheme } from '@/lib/theme'
 import { Select } from '@/components/ui/Select'
+import { supdYamlSchemas, protocolCompletions } from './yaml-schemas'
 
 let yamlConfigured = false
 
@@ -15,8 +16,34 @@ function ensureYamlSetup(monaco: Monaco) {
   yamlConfigured = true
   configureMonacoYaml(monaco, {
     enableSchemaRequest: false,
-    schemas: [],
+    schemas: supdYamlSchemas,
   })
+  // E-04-04: 注册 supd 协议与环境变量补全提供器（shell/python/javascript/yaml）
+  const langs = ['shell', 'python', 'javascript', 'yaml']
+  for (const lang of langs) {
+    monaco.languages.registerCompletionItemProvider(lang, {
+      triggerCharacters: [':', '$'],
+      provideCompletionItems: (model: { getWordUntilPosition: (p: { lineNumber: number; column: number }) => { startColumn: number; endColumn: number } }, position: { lineNumber: number; column: number }) => {
+        const word = model.getWordUntilPosition(position)
+        const range = {
+          startLineNumber: position.lineNumber,
+          endLineNumber: position.lineNumber,
+          startColumn: word.startColumn,
+          endColumn: word.endColumn,
+        }
+        return {
+          suggestions: protocolCompletions.map((item) => ({
+            label: item.label,
+            kind: monaco.languages.CompletionItemKind.Snippet,
+            insertText: item.insertText,
+            insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+            detail: item.detail,
+            range,
+          })),
+        }
+      },
+    })
+  }
 }
 
 // 按文件扩展名自动检测Monaco语言ID
@@ -79,29 +106,15 @@ function formatJson(text: string): string {
   return JSON.stringify(JSON.parse(text), null, 2)
 }
 
-// 简单YAML格式化：去除行尾空白、统一缩进（tab→2空格）、规范键值分隔符为单个空格
+// YAML格式化（E-04-02 修复）：使用 yaml 库 parseDocument 无损解析并规范化 2 空格缩进，避免正则破坏块标量/URL/注释缩进
+import YAML from 'yaml'
+
 function formatYaml(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => {
-      const trimmed = line.trim()
-      // 空行或纯注释行只trim尾空白
-      if (trimmed === '' || trimmed.startsWith('#')) {
-        return trimmed
-      }
-      // 提取缩进：tab统一转为2空格
-      const indentMatch = line.match(/^[ \t]*/)
-      const rawIndent = indentMatch ? indentMatch[0] : ''
-      const indent = rawIndent.replace(/\t/g, '  ')
-      let content = line.slice(rawIndent.length).trimEnd()
-      // 规范键值分隔符：`key:value` → `key: value`、`key:  value` → `key: value`
-      // 仅对非列表项、非引号开头的简单键值行生效
-      if (!content.startsWith('-') && !content.startsWith('"') && !content.startsWith("'")) {
-        content = content.replace(/^([^\s#:][^\s#]*?):\s*/, '$1: ')
-      }
-      return indent + content
-    })
-    .join('\n')
+  const doc = YAML.parseDocument(text)
+  if (doc.errors.length > 0) {
+    throw doc.errors[0]
+  }
+  return doc.toString({ indent: 2 })
 }
 
 interface MonacoEditorProps {

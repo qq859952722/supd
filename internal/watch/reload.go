@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,11 +52,18 @@ func NewReloadManager(discovery *Discovery) *ReloadManager {
 func (rm *ReloadManager) Reload(oldResult, newResult *DiscoveryResult) *ReloadResult {
 	result := &ReloadResult{}
 
-	// N-04-I2 修复：配置错误时保留旧配置（不中断服务）
+	// N-04-I2 / A-06-1 修复：配置错误时保留旧配置（不中断服务），并按资源类型生成准确告警文案
 	// 规格 §2.4: 配置错误时旧配置仍然生效，不中断服务
 	preserved := PreserveOldConfigOnError(oldResult, newResult)
-	for _, name := range preserved {
-		result.Errors = append(result.Errors, fmt.Errorf("service %q config load failed, using old config", name))
+	for _, entry := range preserved {
+		switch {
+		case strings.HasPrefix(entry, "extension:"):
+			result.Errors = append(result.Errors, fmt.Errorf("extension %q meta.yaml load failed, using old config", strings.TrimPrefix(entry, "extension:")))
+		case strings.HasPrefix(entry, "system:"):
+			result.Errors = append(result.Errors, fmt.Errorf("system %q config load failed, using old config", strings.TrimPrefix(entry, "system:")))
+		default:
+			result.Errors = append(result.Errors, fmt.Errorf("service %q config load failed, using old config", entry))
+		}
 	}
 
 	// 1. 对比全局配置（config.yaml）
@@ -363,8 +371,8 @@ func (rm *ReloadManager) ReloadGlobalEnv(envPath string) *ReloadResult {
 	result := &ReloadResult{}
 
 	changes := ClassifyChange(envPath, nil, nil)
-	// 全局 env 属于 NoImpact 类型，不记录到 ImmediateChanges 或 PendingChanges
-	// 但仍然返回给调用方，让调用方知道发生了变更
+	// 全局 env 属于 NoImpact 类型，不记入 PendingChanges；
+	// 仅通过 ImmediateChanges 返回给调用方，让调用方感知变更类别。
 	result.ImmediateChanges = changes
 
 	return result
@@ -480,6 +488,8 @@ func PreserveOldConfigOnError(oldResult, newResult *DiscoveryResult) []string {
 		newExt, exists := newResult.GlobalExts[name]
 		if exists && newExt.Meta == nil && newExt.ParseError != "" {
 			newExt.Meta = oldExt.Meta
+			// A-06-1 修复：将保留的扩展纳入返回值，触发日志与 config_reload_failed 事件
+			preserved = append(preserved, "extension:"+name)
 		}
 	}
 	// 3. INV-6-1 修复：服务级扩展 meta.yaml 损坏时回填旧 Meta
@@ -494,6 +504,7 @@ func PreserveOldConfigOnError(oldResult, newResult *DiscoveryResult) []string {
 			}
 			if newExt, exists := newSvc.Extensions[extName]; exists && newExt.Meta == nil && newExt.ParseError != "" {
 				newExt.Meta = oldExt.Meta
+				preserved = append(preserved, "extension:"+svcName+"/"+extName)
 			}
 		}
 	}
@@ -506,6 +517,7 @@ func PreserveOldConfigOnError(oldResult, newResult *DiscoveryResult) []string {
 		}
 		if newSys, exists := newSystems[name]; exists && newSys.Config == nil && newSys.ParseError != "" {
 			newSys.Config = oldSys.Config
+			preserved = append(preserved, "system:"+name)
 		}
 	}
 	return preserved

@@ -7,34 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 )
-
-// readFileWithTimeout reads a file with a 2-second timeout.
-// /proc is a memory filesystem and normally very fast; the timeout
-// protects against extreme cases where a read may block.
-//
-// G-06-002 评估：超时后 goroutine 泄漏（os.ReadFile 无法取消）。
-// 实际影响可接受：/proc 是内存文件系统，读取通常 <1ms，不会永久阻塞，
-// goroutine 会在 os.ReadFile 返回后自动退出。
-// 真正修复需要 io.Reader + context 取消，对 /proc 读取属于过度设计。
-func readFileWithTimeout(path string) ([]byte, error) {
-	type result struct {
-		data []byte
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		data, err := os.ReadFile(path)
-		ch <- result{data: data, err: err}
-	}()
-	select {
-	case r := <-ch:
-		return r.data, r.err
-	case <-time.After(2 * time.Second):
-		return nil, fmt.Errorf("timeout reading %s", path)
-	}
-}
 
 // PortInfo 进程监听端口信息
 type PortInfo struct {

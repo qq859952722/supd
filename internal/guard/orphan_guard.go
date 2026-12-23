@@ -148,7 +148,8 @@ type OrphanGuardHooks struct {
 	OnNotify               func(level, content string)
 	OnEvent                func(payload map[string]any)
 	OnPersistIgnoreCommand func(cmd string, add bool) error
-	NoPID1                 bool // WP1-01：在 NewOrphanGuard 构造期即传入，防止 recomputeActiveLocked 提前调用 EnsureSubreaper
+	NoPID1                 bool                                     // WP1-01：在 NewOrphanGuard 构造期即传入，防止 recomputeActiveLocked 提前调用 EnsureSubreaper
+	IsExtensionRunning     func(extName, svcName string) bool       // A-14-1：判断扩展是否仍在运行，避免误清运行中扩展的脱管子进程
 }
 
 // OrphanGuard 容器孤儿进程自动识别、溯源与分级自动治理引擎。
@@ -177,6 +178,7 @@ type OrphanGuard struct {
 	tempIgnored   map[ProcKey]struct{}
 	attrCache     map[ProcKey]attrCacheEntry
 	notifiedKeys  map[ProcKey]struct{}
+	killingPIDs   map[int]bool // H-07-2：按孤儿树根 PID 互斥，防止并发清理交叉发 SIGSTOP/SIGCONT
 	deletedLeaks  []DeletedFileLeak
 	auditLog      []OrphanAuditEntry
 
@@ -443,6 +445,9 @@ func (g *OrphanGuard) ScanOnly(ctx context.Context, forceSnap bool) []OrphanProc
 	return g.scanInternal(ctx, forceSnap, false)
 }
 
+// scanInternal 执行孤儿检测核心循环（Q-01-001）。
+// 前置条件：g.active 为 true 且 ctx 未取消。
+// 副作用：更新 suspected/confirmed/attrCache/deletedLeaks；仅 enforce=true 时触发自动查杀策略。
 func (g *OrphanGuard) scanInternal(ctx context.Context, forceSnap bool, enforce bool) []OrphanProcessTree {
 	if ctx != nil && ctx.Err() != nil {
 		return nil
@@ -680,6 +685,9 @@ func riskRank(cat string) int {
 	}
 }
 
+// buildOrphanTreeLocked 基于单遍快照组装单棵孤儿进程树（Q-01-001）。
+// 前置条件：调用方持有 g.mu；root 为孤儿根进程。
+// 副作用：读写 g.attrCache 缓存四维血缘结果，不直接修改进程状态。
 func (g *OrphanGuard) buildOrphanTreeLocked(
 	snap *RawSnapshot,
 	root *RawProc,
@@ -688,7 +696,8 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 	firstSeen time.Time,
 ) OrphanProcessTree {
 	key := ProcKey{PID: root.PID, StartTimeTicks: root.StartTimeTicks}
-	rootDetail := g.snapEngine.BuildProcDetail(root, snap.TakenAt, snap.BootTime)
+	// A-14-3 修复：跳过 buildProcDetail 内置的 FD 计数，合并为下方 scanProcFDsAndDeletedOpenFiles 单遍扫描
+	rootDetail := g.snapEngine.buildProcDetail(root, snap.TakenAt, snap.BootTime, false)
 
 	// 收集孤儿根及其全部子孙
 	visited := map[int]bool{root.PID: true}
@@ -704,7 +713,7 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 			}
 			visited[childPID] = true
 			if crp := snap.Procs[childPID]; crp != nil {
-				children = append(children, g.snapEngine.BuildProcDetail(crp, snap.TakenAt, snap.BootTime))
+				children = append(children, g.snapEngine.buildProcDetail(crp, snap.TakenAt, snap.BootTime, false))
 			}
 			walk(childPID, depth+1)
 		}
@@ -714,25 +723,25 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 		children = []ProcDetail{}
 	}
 
+	rootFD, rootDelBytes, rootDelFiles := scanProcFDsAndDeletedOpenFiles(root.PID, 10<<20)
+	rootDetail.FDCount = rootFD
 	totalCPU := rootDetail.CPUPercent
 	totalMem := rootDetail.MemoryMB
 	totalRSS := rootDetail.MemoryRSSMB
 	totalFD := rootDetail.FDCount
-	var delBytes uint64
-	var delFiles []string
+	delBytes := rootDelBytes
+	delFiles := rootDelFiles
 
-	if b, f := scanProcDeletedOpenFiles(root.PID, 10<<20); b > 0 {
-		delBytes += b
-		delFiles = append(delFiles, f...)
-	}
-	for _, c := range children {
-		totalCPU += c.CPUPercent
-		totalMem += c.MemoryMB
-		totalRSS += c.MemoryRSSMB
-		totalFD += c.FDCount
-		if b, f := scanProcDeletedOpenFiles(c.PID, 10<<20); b > 0 {
-			delBytes += b
-			delFiles = append(delFiles, f...)
+	for i := range children {
+		cFD, cDelBytes, cDelFiles := scanProcFDsAndDeletedOpenFiles(children[i].PID, 10<<20)
+		children[i].FDCount = cFD
+		totalCPU += children[i].CPUPercent
+		totalMem += children[i].MemoryMB
+		totalRSS += children[i].MemoryRSSMB
+		totalFD += cFD
+		if cDelBytes > 0 {
+			delBytes += cDelBytes
+			delFiles = append(delFiles, cDelFiles...)
 		}
 	}
 
@@ -759,8 +768,12 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 			risk = RiskResidualStopped
 		}
 	} else if attr.originKind == "extension" {
-		// 扩展根进程已不在 managedPIDSet 说明扩展已结束
-		risk = RiskResidualStopped
+		// A-14-1 修复：扩展仍在运行时其脱管子进程判为 escaped_running，避免 reap_residual 误清
+		if g.hooks.IsExtensionRunning != nil && g.hooks.IsExtensionRunning(attr.originExt, attr.originService) {
+			risk = RiskEscapedRunning
+		} else {
+			risk = RiskResidualStopped
+		}
 	}
 
 	// 豁免判定

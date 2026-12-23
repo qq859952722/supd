@@ -82,7 +82,7 @@ func LoadSystem(path string, expectedName string) (*SystemConfig, error) {
 	}
 
 	sc := &SystemConfig{}
-	if err := SafeUnmarshal(data, sc, DefaultSafeYAMLOptions); err != nil {
+	if err := StrictUnmarshal(data, sc, DefaultSafeYAMLOptions); err != nil {
 		return nil, fmt.Errorf("parse system config %s: %w", path, err)
 	}
 

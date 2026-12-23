@@ -78,7 +78,7 @@ supd 扩展环境采用“`os.Environ()` 系统底图 + 最多 4 层 env 文件�
 ```
 [第 0 层：系统底图]  os.Environ()
         ↓ (覆盖)
-[第 1 层：全局 env 文件]  <baseDir>/env/*.yaml（按文件名字母序加载）
+[第 1 层：全局 env 文件]  config.yaml 的 env_files 列表（为空时回退扫描 <baseDir>/env/*.yaml，按文件名字母序加载）
         ↓ (覆盖)
 [第 2 层：全局扩展私有 env]  <baseDir>/extensions/<ext>/env.yaml
         ↓ (覆盖)
@@ -98,7 +98,7 @@ supd 扩展环境采用“`os.Environ()` 系统底图 + 最多 4 层 env 文件�
 
 ### 2.4 全局 env 文件配置
 
-`config.yaml` 的 `env_files` 字段（列表）用于显式指定服务进程使用的全局 env 文件路径和顺序（相对路径以 `<baseDir>` 为根，也允许绝对路径）；默认配置通常为 `["env/00-base.yaml"]`，但运行时收到空列表时不会自动扫描 `env/`。该字段不影响扩展合并：扩展始终扫描 `<baseDir>/env/` 下所有 `.yaml` 和 `.yml` 文件并按文件名字母序加载。
+`config.yaml` 的 `env_files` 字段（列表）用于显式指定服务进程与扩展进程使用的全局 env 文件路径和顺序（相对路径以 `<baseDir>` 为根，也允许绝对路径）；省略时默认 `["env/00-base.yaml"]`，显式 `[]` 时保留为空。当 `env_files` 非空时扩展第 1 层按该列表加载，为空时回退扫描 `<baseDir>/env/` 下所有 `.yaml`/`.yml` 文件并按文件名字母序加载。
 
 ---
 
@@ -122,7 +122,7 @@ KEY
 
 ## 4. 操作中心注入的 5 个 SUPD_* 上下文环境变量
 
-> 操作 Run（`OperationID` 非空）时在原有 14 个 `SUPD_*` 基础上追加注入以下 5 个变量，与既有 `SUPD_*` 一致，均可覆盖同名既有变量；参数仅注入环境变量，**不进入命令行、不 shell 展开**。普通 Run（非操作触发）不注入这 5 个变量。
+> 操作 Run（`OperationID` 非空）时在既有 `SUPD_*` 变量（含绑定虚拟系统时条件注入的 `SUPD_VIRTUAL_SYSTEM`）基础上追加注入以下 5 个变量，与既有 `SUPD_*` 一致，均可覆盖同名既有变量；参数仅注入环境变量，**不进入命令行、不 shell 展开**。普通 Run（非操作触发）不注入这 5 个变量。
 
 | 环境变量名 | 说明 |
 |---|---|

@@ -4,11 +4,11 @@ import type { ServiceState } from '@/types/service'
 export type ServiceBadgeVariant = 'default' | 'info' | 'success' | 'warning' | 'danger'
 
 export const stateVariantMap: Record<ServiceState, ServiceBadgeVariant> = {
-  pending: 'default',
-  starting: 'info',
+  pending: 'warning',
+  starting: 'warning',
   up: 'success',
   ready: 'success',
-  stopping: 'warning',
+  stopping: 'default',
   down: 'default',
   failed: 'danger',
 }

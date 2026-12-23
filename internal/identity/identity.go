@@ -156,8 +156,9 @@ func ResolveSpec(spec CredentialSpec) (uid uint32, gid uint32, groups []uint32, 
 		return 0, 0, nil, nil
 	}
 	if spec.IsUIDMode() {
-		if spec.UID < 0 || spec.GID < 0 {
-			return 0, 0, nil, fmt.Errorf("invalid negative uid/gid: uid=%d gid=%d", spec.UID, spec.GID)
+		const maxUIDGID = 0xfffffffe
+		if spec.UID < 0 || spec.GID < 0 || spec.UID > maxUIDGID || spec.GID > maxUIDGID {
+			return 0, 0, nil, fmt.Errorf("invalid uid/gid out of range: uid=%d gid=%d", spec.UID, spec.GID)
 		}
 		uid = uint32(spec.UID)
 		gid = uint32(spec.GID)
@@ -166,8 +167,8 @@ func ResolveSpec(spec CredentialSpec) (uid uint32, gid uint32, groups []uint32, 
 		}
 		groups = make([]uint32, 0, len(spec.Groups))
 		for _, g := range spec.Groups {
-			if g < 0 {
-				return 0, 0, nil, fmt.Errorf("invalid negative group id: %d", g)
+			if g < 0 || g > maxUIDGID {
+				return 0, 0, nil, fmt.Errorf("invalid group id out of range: %d", g)
 			}
 			groups = append(groups, uint32(g))
 		}

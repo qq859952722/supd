@@ -269,9 +269,7 @@ func findMatchingExtensions(req DispatchRequest) []matchedExtension {
 
 	// 遍历全局扩展（serviceSpec 为空 → ResolveRunAs 回退到 supd 启动用户）
 	for _, extEntry := range req.Discovery.GlobalExts {
-		if m := matchExtension(extEntry, req, "", identity.CredentialSpec{}); m != nil {
-			matched = append(matched, *m)
-		}
+		matched = append(matched, matchExtension(extEntry, req, "", identity.CredentialSpec{})...)
 	}
 
 	// 遍历服务级扩展（serviceSpec = svcEntry.Config 的身份配置）
@@ -286,9 +284,7 @@ func findMatchingExtensions(req DispatchRequest) []matchedExtension {
 			serviceSpec = svcEntry.Config.ToCredentialSpec()
 		}
 		for _, extEntry := range svcEntry.Extensions {
-			if m := matchExtension(extEntry, req, svcEntry.Name, serviceSpec); m != nil {
-				matched = append(matched, *m)
-			}
+			matched = append(matched, matchExtension(extEntry, req, svcEntry.Name, serviceSpec)...)
 		}
 	}
 
@@ -299,7 +295,8 @@ func findMatchingExtensions(req DispatchRequest) []matchedExtension {
 // REQ-F-022: 根据 EventType+Phase 匹配扩展的 triggers 定义
 // REQ-F-023: serviceName/serviceSpec 描述扩展所属服务的上下文，供执行时身份继承
 // R-06 修复：meta.yaml 解析失败时 Meta 为 nil，跳过该扩展的触发匹配（不可执行）
-func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, serviceName string, serviceSpec identity.CredentialSpec) *matchedExtension {
+// A-05-EX-02 修复：返回全部匹配触发器，避免同一 event 多条 lifecycle 触发器仅执行首条。
+func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, serviceName string, serviceSpec identity.CredentialSpec) []matchedExtension {
 	meta := extEntry.Meta
 	if meta == nil {
 		// Meta=nil 表示 meta.yaml 解析失败，扩展保留在列表仅供诊断，不参与触发匹配
@@ -309,16 +306,17 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 		return nil
 	}
 
+	var out []matchedExtension
 	switch req.EventType {
 	case "on_demand":
 		if meta.Triggers.OnDemand != nil && *meta.Triggers.OnDemand {
 			actionID := FindActionByID(meta, "")
-			return &matchedExtension{
+			out = append(out, matchedExtension{
 				extEntry:    extEntry,
 				actionID:    actionID,
 				serviceName: serviceName,
 				serviceSpec: serviceSpec,
-			}
+			})
 		}
 	case "on_schedule":
 		for _, schedule := range meta.Triggers.OnSchedule {
@@ -329,12 +327,12 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 				} else {
 					FindActionByID(meta, actionID) // 仅校验存在性
 				}
-				return &matchedExtension{
+				out = append(out, matchedExtension{
 					extEntry:    extEntry,
 					actionID:    actionID,
 					serviceName: serviceName,
 					serviceSpec: serviceSpec,
-				}
+				})
 			}
 		}
 	case "service_lifecycle":
@@ -346,12 +344,12 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 				} else {
 					FindActionByID(meta, actionID) // 仅校验存在性
 				}
-				return &matchedExtension{
+				out = append(out, matchedExtension{
 					extEntry:    extEntry,
 					actionID:    actionID,
 					serviceName: serviceName,
 					serviceSpec: serviceSpec,
-				}
+				})
 			}
 		}
 	case "supd_lifecycle":
@@ -363,17 +361,17 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 				} else {
 					FindActionByID(meta, actionID) // 仅校验存在性
 				}
-				return &matchedExtension{
+				out = append(out, matchedExtension{
 					extEntry:    extEntry,
 					actionID:    actionID,
 					serviceName: serviceName,
 					serviceSpec: serviceSpec,
-				}
+				})
 			}
 		}
 	}
 
-	return nil
+	return out
 }
 
 // FindActionByID 查找 action
@@ -423,7 +421,11 @@ func groupByService(matched []matchedExtension) map[string][]matchedExtension {
 			// 全局扩展包含在每个服务组中
 			// executeForService 会负责排序：先全局后服务级
 			for svcName := range groups {
-				groups[svcName] = append(globalExts, groups[svcName]...)
+				// A-05-EX-01 修复：显式分配新切片，避免 append(globalExts, ...) 共享底层数组串写多服务组
+				merged := make([]matchedExtension, 0, len(globalExts)+len(groups[svcName]))
+				merged = append(merged, globalExts...)
+				merged = append(merged, groups[svcName]...)
+				groups[svcName] = merged
 			}
 		} else {
 			// 无服务级扩展，全局扩展独立组

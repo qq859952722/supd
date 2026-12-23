@@ -6,6 +6,9 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
+
+	"go.yaml.in/yaml/v4"
 )
 
 // Settings 全局设置
@@ -112,15 +115,69 @@ func LoadConfig(path string) (*Config, error) {
 
 	cfg := &Config{}
 	// REQ-E-003: 使用安全YAML解析（深度100层+别名50）
-	if err := SafeUnmarshal(data, cfg, DefaultSafeYAMLOptions); err != nil {
+	if err := StrictUnmarshal(data, cfg, DefaultSafeYAMLOptions); err != nil {
 		// C-03-001 修复：错误消息包含文件路径
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
+	if err := validateExplicitZeroGuardFields(data); err != nil {
+		return nil, err
+	}
 	SetDefaults(cfg)
 	if err := ValidateConfig(cfg); err != nil {
 		return nil, err
 	}
 
 	return cfg, nil
+}
+
+// validateExplicitZeroGuardFields 检测 YAML 中对正数守护阈值显式写入 0 的情况（K-06-1），
+// 防止 SetDefaults 静默将非法 0 替换为默认值而绕过下界校验；不改变结构体字段类型保持兼容。
+func validateExplicitZeroGuardFields(data []byte) error {
+	var raw struct {
+		Settings struct {
+			OrphanGuard struct {
+				ConfirmSeconds     *int `yaml:"confirm_seconds"`
+				GracePeriodSeconds *int `yaml:"grace_period_seconds"`
+				KillTimeoutSeconds *int `yaml:"kill_timeout_seconds"`
+			} `yaml:"orphan_guard"`
+			StorageGuard struct {
+				DiskWarnPercent     *int `yaml:"disk_warn_percent"`
+				DiskCriticalPercent *int `yaml:"disk_critical_percent"`
+				WriteTriggerMB      *int `yaml:"write_trigger_mb"`
+				MinRescanMinutes    *int `yaml:"min_rescan_minutes"`
+			} `yaml:"storage_guard"`
+		} `yaml:"settings"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	var errs []string
+	og := raw.Settings.OrphanGuard
+	if og.ConfirmSeconds != nil && *og.ConfirmSeconds == 0 {
+		errs = append(errs, "settings.orphan_guard.confirm_seconds: must be positive, got 0")
+	}
+	if og.GracePeriodSeconds != nil && *og.GracePeriodSeconds == 0 {
+		errs = append(errs, "settings.orphan_guard.grace_period_seconds: must be between 5 and 3600, got 0")
+	}
+	if og.KillTimeoutSeconds != nil && *og.KillTimeoutSeconds == 0 {
+		errs = append(errs, "settings.orphan_guard.kill_timeout_seconds: must be between 1 and 60, got 0")
+	}
+	sg := raw.Settings.StorageGuard
+	if sg.DiskWarnPercent != nil && *sg.DiskWarnPercent == 0 {
+		errs = append(errs, "settings.storage_guard.disk_warn_percent: must be between 50 and 98, got 0")
+	}
+	if sg.DiskCriticalPercent != nil && *sg.DiskCriticalPercent == 0 {
+		errs = append(errs, "settings.storage_guard.disk_critical_percent: must be > disk_warn_percent and <= 99, got 0")
+	}
+	if sg.WriteTriggerMB != nil && *sg.WriteTriggerMB == 0 {
+		errs = append(errs, "settings.storage_guard.write_trigger_mb: must be between 10 and 102400, got 0")
+	}
+	if sg.MinRescanMinutes != nil && *sg.MinRescanMinutes == 0 {
+		errs = append(errs, "settings.storage_guard.min_rescan_minutes: must be between 1 and 1440, got 0")
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
 }

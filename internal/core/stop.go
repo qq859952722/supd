@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"syscall"
 	"time"
+
+	"github.com/supdorg/supd/internal/config"
 )
 
 // StopConfig 停止配置
@@ -19,8 +21,8 @@ type StopConfig struct {
 // REQ-F-007: grace_seconds=10, timeout_seconds=60
 func DefaultStopConfig() StopConfig {
 	return StopConfig{
-		GraceSeconds:   10,
-		TimeoutSeconds: 60,
+		GraceSeconds:   config.DefaultStopGraceSeconds,
+		TimeoutSeconds: config.DefaultStopTimeoutSeconds,
 	}
 }
 
@@ -85,9 +87,14 @@ func StopServiceWithPreStopCtx(ctx context.Context, process *Process, config Sto
 			if err := process.KillProcessGroup(); err != nil {
 				slog.Warn("KillProcessGroup failed on pre_stop total timeout", "error", err)
 			}
+			// A-07-2 修复：SIGKILL 后使用有界等待（5s），避免 D 状态进程配合 Background ctx 无限阻塞。
+			killWaitTimer := time.NewTimer(5 * time.Second)
+			defer killWaitTimer.Stop()
 			select {
 			case r := <-waitCh:
 				return r, nil
+			case <-killWaitTimer.C:
+				return StopResult{}, fmt.Errorf("stop service: process did not exit within 5s after SIGKILL")
 			case <-ctx.Done():
 				return StopResult{}, ctx.Err()
 			}
@@ -130,9 +137,14 @@ func StopServiceWithPreStopCtx(ctx context.Context, process *Process, config Sto
 		if err := process.KillProcessGroup(); err != nil {
 			slog.Debug("KillProcessGroup failed on total timeout", "error", err)
 		}
+		// A-07-2 修复：SIGKILL 后使用有界等待（5s），避免 D 状态进程配合 Background ctx 无限阻塞。
+		killWaitTimer := time.NewTimer(5 * time.Second)
+		defer killWaitTimer.Stop()
 		select {
 		case r := <-waitCh:
 			return r, nil
+		case <-killWaitTimer.C:
+			return StopResult{}, fmt.Errorf("stop service: process did not exit within 5s after SIGKILL")
 		case <-ctx.Done():
 			return StopResult{}, ctx.Err()
 		}

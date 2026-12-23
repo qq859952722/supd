@@ -108,7 +108,7 @@ func executeImportTransaction(cfg importTransactionConfig) (backupDir string, er
 		marker.Phase = "backup_moved"
 		if err := writeImportMarker(markerPath, marker); err != nil {
 			if rollbackErr := os.Rename(backupDir, cfg.TargetDir); rollbackErr != nil {
-				return "", fmt.Errorf("update import marker: %w; restore backup: %v", err, rollbackErr)
+				return "", fmt.Errorf("update import marker: %w; restore backup: %w", err, rollbackErr)
 			}
 			return "", fmt.Errorf("update import marker: %w", err)
 		}
@@ -119,7 +119,7 @@ func executeImportTransaction(cfg importTransactionConfig) (backupDir string, er
 	if err := os.Rename(stagingDir, cfg.TargetDir); err != nil {
 		if backupDir != "" {
 			if rollbackErr := os.Rename(backupDir, cfg.TargetDir); rollbackErr != nil {
-				return "", fmt.Errorf("activate staging: %w; restore backup: %v", err, rollbackErr)
+				return "", fmt.Errorf("activate staging: %w; restore backup: %w", err, rollbackErr)
 			}
 		}
 		return "", fmt.Errorf("activate staging: %w", err)

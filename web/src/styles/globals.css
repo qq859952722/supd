@@ -5,8 +5,8 @@
 /* 主色调: 青蓝色(cyan/teal), 强调色: 琥珀色(amber) */
 
 @theme {
-  /* 字体栈 */
-  --font-sans: 'JetBrains Mono', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
+  /* 字体栈（E-06-02 修复：正文字体不再以等宽 JetBrains Mono 开头） */
+  --font-sans: 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
 
   /* 动画时长 */

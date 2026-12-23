@@ -13,6 +13,9 @@ import (
 	"github.com/supdorg/supd/internal/core"
 )
 
+// enforcePolicies 评估孤儿进程树的资源熔断与自动查杀策略（Q-01-001）。
+// 前置条件：trees 须由当前有效快照构建；跳过 Ignored 条目。
+// 副作用：在锁外按风险优先级执行 SIGTERM/SIGKILL 并追加审计日志。
 func (g *OrphanGuard) enforcePolicies(ctx context.Context, cfg config.OrphanGuardConfig, trees []OrphanProcessTree) {
 	if len(trees) == 0 {
 		return
@@ -195,7 +198,7 @@ func (g *OrphanGuard) CleanupForSystem(ctx context.Context, systemName string) K
 		killTimeout = 3 * time.Second
 	}
 	trees := g.findImmediateOrphans(func(t OrphanProcessTree) bool {
-		return t.VirtualSystem == systemName
+		return t.VirtualSystem == systemName && !t.Ignored
 	})
 	return g.executeBatchKill(trees, false, killTimeout, "system_cleanup", fmt.Sprintf("虚拟系统 %s 变更前清扫", systemName))
 }
@@ -559,6 +562,9 @@ func (g *OrphanGuard) killSingleOrphanTree(tree OrphanProcessTree, force bool, g
 	return g.killSingleOrphanTreeCtx(context.Background(), tree, force, graceTimeout)
 }
 
+// killSingleOrphanTreeCtx 安全查杀单个孤儿进程树（Q-01-001）。
+// 前置条件：拒绝 PID<=1/自身/受管 PID，按 killingPIDs 互斥，并二次校验 StartTimeTicks 防 PID 复用。
+// 副作用：SIGSTOP 冻结后收集整棵子树发信号并释放，避免 fork 逃逸。
 func (g *OrphanGuard) killSingleOrphanTreeCtx(ctx context.Context, tree OrphanProcessTree, force bool, graceTimeout time.Duration) error {
 	if tree.PID <= 1 || tree.PID == g.supdPID {
 		return fmt.Errorf("refuse to signal protected pid %d", tree.PID)
@@ -566,6 +572,22 @@ func (g *OrphanGuard) killSingleOrphanTreeCtx(ctx context.Context, tree OrphanPr
 	if core.IsManagedPID(tree.PID) {
 		return fmt.Errorf("pid %d is managed", tree.PID)
 	}
+	// H-07-2 修复：按树根 PID 互斥，防止并发清理路径交叉发送 SIGSTOP/SIGCONT。
+	g.mu.Lock()
+	if g.killingPIDs == nil {
+		g.killingPIDs = make(map[int]bool)
+	}
+	if g.killingPIDs[tree.PID] {
+		g.mu.Unlock()
+		return nil
+	}
+	g.killingPIDs[tree.PID] = true
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.killingPIDs, tree.PID)
+		g.mu.Unlock()
+	}()
 
 	// 二次指纹校验防 PID 复用
 	cur, err := parseProcStat(tree.PID, g.snapEngine.pageSize)

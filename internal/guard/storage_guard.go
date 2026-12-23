@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -71,7 +72,10 @@ type StorageOverviewResponse struct {
 	TotalMB   float64                   `json:"total_services_mb"`
 }
 
+const storageCacheVersion = 1
+
 type persistedStorageCache struct {
+	Version   int                            `json:"version"`
 	UpdatedAt string                         `json:"updated_at"`
 	Services  map[string]ServiceStorageEntry `json:"services"`
 }
@@ -462,11 +466,18 @@ func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta, persist bool) Ser
 	}
 
 	start := time.Now()
-	allocBytes, logicalBytes, fileCount, truncated, topSubdirs := boundedScanDir(dir)
+	// A-15-4 修复：服务目录与日志目录共享同一时间/inode 预算并合并 truncated 标志。
+	deadline := start.Add(maxDirScanDuration)
+	remainInodes := maxDirScanInodes
+	allocBytes, logicalBytes, fileCount, truncated, topSubdirs := boundedScanDirWithBudget(dir, deadline, &remainInodes)
 	// 同时统计该服务在 logDir 下的日志占用
-	if sg.logDir != "" {
+	if sg.logDir != "" && remainInodes > 0 && time.Now().Before(deadline) {
 		svcLogDir := filepath.Join(sg.logDir, "services", sm.Name)
-		if lAlloc, lLogical, lFiles, _, _ := boundedScanDir(svcLogDir); lAlloc > 0 {
+		lAlloc, lLogical, lFiles, lTrunc, _ := boundedScanDirWithBudget(svcLogDir, deadline, &remainInodes)
+		if lTrunc {
+			truncated = true
+		}
+		if lAlloc > 0 {
 			allocBytes += lAlloc
 			logicalBytes += lLogical
 			fileCount += lFiles
@@ -586,8 +597,13 @@ func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta, persist bool) Ser
 // 1. 严格 st_dev 同文件系统守卫（不跨进外挂大容量影视盘）
 // 2. 不跟随软链接
 // 3. 使用 Blocks*512 真实分配块（免疫 BT 稀疏文件误报）
-// 4. 上限 100,000 文件条目或 3 秒耗时，每 2000 项微让步防 IOPS 抖动
+// 4. 上限 100,000 文件条目或 3 秒耗时，每 256 项检查预算并微让步防 IOPS 抖动
 func boundedScanDir(root string) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage) {
+	remain := maxDirScanInodes
+	return boundedScanDirWithBudget(root, time.Now().Add(maxDirScanDuration), &remain)
+}
+
+func boundedScanDirWithBudget(root string, deadline time.Time, remainInodes *int) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage) {
 	rootInfo, err := os.Lstat(root)
 	if err != nil || !rootInfo.IsDir() {
 		return 0, 0, 0, false, []SubdirUsage{}
@@ -596,9 +612,11 @@ func boundedScanDir(root string) (allocBytes, logicalBytes int64, fileCount int,
 	if st, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
 		rootDev = uint64(st.Dev)
 	}
+	// A-15-3 修复：收集 root 下子挂载点（防同设备 bind mount 被跨入扫描）
+	subMounts := listChildMountPoints(root)
 
-	deadline := time.Now().Add(maxDirScanDuration)
 	subdirSizes := make(map[string]*SubdirUsage)
+	seenHardlinks := make(map[[2]uint64]struct{})
 	inodes := 0
 	errStop := fmt.Errorf("bounded_stop")
 
@@ -607,11 +625,19 @@ func boundedScanDir(root string) (allocBytes, logicalBytes int64, fileCount int,
 			return nil
 		}
 		inodes++
-		if inodes%2000 == 0 {
+		if remainInodes != nil {
+			*remainInodes--
+		}
+		if inodes%256 == 0 {
 			runtime.Gosched()
-			if inodes >= maxDirScanInodes || time.Now().After(deadline) {
+			if (remainInodes != nil && *remainInodes <= 0) || time.Now().After(deadline) {
 				truncated = true
 				return errStop
+			}
+		}
+		if d.IsDir() && path != root {
+			if _, isMount := subMounts[filepath.Clean(path)]; isMount {
+				return filepath.SkipDir
 			}
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -631,9 +657,19 @@ func boundedScanDir(root string) (allocBytes, logicalBytes int64, fileCount int,
 			return nil
 		}
 
+		// A-15-1 修复：稀疏文件按物理块 Blocks*512 计费（不再在 Blocks==0 时回退逻辑大小）。
+		// A-15-2 修复：对 Nlink>1 的硬链接按 (dev, ino) 去重，避免重复计费。
 		var aBytes int64
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
 			aBytes = st.Blocks * 512
+			if st.Nlink > 1 {
+				key := [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+				if _, seen := seenHardlinks[key]; seen {
+					aBytes = 0
+				} else {
+					seenHardlinks[key] = struct{}{}
+				}
+			}
 		} else {
 			aBytes = info.Size()
 		}
@@ -680,6 +716,34 @@ func indexSep(s string) int {
 	return -1
 }
 
+// listChildMountPoints 解析 /proc/self/mountinfo，返回严格位于 root 下的子挂载点路径（A-15-3）。
+func listChildMountPoints(root string) map[string]struct{} {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil
+	}
+	cleanRoot := filepath.Clean(root)
+	prefix := cleanRoot + string(filepath.Separator)
+	out := make(map[string]struct{})
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		mp := strings.NewReplacer(
+			`\040`, " ",
+			`\011`, "\t",
+			`\012`, "\n",
+			`\134`, `\`,
+		).Replace(fields[4])
+		mp = filepath.Clean(mp)
+		if strings.HasPrefix(mp, prefix) {
+			out[mp] = struct{}{}
+		}
+	}
+	return out
+}
+
 func (sg *StorageGuard) cachePath() string {
 	return filepath.Join(sg.baseDir, ".supd", "storage_cache.json")
 }
@@ -690,10 +754,21 @@ func (sg *StorageGuard) loadCacheFromDisk() {
 	}
 	data, err := os.ReadFile(sg.cachePath())
 	if err != nil {
+		if !os.IsNotExist(err) {
+			slog.Warn("read storage cache failed", "path", sg.cachePath(), "error", err)
+		}
 		return
 	}
 	var c persistedStorageCache
 	if err := json.Unmarshal(data, &c); err != nil || c.Services == nil {
+		if err != nil {
+			slog.Warn("parse storage cache failed", "path", sg.cachePath(), "error", err)
+		}
+		return
+	}
+	// A-15-5：兼容旧版无 version 字段（0），拒绝未知新/不兼容缓存版本避免误读结构
+	if c.Version != 0 && c.Version != storageCacheVersion {
+		slog.Warn("storage cache version mismatch, ignoring cache", "path", sg.cachePath(), "got", c.Version, "want", storageCacheVersion)
 		return
 	}
 	for k, v := range c.Services {
@@ -716,16 +791,39 @@ func (sg *StorageGuard) saveCacheToDisk() {
 	sg.mu.Unlock()
 
 	payload, err := json.Marshal(persistedStorageCache{
+		Version:   storageCacheVersion,
 		UpdatedAt: time.Now().Format(time.RFC3339),
 		Services:  cp,
 	})
 	if err != nil {
+		slog.Warn("marshal storage cache failed", "error", err)
 		return
 	}
 	p := sg.cachePath()
-	_ = os.MkdirAll(filepath.Dir(p), 0755)
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		slog.Warn("mkdir storage cache dir failed", "dir", filepath.Dir(p), "error", err)
+		return
+	}
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0644); err == nil {
-		_ = os.Rename(tmp, p)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		slog.Warn("open storage cache tmp failed", "path", tmp, "error", err)
+		return
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		slog.Warn("write storage cache tmp failed", "path", tmp, "error", err)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		slog.Warn("fsync storage cache tmp failed", "path", tmp, "error", err)
+	}
+	if err := f.Close(); err != nil {
+		slog.Warn("close storage cache tmp failed", "path", tmp, "error", err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		slog.Warn("rename storage cache failed", "path", p, "error", err)
 	}
 }

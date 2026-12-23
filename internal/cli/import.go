@@ -22,7 +22,8 @@ var (
 var importCmd = &cobra.Command{
 	Use:   "import <path>",
 	Short: "导入服务或扩展",
-	Long:  "从 .tar.gz 归档文件导入服务或扩展的配置。支持自动识别归档类型或通过 --extension 显式指定。",
+	Long:    "从 .tar.gz 归档文件导入服务或扩展的配置（通过 HTTP API 与运行中的 supd 通信）。支持自动识别归档类型或通过 --extension 显式指定。",
+	Example: "  supd import nginx.tar.gz\n  supd import backup.tar.gz --extension --yes\n  supd import hook.tar.gz --extension --service nginx",
 	Args:  exactArgs(1),
 	RunE:  runImport,
 }
@@ -90,15 +91,16 @@ func runImportExtension(cmd *cobra.Command, client *APIClient, path string) erro
 	if preview.Name == "" {
 		return fmt.Errorf("归档中未找到有效的扩展名称")
 	}
+	// F-07-03 修复：无论是否指定 --yes 均输出版本对比信息，--yes 仅跳过交互确认
+	if importService != "" {
+		infof("即将导入服务级扩展: %s (目标服务: %s)", preview.Name, importService)
+	} else {
+		infof("即将导入扩展: %s", preview.Name)
+	}
+	if preview.ExistsLocal {
+		infof("注意: 本地已存在同名扩展（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", preview.LocalVer, preview.ArchiveVer)
+	}
 	if !importYes {
-		if importService != "" {
-			infof("即将导入服务级扩展: %s (目标服务: %s)", preview.Name, importService)
-		} else {
-			infof("即将导入扩展: %s", preview.Name)
-		}
-		if preview.ExistsLocal {
-			infof("注意: 本地已存在同名扩展（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", preview.LocalVer, preview.ArchiveVer)
-		}
 		if !confirmImportPrompt(cmd) {
 			infof("已取消导入")
 			return nil
@@ -138,11 +140,12 @@ func runImportService(cmd *cobra.Command, client *APIClient, path string) error 
 		return fmt.Errorf("归档中未找到有效的服务名称")
 	}
 
+	// F-07-03 修复：无论是否指定 --yes 均输出版本对比信息，--yes 仅跳过交互确认
+	infof("即将导入服务: %s", svcName)
+	if preview.ExistsLocal && preview.ServiceInfo != nil {
+		infof("注意: 本地已存在同名服务（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", preview.ServiceInfo.LocalVer, preview.ServiceInfo.ArchiveVer)
+	}
 	if !importYes {
-		infof("即将导入服务: %s", svcName)
-		if preview.ExistsLocal && preview.ServiceInfo != nil {
-			infof("注意: 本地已存在同名服务（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", preview.ServiceInfo.LocalVer, preview.ServiceInfo.ArchiveVer)
-		}
 		if !confirmImportPrompt(cmd) {
 			infof("已取消导入")
 			return nil

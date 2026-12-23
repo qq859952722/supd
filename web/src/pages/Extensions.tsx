@@ -2,6 +2,7 @@
 // 全局扩展和服务扩展分开展示，支持多选触发条件创建
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
 import { apiGet, apiPost, apiPut, apiDelete, apiUpload } from '@/lib/api-client'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
@@ -86,7 +87,7 @@ interface CronScheduleItem {
   action: string
 }
 
-interface CreateFormState {
+export interface CreateFormState {
   name: string
   entry: string
   description: string
@@ -114,7 +115,7 @@ interface CreateFormState {
   env_text: string
 }
 
-const initialFormState: CreateFormState = {
+export const initialFormState: CreateFormState = {
   name: '',
   entry: '',
   description: '',
@@ -153,6 +154,74 @@ function getTriggerBadges(ext: ExtensionInfo): string[] {
   }
   if (badges.length === 0) badges.push(ext.trigger_type)
   return badges
+}
+
+// E-03-02 修复：从表单构建 ExtensionMeta 创建 payload；启用生命周期触发器却未定义 action 时 throw 中止 mutation（避免 return 触发 onSuccess 清空表单与双 toast）
+export function buildCreateExtensionPayload(form: CreateFormState): Record<string, unknown> {
+  const triggers: Record<string, unknown> = {}
+
+  if (form.on_demand) {
+    triggers.on_demand = true
+  }
+
+  if (form.on_schedule_enabled) {
+    triggers.on_schedule = form.cron_schedules
+      .filter((c) => c.cron.trim())
+      .map((c) => ({ cron: c.cron.trim(), action: c.action.trim() || undefined }))
+  }
+
+  if (form.service_lifecycle_enabled && form.service_lifecycle_events.length > 0) {
+    const defaultActionId = form.actions.find((a) => a.id.trim())?.id.trim()
+    if (!defaultActionId) {
+      throw new Error('启用服务生命周期触发器前，请至少定义一个 action')
+    }
+    triggers.service_lifecycle = form.service_lifecycle_events.map((event) => ({
+      event,
+      action: defaultActionId,
+    }))
+  }
+
+  if (form.supd_lifecycle_enabled && form.supd_lifecycle_events.length > 0) {
+    const defaultActionId = form.actions.find((a) => a.id.trim())?.id.trim()
+    if (!defaultActionId) {
+      throw new Error('启用 supd 生命周期触发器前，请至少定义一个 action')
+    }
+    triggers.supd_lifecycle = form.supd_lifecycle_events.map((event) => ({
+      event,
+      action: defaultActionId,
+    }))
+  }
+
+  return {
+    name: form.name,
+    version: form.version || undefined,
+    description: form.description || undefined,
+    enabled: form.enabled,
+    runtime: form.runtime || undefined,
+    entry: form.entry,
+    timeout_seconds: form.timeout || undefined,
+    concurrency: form.concurrency || undefined,
+    // §2.2.13: run_as（User 模式）与 run_as_uid（UID 模式）互斥，由 identityMode 决定
+    ...(form.identityMode === 'uid'
+      ? (() => {
+          const groupsNums = form.run_as_groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
+          return {
+            run_as_uid: parseInt(form.run_as_uid, 10) || undefined,
+            run_as_gid: parseInt(form.run_as_gid, 10) || undefined,
+            run_as_groups: groupsNums.length ? groupsNums : undefined,
+          }
+        })()
+      : { run_as: form.run_as || undefined }),
+    ui: { button_style: 'default', icon: form.icon },
+    actions: form.actions.map((a) => ({
+      id: a.id,
+      // F-01-003 修复：label 必填，直接发送值（后端校验非空）；已移除废弃的 args 字段（E-03-001 / F-01-001）
+      label: a.label,
+      button_style: a.button_style,
+      operations: a.operations,
+    })),
+    triggers,
+  }
 }
 
 export default function ExtensionsPage() {
@@ -207,67 +276,7 @@ export default function ExtensionsPage() {
 
   const createMutation = useMutation({
     mutationFn: async () => {
-      // 构建 ExtensionMeta payload
-      const triggers: Record<string, unknown> = {}
-
-      if (createForm.on_demand) {
-        triggers.on_demand = true
-      }
-
-      if (createForm.on_schedule_enabled) {
-        triggers.on_schedule = createForm.cron_schedules
-          .filter((c) => c.cron.trim())
-          .map((c) => ({ cron: c.cron.trim(), action: c.action.trim() || undefined }))
-      }
-
-      if (createForm.service_lifecycle_enabled && createForm.service_lifecycle_events.length > 0) {
-        // F-01-004 修复：action 字段必须引用已定义的 action，默认使用第一个 action 的 id
-        const defaultActionId = createForm.actions[0]?.id || 'run'
-        triggers.service_lifecycle = createForm.service_lifecycle_events.map((event) => ({
-          event,
-          action: defaultActionId,
-        }))
-      }
-
-      if (createForm.supd_lifecycle_enabled && createForm.supd_lifecycle_events.length > 0) {
-        // F-01-004 修复：action 字段必须引用已定义的 action，默认使用第一个 action 的 id
-        const defaultActionId = createForm.actions[0]?.id || 'run'
-        triggers.supd_lifecycle = createForm.supd_lifecycle_events.map((event) => ({
-          event,
-          action: defaultActionId,
-        }))
-      }
-
-      const payload: Record<string, unknown> = {
-        name: createForm.name,
-        version: createForm.version || undefined,
-        description: createForm.description || undefined,
-        enabled: createForm.enabled,
-        runtime: createForm.runtime || undefined,
-        entry: createForm.entry,
-        timeout_seconds: createForm.timeout || undefined,
-        concurrency: createForm.concurrency || undefined,
-        // §2.2.13: run_as（User 模式）与 run_as_uid（UID 模式）互斥，由 identityMode 决定
-        ...(createForm.identityMode === 'uid'
-          ? (() => {
-              const groupsNums = createForm.run_as_groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
-              return {
-                run_as_uid: parseInt(createForm.run_as_uid, 10) || undefined,
-                run_as_gid: parseInt(createForm.run_as_gid, 10) || undefined,
-                run_as_groups: groupsNums.length ? groupsNums : undefined,
-              }
-            })()
-          : { run_as: createForm.run_as || undefined }),
-        ui: { button_style: 'default', icon: createForm.icon },
-        actions: createForm.actions.map((a) => ({
-          id: a.id,
-          // F-01-003 修复：label 必填，直接发送值（后端校验非空）；已移除废弃的 args 字段（E-03-001 / F-01-001）
-          label: a.label,
-          button_style: a.button_style,
-          operations: a.operations,
-        })),
-        triggers,
-      }
+      const payload = buildCreateExtensionPayload(createForm)
       // F-01-001 修复：服务级扩展必须发送到 /api/services/{service}/extensions，全局扩展发往 /api/extensions
       const createUrl = createForm.service
         ? `/api/services/${encodeURIComponent(createForm.service)}/extensions`
@@ -579,7 +588,12 @@ export default function ExtensionsPage() {
                   <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
                     {/* R-06：config_errors 时禁用所有运行按钮 */}
                     {ext.actions && ext.actions.length > 0 ? (
-                      ext.actions.map((act) => (
+                      [...ext.actions]
+                        .sort((a, b) => {
+                          const order: Record<string, number> = { primary: 0, default: 1, danger: 2 }
+                          return (order[a.button_style ?? 'default'] ?? 1) - (order[b.button_style ?? 'default'] ?? 1)
+                        })
+                        .map((act) => (
                         <Button
                           key={act.id}
                           variant={act.button_style === 'primary' ? 'primary' : act.button_style === 'danger' ? 'danger' : 'default'}
@@ -592,17 +606,7 @@ export default function ExtensionsPage() {
                           {act.label || act.id}
                         </Button>
                       ))
-                    ) : (
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        onClick={() => runExtensionWithLog(ext.name, undefined, ext.service)}
-                        disabled={!ext.enabled || !!(ext.config_errors && ext.config_errors.length)}
-                      >
-                        <Play className="h-3.5 w-3.5" />
-                        {t.extension.run}
-                      </Button>
-                    )}
+                    ) : null}
                     <Button
                       variant="default"
                       size="sm"
@@ -718,14 +722,14 @@ export default function ExtensionsPage() {
                     <button
                       type="button"
                       onClick={() => setCreateForm((f) => ({ ...f, identityMode: 'user' }))}
-                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${createForm.identityMode === 'user' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${createForm.identityMode === 'user' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
                     >
                       按用户名（run_as）
                     </button>
                     <button
                       type="button"
                       onClick={() => setCreateForm((f) => ({ ...f, identityMode: 'uid' }))}
-                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${createForm.identityMode === 'uid' ? 'bg-[var(--color-brand-primary)] text-white border-[var(--color-brand-primary)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
+                      className={`px-2.5 py-1 text-xs rounded border transition-colors ${createForm.identityMode === 'uid' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
                     >
                       按 UID（run_as_uid）
                     </button>
@@ -878,15 +882,23 @@ export default function ExtensionsPage() {
                           <Input
                             value={item.cron}
                             onChange={(e) => updateCronSchedule(idx, 'cron', e.target.value)}
-                            placeholder="cron 表达式，如 0 */5 * * * *"
+                            placeholder="cron 表达式（5 段），如 */5 * * * *"
                             className="flex-1"
                           />
-                          <Input
+                          <select
                             value={item.action}
                             onChange={(e) => updateCronSchedule(idx, 'action', e.target.value)}
-                            placeholder="action id（可选）"
-                            className="flex-1"
-                          />
+                            className="flex-1 rounded-md border border-[var(--color-border-primary)] bg-[var(--color-bg-primary)] px-2.5 py-1.5 text-sm text-[var(--color-text-primary)]"
+                          >
+                            <option value="">不指定 action（可选）</option>
+                            {createForm.actions
+                              .filter((a) => a.id.trim())
+                              .map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.label ? `${a.label} (${a.id})` : a.id}
+                                </option>
+                              ))}
+                          </select>
                           <Button variant="danger" size="sm" onClick={() => removeCronSchedule(idx)}>
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>
@@ -1154,7 +1166,7 @@ export default function ExtensionsPage() {
                   className="mt-1 block w-full text-sm text-[var(--color-text-secondary)]
                     file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0
                     file:text-sm file:font-medium file:bg-[var(--color-brand-primary)]
-                    file:text-white hover:file:bg-[var(--color-brand-primary-hover)]
+                    file:text-[var(--color-btn-primary-text)] hover:file:bg-[var(--color-brand-primary-hover)]
                     cursor-pointer"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">
@@ -1275,26 +1287,10 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
     : runs[0] ?? null
   const currentRunId = selectedRun?.run_id ?? null
 
-  const { data: logsData, isLoading: loadingLogs } = useQuery({
-    queryKey: ['ext-run-logs', currentRunId],
-    queryFn: async () => {
-      const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
-        `/api/extensions/runs/${encodeURIComponent(currentRunId!)}/logs`,
-        { since_pos: 0 },
-        true,
-      )
-      return resp
-    },
-    enabled: !!currentRunId,
-    refetchInterval: (query) => {
-      if (query.state.data?.has_more) return 1000
-      // 选中 run 还在运行中时持续轮询
-      if (selectedRun && (selectedRun.state === 'running' || selectedRun.state === 'pending')) {
-        return 1500
-      }
-      return false
-    },
-  })
+  const { data: logsData, isLoading: loadingLogs } = useExtensionRunLog(
+    currentRunId,
+    !!(selectedRun && (selectedRun.state === 'running' || selectedRun.state === 'pending')),
+  )
 
   useEscapeKey(true, onClose)
 

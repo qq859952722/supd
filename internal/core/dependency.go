@@ -36,14 +36,30 @@ func (c *DependencyCoordinator) Enable() {
 	c.mu.Unlock()
 }
 
+// UpdateGraph 并发安全更新依赖图（G-05-1：热重载后新依赖立即生效）。
+func (c *DependencyCoordinator) UpdateGraph(g *DependencyGraph) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.graph = g
+	c.mu.Unlock()
+}
+
 // OnServiceDependable 上游服务进入可依赖终态时的回调入口。
 // 遍历该服务的所有直接下游依赖者，逐个尝试恢复拉起。
 // 由 supervisor / readiness 检查通过路径在 up/ready 终态触发。
 func (c *DependencyCoordinator) OnServiceDependable(ctx context.Context, serviceName string) {
-	if c == nil || c.graph == nil || c.canStart == nil || c.start == nil {
+	if c == nil || c.canStart == nil || c.start == nil {
 		return
 	}
-	for _, name := range c.graph.GetDependents(serviceName) {
+	c.mu.Lock()
+	g := c.graph
+	c.mu.Unlock()
+	if g == nil {
+		return
+	}
+	for _, name := range g.GetDependents(serviceName) {
 		c.tryStart(ctx, name)
 	}
 }

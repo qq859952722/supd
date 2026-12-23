@@ -10,7 +10,8 @@ import (
 var runtimesCmd = &cobra.Command{
 	Use:   "runtimes",
 	Short: "运行时管理",
-	Long:  "管理运行时（如 bun、deno）：列出、安装、移除。",
+	Long:    "管理运行时（如 bun、deno，通过 HTTP API 与运行中的 supd 通信）：列出、安装、移除。",
+	Example: "  supd runtimes list\n  supd runtimes install bun /usr/local/bin/bun\n  supd runtimes remove bun",
 }
 
 var runtimesListCmd = &cobra.Command{

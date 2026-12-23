@@ -12,6 +12,7 @@ import { EditorTabs } from '@/components/editor/EditorTabs'
 import { useEditorStore } from '@/stores/editor'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
+import { Skeleton } from '@/components/ui/Skeleton'
 import { t } from '@/lib/i18n'
 import { Plus, Trash2, RefreshCw, AlertTriangle, Upload } from 'lucide-react'
 import { getErrorMessage } from '@/lib/error-utils'
@@ -116,8 +117,10 @@ export default function FilesPage() {
   // E-02 修复：silent=true 避免与 onError 重复 toast，提取后端错误消息
   const deleteMutation = useMutation({
     mutationFn: (path: string) => apiDelete('/api/files?path=' + encodeURIComponent(path), true),
-    onSuccess: () => {
+    onSuccess: (_data, path) => {
       queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+      // E-03-05 修复：同步关闭对应已打开标签，防止保存复活已删文件
+      useEditorStore.getState().closeTabsByPathPrefix(path)
       setConfirmingDelete(null)
       toast.success('删除成功')
     },
@@ -132,8 +135,10 @@ export default function FilesPage() {
   const renameMutation = useMutation({
     mutationFn: ({ oldPath, newPath }: { oldPath: string; newPath: string }) =>
       apiPost('/api/files/move?path=' + encodeURIComponent(oldPath), { destination: newPath }, true),
-    onSuccess: () => {
+    onSuccess: (_data, vars) => {
       queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+      // E-03-05 修复：同步重命名已打开标签路径
+      useEditorStore.getState().renameTabsByPathPrefix(vars.oldPath, vars.newPath)
       setRenameNode(null)
       setRenameName('')
       toast.success('重命名成功')
@@ -274,7 +279,13 @@ export default function FilesPage() {
               </button>
             </div>
           ) : isLoading ? (
-            <div className="text-xs text-[var(--color-text-tertiary)]">{t.common.loading}</div>
+            <div className="space-y-2 py-2">
+              <Skeleton className="h-5 w-3/4" />
+              <Skeleton className="h-5 w-full" />
+              <Skeleton className="h-5 w-5/6" />
+              <Skeleton className="h-5 w-2/3" />
+              <Skeleton className="h-5 w-4/5" />
+            </div>
           ) : treeData && treeData.length > 0 ? (
             <FileTree
               nodes={treeData}

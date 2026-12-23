@@ -42,4 +42,31 @@ describe('useEditorStore (L-02-1: 8-tab limit)', () => {
     expect(useEditorStore.getState().tabs.some((t) => t.id === 'file-9')).toBe(false)
     expect(toast.warning).toHaveBeenCalledTimes(1)
   })
+
+  it('tracks loaded state and populates content without marking dirty (E-04-03)', () => {
+    const store = useEditorStore.getState()
+    store.openTab({
+      id: 'svc/a.yaml',
+      name: 'a.yaml',
+      path: 'services/svc/a.yaml',
+      content: '',
+      loaded: false,
+    })
+    let tab = useEditorStore.getState().tabs[0]
+    expect(tab.loaded).toBe(false)
+    expect(tab.isDirty).toBe(false)
+
+    store.setTabLoadedContent('svc/a.yaml', 'name: svc\n')
+    tab = useEditorStore.getState().tabs[0]
+    expect(tab.loaded).toBe(true)
+    expect(tab.content).toBe('name: svc\n')
+    expect(tab.isDirty).toBe(false)
+
+    // 如果用户已修改（dirty），延迟到达的加载结果不得覆盖用户编辑
+    store.updateTabContent('svc/a.yaml', 'name: edited\n')
+    store.setTabLoadedContent('svc/a.yaml', 'name: stale\n')
+    tab = useEditorStore.getState().tabs[0]
+    expect(tab.content).toBe('name: edited\n')
+    expect(tab.isDirty).toBe(true)
+  })
 })

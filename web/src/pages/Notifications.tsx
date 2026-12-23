@@ -18,6 +18,7 @@ import {
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
 import { Select } from '@/components/ui/Select'
+import { Skeleton } from '@/components/ui/Skeleton'
 import { toast } from '@/components/ui/Toast'
 import { getErrorMessage } from '@/lib/error-utils'
 import { t } from '@/lib/i18n'
@@ -303,9 +304,11 @@ export default function NotificationsPage() {
       {/* 混排列表 + 页内详情 */}
       <div className="rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)]">
         {listLoading ? (
-          <div className="flex items-center justify-center gap-2 py-10 text-sm text-[var(--color-text-secondary)]">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            {t.common.loading}
+          <div className="space-y-2 p-4">
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
           </div>
         ) : listError ? (
           <div className="flex flex-col items-center py-10 text-sm text-[var(--color-text-error)]">

@@ -678,6 +678,22 @@ func (b *Bootstrap) checkReadiness(
 			if err := proc.KillProcessGroup(); err != nil {
 				slog.Warn("KillProcessGroup failed after readiness timeout", "service", name, "error", err)
 			}
+			// C-04-1 修复：显式注销 ProcessManager、清理 PID 文件并关闭 logger，防止残留已注册失败进程。
+			if b.result != nil && b.result.ProcessMgr != nil {
+				b.result.ProcessMgr.Unregister(name)
+			}
+			b.loggersMu.Lock()
+			var staleLogger *logging.ServiceLogger
+			if b.result != nil && b.result.Loggers != nil {
+				staleLogger = b.result.Loggers[name]
+				delete(b.result.Loggers, name)
+			}
+			b.loggersMu.Unlock()
+			if staleLogger != nil {
+				if cerr := staleLogger.Close(); cerr != nil {
+					slog.Warn("close service logger after readiness timeout failed", "service", name, "error", cerr)
+				}
+			}
 			return fmt.Errorf("readiness check timeout for service %s", name)
 		case <-ctx.Done():
 			return ctx.Err()
@@ -863,7 +879,9 @@ func (b *Bootstrap) writeServiceLog(name string, level, message string) {
 		return
 	}
 	logger.WriteLine(level, message)
-	logger.Close()
+	if cerr := logger.Close(); cerr != nil {
+		slog.Warn("close temp service logger failed", "service", name, "error", cerr)
+	}
 }
 
 // superviseService 监督单个服务的进程，处理退出后的自动重启

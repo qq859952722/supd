@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/supdorg/supd/internal/core"
 	"github.com/supdorg/supd/internal/extension"
 	"github.com/supdorg/supd/internal/guard"
+	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/notification"
 	"github.com/supdorg/supd/internal/store"
 	"github.com/supdorg/supd/internal/system"
@@ -166,6 +168,35 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	// REQ-2.9.7: 事件环形缓冲200条（在Bootstrap之前创建，以便注入EventPublisher）
 	eventRing := api.NewEventRingBuffer(api.DefaultEventRingCapacity)
+	// P-03-01 修复：events.log 落盘（HD-10 格式 {time,type,payload}），打开失败仅告警降级内存环
+	if evWriter, err := logging.NewRotatingLogWriter(filepath.Join(logDir, "events.log"), cfg.Settings.LogMaxSizeMB, cfg.Settings.LogMaxFiles); err == nil {
+		eventRing.SetEventLogger(evWriter)
+		defer func() {
+			if cerr := evWriter.Close(); cerr != nil {
+				slog.Warn("关闭 events.log 失败", "error", cerr)
+			}
+		}()
+	} else {
+		slog.Warn("初始化 events.log 失败，降级为仅内存缓冲", "error", err)
+	}
+	// R-02-001 修复：启动期清理残留虚拟系统 staging 目录
+	if sysEntries, rerr := os.ReadDir(filepath.Join(dir, "systems")); rerr == nil {
+		for _, e := range sysEntries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), ".staging-") {
+				p := filepath.Join(dir, "systems", e.Name())
+				slog.Warn("清理残留虚拟系统导入 staging 目录", "path", p)
+				_ = os.RemoveAll(p)
+			}
+		}
+	}
+	// R-02-002 修复：启动期扫描历史遗留服务 data 备份目录并告警
+	if svcEntries, rerr := os.ReadDir(filepath.Join(dir, "services")); rerr == nil {
+		for _, e := range svcEntries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), ".data-preserve-") {
+				slog.Warn("发现遗留服务 data 备份目录，请人工确认恢复", "path", filepath.Join(dir, "services", e.Name()))
+			}
+		}
+	}
 
 	// REQ-D-004: 在 Bootstrap 之前创建 Executor/Dispatcher/LifecycleTriggers
 	// 以便在服务启动时触发 service_lifecycle 扩展
@@ -323,6 +354,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	// 提升 RLIMIT_NOFILE 软限制以适配多进程虚拟系统服务，并注册归档解压子进程 PID 追踪
 	core.BumpNoFileLimit()
+	archive.StartManagedCmd = core.StartManagedCmd
 	archive.TrackChildPID = func(pid int) func() {
 		core.RegisterManagedPID(pid)
 		return func() { core.UnregisterManagedPID(pid) }
@@ -383,6 +415,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	orphanGuard := guard.NewOrphanGuard(dir, cfg.Settings.OrphanGuard, snapEngine, guard.OrphanGuardHooks{
 		NoPID1:      runNoPID1,
 		GetServices: getGuardServices,
+		IsExtensionRunning: func(extName, svcName string) bool {
+			cm := dispatcher.GetConcurrencyManager()
+			return cm != nil && cm.IsExtensionRunning(svcName, extName)
+		},
 		OnNotify: func(level, content string) {
 			notifyRouter.TryEnqueue(notification.PendingNotification{
 				Level:      notification.NotifyLevel(level),
@@ -640,11 +676,14 @@ shutdown:
 		slog.Error("优雅退出出错", "error", err)
 	}
 
-	// 排空 writer 队列并关闭存储，纳入 shutdown_grace_seconds 剩余预算。
+	// 排空 writer 队列并关闭存储，纳入 shutdown_grace_seconds 剩余预算（A-13-2 修复）。
 	if dbStore != nil {
 		closeBudget := 10 * time.Second
 		if deadline, ok := graceCtx.Deadline(); ok {
-			if rem := time.Until(deadline); rem < closeBudget && rem > 0 {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				closeBudget = 500 * time.Millisecond
+			} else if rem < closeBudget {
 				closeBudget = rem
 			}
 		}

@@ -37,12 +37,48 @@ interface TabContextMenuState {
 }
 
 export function EditorTabs() {
-  const { tabs, activeTabId, closeTab, closeOtherTabs, closeAllTabs, closeTabsToRight, setActiveTab, updateTabContent, markTabSaved } = useEditorStore()
+  const { tabs, activeTabId, closeTab, closeOtherTabs, closeAllTabs, closeTabsToRight, setActiveTab, updateTabContent, setTabLoadedContent, markTabSaved } = useEditorStore()
   const queryClient = useQueryClient()
   const [showVersions, setShowVersions] = useState(false)
   const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(null)
+  const [loadingTabId, setLoadingTabId] = useState<string | null>(null)
+  const [loadErrors, setLoadErrors] = useState<Record<string, string>>({})
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
+  const isActiveTabLoaded = activeTab ? activeTab.loaded !== false : false
+  const activeTabLoadError = activeTab ? loadErrors[activeTab.id] : undefined
+
+  // E-04-03 修复：刷新后从 localStorage 恢复的标签初始 loaded=false，激活时自动从后端重拉磁盘内容，防止误存空串清空文件
+  useEffect(() => {
+    if (!activeTab || activeTab.loaded !== false) return
+    let cancelled = false
+    const tabId = activeTab.id
+    const tabPath = activeTab.path
+    setLoadingTabId(tabId)
+    apiGet<{ path: string; content: string }>('/api/files', { path: tabPath }, true)
+      .then((res) => {
+        if (cancelled) return
+        setTabLoadedContent(tabId, res.content)
+        setLoadErrors((prev) => {
+          if (!(tabId in prev)) return prev
+          const next = { ...prev }
+          delete next[tabId]
+          return next
+        })
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        setLoadErrors((prev) => ({ ...prev, [tabId]: getErrorMessage(err, `加载文件失败：${tabPath}`) }))
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingTabId((prev) => (prev === tabId ? null : prev))
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeTab?.id, activeTab?.path, activeTab?.loaded, setTabLoadedContent])
 
   // REQ-2.3.1: 当前激活标签的版本历史
   const { data: versions } = useQuery({
@@ -56,6 +92,11 @@ export function EditorTabs() {
     async (tabId: string, content: string) => {
       const tab = useEditorStore.getState().tabs.find((item) => item.id === tabId)
       if (!tab) return
+      // E-04-03 防护：尚未从后端加载完成时禁止保存，避免空串覆盖真实文件
+      if (tab.loaded === false) {
+        toast.warning(`文件尚未加载完成，已阻止保存：${tab.name}`)
+        return
+      }
       // 先同步本地内容（保证 UI 即时反馈）
       updateTabContent(tabId, content)
       try {
@@ -247,7 +288,7 @@ export function EditorTabs() {
           <>
             <button
               onClick={() => validateMutation.mutate({ path: activeTab.path, content: activeTab.content })}
-              disabled={validateMutation.isPending}
+              disabled={validateMutation.isPending || !isActiveTabLoaded}
               className="flex shrink-0 items-center gap-1 border-l border-[var(--color-border-primary)] px-3 py-1.5 text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)] transition-colors disabled:opacity-50"
               title="校验当前文件语法"
             >
@@ -286,12 +327,52 @@ export function EditorTabs() {
       {/* 编辑器区域 */}
       {activeTab && (
         <div className="flex-1 overflow-hidden">
-          <MonacoEditor
-            value={activeTab.content}
-            onChange={(value) => updateTabContent(activeTab.id, value)}
-            onSave={(value) => handleSave(activeTab.id, value)}
-            filename={activeTab.path}
-          />
+          {!isActiveTabLoaded ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-[var(--color-text-tertiary)]">
+              {activeTabLoadError ? (
+                <>
+                  <p className="text-[var(--color-text-error)]">{activeTabLoadError}</p>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => {
+                      setLoadErrors((prev) => {
+                        const next = { ...prev }
+                        delete next[activeTab.id]
+                        return next
+                      })
+                      setLoadingTabId(activeTab.id)
+                      apiGet<{ path: string; content: string }>('/api/files', { path: activeTab.path }, true)
+                        .then((res) => setTabLoadedContent(activeTab.id, res.content))
+                        .catch((err: unknown) => {
+                          setLoadErrors((prev) => ({
+                            ...prev,
+                            [activeTab.id]: getErrorMessage(err, `加载文件失败：${activeTab.path}`),
+                          }))
+                        })
+                        .finally(() => {
+                          setLoadingTabId((prev) => (prev === activeTab.id ? null : prev))
+                        })
+                    }}
+                  >
+                    重试加载
+                  </Button>
+                </>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>{loadingTabId === activeTab.id ? `正在加载 ${activeTab.name}...` : '等待加载...'}</span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <MonacoEditor
+              value={activeTab.content}
+              onChange={(value) => updateTabContent(activeTab.id, value)}
+              onSave={(value) => handleSave(activeTab.id, value)}
+              filename={activeTab.path}
+            />
+          )}
         </div>
       )}
 
@@ -327,9 +408,14 @@ export function EditorTabs() {
                   <Button
                     variant="default"
                     size="sm"
-                    onClick={() =>
-                      rollbackMutation.mutate({ path: activeTab.path, version: v.version })
-                    }
+                    onClick={() => {
+                      const msg = activeTab.isDirty
+                        ? `当前文件有未保存的修改，确认回滚到版本 ${v.version} 并覆盖当前内容？`
+                        : `确认将 ${activeTab.name} 回滚到版本 ${v.version}？`
+                      if (window.confirm(msg)) {
+                        rollbackMutation.mutate({ path: activeTab.path, version: v.version })
+                      }
+                    }}
                     disabled={rollbackMutation.isPending}
                   >
                     <RotateCcw className="h-3 w-3" />

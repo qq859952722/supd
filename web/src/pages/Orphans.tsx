@@ -7,8 +7,9 @@ import { Card, CardContent } from '@/components/ui/Card'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
+import { SkeletonTable } from '@/components/ui/Skeleton'
 import { getErrorMessage } from '@/lib/error-utils'
-import type { OrphanOverviewResponse, OrphanProcessTree } from '@/types/guard'
+import type { OrphanOverviewResponse, OrphanProcessTree, StorageOverviewResponse } from '@/types/guard'
 import {
   ShieldAlert,
   ShieldCheck,
@@ -96,9 +97,13 @@ export default function OrphansPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
-  const initialTab = searchParams.get('tab') === 'audit' ? 'audit' : 'orphans'
+  const initialTab = searchParams.get('tab') === 'audit'
+    ? 'audit'
+    : searchParams.get('tab') === 'storage'
+      ? 'storage'
+      : 'orphans'
   const systemFilter = searchParams.get('system') || ''
-  const [activeTab, setActiveTab] = useState<'orphans' | 'audit'>(initialTab)
+  const [activeTab, setActiveTab] = useState<'orphans' | 'storage' | 'audit'>(initialTab)
   const [riskFilter, setRiskFilter] = useState<'all' | 'residual_stopped' | 'escaped_running' | 'unattributed' | 'ignored'>('all')
   const [expandedPids, setExpandedPids] = useState<Record<number, boolean>>({})
   const [confirmKill, setConfirmKill] = useState<{
@@ -112,6 +117,23 @@ export default function OrphansPage() {
     queryKey: ['system-orphans'],
     queryFn: () => apiGet<OrphanOverviewResponse>('/api/system/orphans', undefined, true),
     refetchInterval: 5_000,
+  })
+
+  // E-10-01 修复：同页接入存储水位、服务目录物理块占用、Top3 子目录、配额与即时刷新
+  const { data: storageData, isFetching: storageFetching } = useQuery({
+    queryKey: ['system-storage'],
+    queryFn: () => apiGet<StorageOverviewResponse>('/api/system/storage', undefined, true),
+    refetchInterval: activeTab === 'storage' ? 15_000 : false,
+  })
+
+  const refreshStorageMutation = useMutation({
+    mutationFn: (service?: string) =>
+      apiPost('/api/system/storage/refresh', service ? { service } : {}, true),
+    onSuccess: () => {
+      toast.success('存储占用刷新已完成')
+      queryClient.invalidateQueries({ queryKey: ['system-storage'] })
+    },
+    onError: (err: unknown) => toast.error(getErrorMessage(err, '刷新存储占用失败')),
   })
 
   const forceScanMutation = useMutation({
@@ -450,6 +472,7 @@ export default function OrphansPage() {
         <div className="flex items-center gap-1">
           {[
             { id: 'orphans' as const, label: '活跃孤儿进程', count: activeUnignored, icon: ShieldAlert },
+            { id: 'storage' as const, label: '存储与防爆盘', count: (storageData?.services ?? []).filter((s) => s.quota_exceeded).length, icon: HardDrive },
             { id: 'audit' as const, label: '治理审计记录', count: auditLog.length, icon: History },
           ].map((tab) => {
             const Icon = tab.icon
@@ -508,7 +531,7 @@ export default function OrphansPage() {
         <Card>
           <CardContent className="p-0">
             {orphanLoading ? (
-              <div className="py-12 text-center text-sm text-[var(--color-text-tertiary)]">加载中...</div>
+              <div className="p-4"><SkeletonTable rows={5} cols={6} /></div>
             ) : orphanError && !orphanData ? (
               <div className="flex flex-col items-center justify-center py-14 text-center">
                 <AlertTriangle className="h-10 w-10 text-[var(--color-text-error)] opacity-80" />
@@ -564,6 +587,7 @@ export default function OrphansPage() {
                             </div>
                             <div className="text-[11px] text-[var(--color-text-tertiary)]">
                               {o.user || `uid:${o.uid}`} · FD:{o.fd_count}
+                              {o.attribution_source && <span className="ml-1.5 rounded bg-[var(--color-surface-tertiary)] px-1 py-0.5">{o.attribution_source}</span>}
                             </div>
                           </TableCell>
                           <TableCell>
@@ -765,6 +789,86 @@ export default function OrphansPage() {
       )}
 
       {/* Tab 2: 治理审计记录 */}
+      {activeTab === 'storage' && (
+        <Card>
+          <CardContent className="pt-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm text-[var(--color-text-secondary)]">
+                {storageData?.partition ? (
+                  <>
+                    分区 <span className="font-mono text-[var(--color-text-primary)]">{storageData.partition.path}</span>：
+                    已用 {formatMB(storageData.partition.used_mb)} / {formatMB(storageData.partition.total_mb)}
+                    （{storageData.partition.used_percent.toFixed(1)}% · 告警 {storageData.partition.warn_percent}% / 严重 {storageData.partition.critical_percent}%）
+                    <Badge
+                      variant={storageData.partition.level === 'critical' ? 'danger' : storageData.partition.level === 'warning' ? 'warning' : 'success'}
+                      className="ml-2"
+                    >
+                      {storageData.partition.level === 'critical' ? '严重' : storageData.partition.level === 'warning' ? '告警' : '正常'}
+                    </Badge>
+                  </>
+                ) : (
+                  '正在加载分区存储水位…'
+                )}
+              </div>
+              <Button
+                size="sm"
+                variant="default"
+                disabled={refreshStorageMutation.isPending || storageFetching}
+                onClick={() => refreshStorageMutation.mutate(undefined)}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 mr-1 ${refreshStorageMutation.isPending || storageFetching ? 'animate-spin' : ''}`} />
+                全量刷新
+              </Button>
+            </div>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>服务</TableHead>
+                  <TableHead>物理块占用</TableHead>
+                  <TableHead>配额</TableHead>
+                  <TableHead>Top 3 子目录</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {(storageData?.services ?? []).length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={5} className="text-center text-sm text-[var(--color-text-tertiary)] py-6">
+                      暂无服务存储数据
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  (storageData?.services ?? []).map((svc) => (
+                    <TableRow key={svc.service_name}>
+                      <TableCell className="font-medium">
+                        {svc.service_name}
+                        {svc.quota_exceeded && <Badge variant="danger" className="ml-2">超配额</Badge>}
+                        {svc.never_scanned && <Badge variant="default" className="ml-2">待扫描</Badge>}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{formatMB(svc.allocated_mb)}{svc.truncated ? ' (截断)' : ''}</TableCell>
+                      <TableCell className="font-mono text-xs">{svc.quota_mb > 0 ? `${svc.quota_mb} MB` : '不限'}</TableCell>
+                      <TableCell className="text-xs text-[var(--color-text-secondary)]">
+                        {(svc.top_subdirs ?? []).slice(0, 3).map((d) => `${d.name} (${formatMB(d.size_mb)})`).join(' · ') || '-'}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="sm"
+                          variant="default"
+                          disabled={refreshStorageMutation.isPending}
+                          onClick={() => refreshStorageMutation.mutate(svc.service_name)}
+                        >
+                          刷新
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
+
       {activeTab === 'audit' && (
         <Card>
           <CardContent className="p-0">

@@ -330,7 +330,7 @@ export interface RunOperationResult {
 
 /** 操作中心（§十二.5.3）：卡片 / 详情 / 触发 / 执行历史。 */
 export async function getOperations(): Promise<OperationCard[]> {
-  return apiGet<OperationCard[]>('/api/operations')
+  return apiGet<OperationCard[]>('/api/operations', undefined, true)
 }
 
 export async function runOperation(
@@ -351,11 +351,11 @@ export async function runOperation(
  * 参数为服务端 limit/offset（1 起始不等价——直接透传）。
  */
 export async function getOperationExecutions(limit?: number, offset?: number): Promise<ExecutionDetail[]> {
-  return apiGet<ExecutionDetail[]>('/api/operation-executions', { limit, offset })
+  return apiGet<ExecutionDetail[]>('/api/operation-executions', { limit, offset }, true)
 }
 
 export async function getOperationExecution(id: string): Promise<ExecutionDetail> {
-  return apiGet<ExecutionDetail>(`/api/operation-executions/${encodeURIComponent(id)}`)
+  return apiGet<ExecutionDetail>(`/api/operation-executions/${encodeURIComponent(id)}`, undefined, true)
 }
 
 /** 删除单条执行记录（run 级联；关联通知 Topic 不受影响）。 */
@@ -388,7 +388,7 @@ export interface TopicItem {
 }
 
 /** 通知主题详情（含计数）。 */
-export interface TopicDetail extends Omit<TopicItem, 'last_source_type'> {
+export interface TopicDetail extends Omit<TopicItem, 'last_source_type' | 'last_activity_at'> {
   notification_count: number
   unread_count: number
   last_created_at: number | null
@@ -445,12 +445,12 @@ export async function getNotificationTopics(filter: NotificationTopicFilter = {}
     level: filter.level,
     source_type: filter.source_type,
     service_name: filter.service_name,
-  })
+  }, true)
 }
 
 /** sinceSeq 为已返回的最大 seq；服务端返回 seq > sinceSeq 的通知（seq 参数）。 */
 export async function getNotificationTopic(id: string, sinceSeq?: number, limit?: number): Promise<TopicDetailResponse> {
-  return apiGet<TopicDetailResponse>(`/api/notifications/topics/${encodeURIComponent(id)}`, { seq: sinceSeq, limit })
+  return apiGet<TopicDetailResponse>(`/api/notifications/topics/${encodeURIComponent(id)}`, { seq: sinceSeq, limit }, true)
 }
 
 export async function markTopicRead(id: string): Promise<{ read_seq: number }> {

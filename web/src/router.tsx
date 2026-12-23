@@ -1,4 +1,4 @@
-// REQ-U-002: 路由配置（8个Tab + 详情页）
+// REQ-U-002: 路由配置（10个Tab + 详情页，DEV-010 / I-04-001）
 // react-router v7 路由定义
 
 import { createBrowserRouter } from 'react-router'

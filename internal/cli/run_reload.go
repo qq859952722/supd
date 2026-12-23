@@ -273,6 +273,10 @@ func applyReload(
 			}
 			stopCfgs[name] = scfg
 		}
+		// G-05-1 修复：同步更新 DependencyCoordinator 的依赖图，使热重载新增依赖立即参与自动恢复
+		if svcOperator != nil && svcOperator.DependencyCoordinator != nil {
+			svcOperator.DependencyCoordinator.UpdateGraph(dg)
+		}
 		// EX-2 修复：若已注入 SharedMu，ShutdownCoordinator 共享同一 stateMachines map 指针，
 		// 无需用静态快照覆盖（避免此后新增服务对关机不可见）。
 		if svcOperator != nil && svcOperator.SharedMu != nil {

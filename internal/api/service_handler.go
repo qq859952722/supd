@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.yaml.in/yaml/v4"
@@ -398,9 +397,14 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 采集运行中服务的 CPU/内存/端口
+	// 采集运行中服务的 CPU/内存/端口（G-06-2：优先复用 snapEngine，与列表接口一致）
 	if info.PID > 0 {
-		if res, err := collectProcessResources(info.PID); err == nil {
+		if s.snapEngine != nil {
+			snap := s.snapEngine.Snapshot(false)
+			agg := s.snapEngine.CollectServiceResources(snap, info.PID, info.PID, 0)
+			detail.CPUPercent = agg.CPUPercent
+			detail.MemoryMB = agg.MemoryMB
+		} else if res, err := collectProcessResources(info.PID); err == nil {
 			detail.CPUPercent = res.CPUPercent
 			detail.MemoryMB = res.MemoryMB
 		}
@@ -670,34 +674,30 @@ func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 		svcDir = filepath.Join("/etc/supd/services", name)
 	}
 
-	// REQ-I-006: 删除整个服务目录含extensions/，保留data/目录
-	// 修复 D-EX-001：备份目录必须放在 svcDir 外部同级目录（同文件系统零拷贝且不被 RemoveAll(svcDir) 误删）
-	dataDir := filepath.Join(svcDir, "data")
-	dataBackup := ""
-	if info, err := os.Stat(dataDir); err == nil && info.IsDir() {
-		dataBackup = filepath.Join(filepath.Dir(svcDir), fmt.Sprintf(".data-preserve-%s-%d", name, time.Now().UnixNano()))
-		if err := os.Rename(dataDir, dataBackup); err != nil {
-			respondError(w, errors.ErrInternal, fmt.Sprintf("failed to backup data directory: %v", err))
+	// REQ-I-006 / R-02-002 修复：原地保留 data/ 目录，遍历删除 svcDir 下除 data 外的所有条目，
+	// 消除“搬迁 data/ 到隐藏目录 → RemoveAll → 搬回”的崩溃丢失窗口。
+	entries, rerr := os.ReadDir(svcDir)
+	if rerr != nil {
+		if !os.IsNotExist(rerr) {
+			respondError(w, errors.ErrInternal, fmt.Sprintf("failed to read service directory: %v", rerr))
 			return
 		}
-	}
-
-	// 删除整个服务目录
-	if err := os.RemoveAll(svcDir); err != nil {
-		if dataBackup != "" {
-			if rerr := os.Rename(dataBackup, dataDir); rerr != nil {
-				slog.Warn("rollback data directory after remove failure failed", "backup", dataBackup, "target", dataDir, "error", rerr)
+	} else {
+		hasData := false
+		for _, entry := range entries {
+			if entry.Name() == "data" && entry.IsDir() {
+				hasData = true
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(svcDir, entry.Name())); err != nil {
+				respondError(w, errors.ErrInternal, fmt.Sprintf("failed to remove service entry %s: %v", entry.Name(), err))
+				return
 			}
 		}
-		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to remove service directory: %v", err))
-		return
-	}
-
-	// 恢复 data/ 目录
-	if dataBackup != "" {
-		if err := os.MkdirAll(svcDir, 0755); err == nil {
-			if rerr := os.Rename(dataBackup, dataDir); rerr != nil {
-				slog.Warn("restore data directory after service deletion failed", "backup", dataBackup, "target", dataDir, "error", rerr)
+		if !hasData {
+			if err := os.RemoveAll(svcDir); err != nil {
+				respondError(w, errors.ErrInternal, fmt.Sprintf("failed to remove service directory: %v", err))
+				return
 			}
 		}
 	}
@@ -762,7 +762,8 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 	if len(req.Groups) > 0 {
 		cfg["groups"] = req.Groups
 	}
-	if req.MaxDirSizeMB > 0 {
+	// K-06-2 修复：负数 max_dir_size_mb 透传给 ValidateService 返回 400，不再静默丢弃
+	if req.MaxDirSizeMB != 0 {
 		cfg["max_dir_size_mb"] = req.MaxDirSizeMB
 	}
 	if req.OnDiskExceeded != "" {

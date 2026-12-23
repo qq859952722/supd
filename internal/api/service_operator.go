@@ -445,6 +445,11 @@ func (o *CoreServiceOperator) runReadinessCheck(ctx context.Context, name string
 			if killErr := proc.KillProcessGroup(); killErr != nil {
 				slog.Warn("kill process group after readiness timeout failed", "service", name, "error", killErr)
 			}
+			// C-04-1 修复：显式注销 ProcessManager 与 logger，避免残留已注册失败进程。
+			if o.ProcessMgr != nil {
+				o.ProcessMgr.Unregister(name)
+			}
+			o.closeLogger(name)
 			return
 		case <-ctx.Done():
 			return

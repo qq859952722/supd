@@ -98,12 +98,41 @@ func run() error {
 		return err
 	}
 
-	if err := syscall.Exec(binPath, spec.Command, spec.Env); err != nil {
+	// A-03-EX-06 修复：syscall.Exec 前按 last-wins 去重，与 os/exec 保持一致。
+	execEnv := dedupEnvLastWins(spec.Env)
+	if err := syscall.Exec(binPath, spec.Command, execEnv); err != nil {
 		return fmt.Errorf("exec %q: %w", binPath, err)
 	}
 	return nil
 }
 
+func dedupEnvLastWins(env []string) []string {
+	if len(env) <= 1 {
+		return env
+	}
+	lastIdx := make(map[string]int, len(env))
+	for i, kv := range env {
+		if eq := strings.IndexByte(kv, '='); eq > 0 {
+			lastIdx[kv[:eq]] = i
+		}
+	}
+	out := make([]string, 0, len(lastIdx))
+	for i, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			out = append(out, kv)
+			continue
+		}
+		if lastIdx[kv[:eq]] == i {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// readSpecFromEnv 从 EnvSpecFD 指定的继承管道读取并反序列化 IsolationSpec（Q-01-001）。
+// 前置条件：仅在 nsenter 子进程启动阶段调用一次，立即 Unsetenv 避免泄入业务进程。
+// 副作用：读取完成后关闭 spec FD。
 func readSpecFromEnv() (*IsolationSpec, error) {
 	fdStr := os.Getenv(EnvSpecFD)
 	if fdStr == "" {

@@ -14,17 +14,51 @@ import (
 // REQ-C-003: 日志文件写互斥为唯一允许的 mutex
 // G-01-001 修复：添加 bufio 缓冲，减少 write syscall，定期 Flush
 type LogWriter struct {
-	mu        sync.Mutex
-	file      *os.File
-	buf       *bufio.Writer
-	path      string
-	stopCh    chan struct{}
-	flushDone chan struct{}
-	closeOnce sync.Once
+	mu            sync.Mutex
+	file          *os.File
+	buf           *bufio.Writer
+	path          string
+	pending       []byte
+	onFlushErr    func(data []byte, err error)
+	onFlushTick   func()
+	flushInterval time.Duration
+	stopCh        chan struct{}
+	flushDone     chan struct{}
+	stopOnce      sync.Once
+	closeOnce     sync.Once
+}
+
+// setFlushErrorHandler 注册刷盘失败回调（在释放 w.mu 后调用，避免与上层互斥锁死锁）。
+func (w *LogWriter) setFlushErrorHandler(fn func(data []byte, err error)) {
+	w.mu.Lock()
+	w.onFlushErr = fn
+	w.mu.Unlock()
+}
+
+// setFlushTickHandler 注册后台刷盘成功后的回调（在释放 w.mu 后调用，用于静默恢复期排空缓冲）。
+func (w *LogWriter) setFlushTickHandler(fn func()) {
+	w.mu.Lock()
+	w.onFlushTick = fn
+	w.mu.Unlock()
+}
+
+// stopFlushLoop 幂等停止后台 flushLoop goroutine（调用方不得持有可能被回调获取的上层锁）。
+func (w *LogWriter) stopFlushLoop() {
+	w.stopOnce.Do(func() {
+		close(w.stopCh)
+		<-w.flushDone
+	})
 }
 
 // NewLogWriter 创建日志写入器，自动创建目录
 func NewLogWriter(path string) (*LogWriter, error) {
+	return newLogWriterWithInterval(path, 5*time.Second)
+}
+
+func newLogWriterWithInterval(path string, flushInterval time.Duration) (*LogWriter, error) {
+	if flushInterval <= 0 {
+		flushInterval = 5 * time.Second
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
@@ -36,13 +70,14 @@ func NewLogWriter(path string) (*LogWriter, error) {
 	}
 
 	w := &LogWriter{
-		file:      f,
-		buf:       bufio.NewWriterSize(f, 64*1024), // G-01-001: 64KB 缓冲区
-		path:      path,
-		stopCh:    make(chan struct{}),
-		flushDone: make(chan struct{}),
+		file:          f,
+		buf:           bufio.NewWriterSize(f, 64*1024), // G-01-001: 64KB 缓冲区
+		path:          path,
+		flushInterval: flushInterval,
+		stopCh:        make(chan struct{}),
+		flushDone:     make(chan struct{}),
 	}
-	// G-01-001: 启动定期 Flush goroutine（每 5 秒）
+	// G-01-001: 启动定期 Flush goroutine（默认每 5 秒）
 	go w.flushLoop()
 	return w, nil
 }
@@ -52,18 +87,43 @@ func NewLogWriter(path string) (*LogWriter, error) {
 // C-01-002 修复：Flush 失败时写入 stderr（最后手段，不通过 log 包避免递归）
 func (w *LogWriter) flushLoop() {
 	defer close(w.flushDone)
-	ticker := time.NewTicker(5 * time.Second)
+	interval := w.flushInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			var failed []byte
+			var flushErr error
+			var errCb func([]byte, error)
+			var tickCb func()
 			w.mu.Lock()
 			if err := w.buf.Flush(); err != nil {
+				flushErr = err
+				if len(w.pending) > 0 {
+					failed = make([]byte, len(w.pending))
+					copy(failed, w.pending)
+				}
+				w.pending = w.pending[:0]
+				errCb = w.onFlushErr
 				// 不通过 log/slog 避免递归；写 stderr 是最后手段，并重置 bufio.Writer 清除粘性错误
 				fmt.Fprintf(os.Stderr, "supd: log flush failed for %s: %v\n", w.path, err)
 				w.buf.Reset(w.file)
+			} else {
+				w.pending = w.pending[:0]
+				tickCb = w.onFlushTick
 			}
 			w.mu.Unlock()
+			if flushErr != nil {
+				if errCb != nil && len(failed) > 0 {
+					errCb(failed, flushErr)
+				}
+			} else if tickCb != nil {
+				tickCb()
+			}
 		case <-w.stopCh:
 			return
 		}
@@ -74,15 +134,64 @@ func (w *LogWriter) flushLoop() {
 // REQ-C-003: 日志文件写互斥
 // G-01-001: 写入 bufio 缓冲区，由定期 Flush 或缓冲区满时自动刷入文件
 func (w *LogWriter) Write(line []byte) (int, error) {
+	n, _, err := w.writeWithPending(line)
+	return n, err
+}
+
+// writeWithPending 写入缓冲；若触发自动刷盘失败，返回尚未落盘的历史缓冲副本供上层转存（避免回调重入死锁）。
+func (w *LogWriter) writeWithPending(line []byte) (int, []byte, error) {
+	var failed []byte
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	n, err := w.buf.Write(line)
 	if err != nil {
-		// G-01-001 修复：清除 bufio.Writer 粘性错误，避免磁盘恢复后永久无法写入
+		// G-01-01 修复：先保留缓冲中未落盘的历史数据，再清除 bufio.Writer 粘性错误。
+		if len(w.pending) > 0 {
+			failed = make([]byte, len(w.pending))
+			copy(failed, w.pending)
+		}
+		w.pending = w.pending[:0]
 		w.buf.Reset(w.file)
-		return n, err
+		w.mu.Unlock()
+		return n, failed, err
 	}
-	return n, nil
+	buffered := w.buf.Buffered()
+	if buffered == 0 {
+		w.pending = w.pending[:0]
+	} else {
+		total := len(w.pending) + len(line)
+		if buffered >= total {
+			w.pending = append(w.pending, line...)
+		} else {
+			combined := make([]byte, total)
+			copy(combined, w.pending)
+			copy(combined[len(w.pending):], line)
+			w.pending = append(w.pending[:0], combined[total-buffered:]...)
+		}
+	}
+	w.mu.Unlock()
+	return n, nil, nil
+}
+
+// writeDirect 穿透 bufio 直写底层文件（供磁盘满恢复阶段 FlushChecked 使用，避免误判入缓冲为落盘成功）。
+// 若此前 bufio 尚有未刷出字节，会先尝试 Flush；失败时返回未落盘的 pending 副本及错误。
+func (w *LogWriter) writeDirect(line []byte) ([]byte, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.buf.Buffered() > 0 {
+		if err := w.buf.Flush(); err != nil {
+			var failed []byte
+			if len(w.pending) > 0 {
+				failed = make([]byte, len(w.pending))
+				copy(failed, w.pending)
+			}
+			w.pending = w.pending[:0]
+			w.buf.Reset(w.file)
+			return failed, err
+		}
+		w.pending = w.pending[:0]
+	}
+	_, err := w.file.Write(line)
+	return nil, err
 }
 
 // Close 关闭日志文件
@@ -92,8 +201,7 @@ func (w *LogWriter) Close() error {
 	var closeErr error
 	w.closeOnce.Do(func() {
 		// 先停止定期 Flush goroutine（不持有 mutex，避免死锁）
-		close(w.stopCh)
-		<-w.flushDone
+		w.stopFlushLoop()
 
 		w.mu.Lock()
 		defer w.mu.Unlock()

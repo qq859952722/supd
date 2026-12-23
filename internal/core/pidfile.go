@@ -202,10 +202,16 @@ func ReapOrphans(baseDir string) []string {
 			continue
 		}
 
-		// 确认是孤儿进程，SIGKILL 整个进程组（守卫 PGID > 0，绝不允许 Kill(0) 误杀自身进程组）
+		// H-07-3 修复：显式排除 PID<=1、自身 PID 与自身 PGID，确保绝不误杀自身进程组
+		if rec.PID <= 1 || rec.PID == os.Getpid() {
+			slog.Warn("跳过受保护 PID 清理", "service", name, "pid", rec.PID)
+			_ = os.Remove(path)
+			continue
+		}
+		// 确认是孤儿进程，SIGKILL 整个进程组（守卫 PGID > 1 && != 自身进程组）
 		slog.Warn("检测到孤儿进程，正在清理",
 			"service", name, "pid", rec.PID, "pgid", rec.PGID)
-		if rec.PGID > 0 {
+		if rec.PGID > 1 && rec.PGID != syscall.Getpgrp() {
 			if err := syscall.Kill(-rec.PGID, syscall.SIGKILL); err != nil {
 				// 进程组可能已不存在，尝试 kill 单个 PID
 				_ = syscall.Kill(rec.PID, syscall.SIGKILL)

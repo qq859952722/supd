@@ -4,7 +4,7 @@ import { apiGet } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Skeleton } from '@/components/ui/Skeleton'
-import { Cpu, MemoryStick, HardDrive, Box, AlertTriangle, Server, Activity, Clock } from 'lucide-react'
+import { Cpu, MemoryStick, HardDrive, Box, AlertTriangle, Server, Activity, Clock, RefreshCw } from 'lucide-react'
 import type { ServicesResponse } from '@/types/service'
 
 interface SystemStatus {
@@ -62,22 +62,22 @@ function ProgressBar({ value, color }: { value: number; color: string }) {
 
 export function SystemResourcesPanel() {
   // E-01-001: silent=true 避免轮询错误时弹出 toast，由内联错误横幅提示；复用 supd-status 缓存
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['supd-status'],
     queryFn: () => apiGet<SystemStatus>('/api/system/status', undefined, true),
     refetchInterval: 10_000, // REQ-2.9.11: 资源采集 10s
   })
 
-  // 服务资源汇总：复用 ServiceOverview 的 queryKey（共享缓存，不产生额外请求）
+  // 服务资源汇总：复用 ServiceOverview 的 queryKey（G-03-01：对齐规格 10s）
   const { data: servicesData } = useQuery({
     queryKey: ['services-list'],
     queryFn: () => apiGet<ServicesResponse>('/api/services', undefined, true),
-    refetchInterval: 5_000,
+    refetchInterval: 10_000,
   })
 
-  // 定时任务：复用 CronTasks 的 queryKey（共享缓存）
+  // 定时任务：复用 CronTasks 的 queryKey（G-03-01：统一为 cron-extensions 避免缓存分裂）
   const { data: cronData } = useQuery({
-    queryKey: ['cron'],
+    queryKey: ['cron-extensions'],
     queryFn: () => apiGet<CronEntry[] | null>('/api/cron', undefined, true),
     refetchInterval: 10_000,
   })
@@ -96,8 +96,18 @@ export function SystemResourcesPanel() {
 
   return (
     <Card>
-      <CardHeader>
+      <CardHeader className="flex flex-row items-center justify-between">
         <CardTitle>{t.dashboard.systemResources}</CardTitle>
+        <button
+          type="button"
+          onClick={() => void refetch()}
+          disabled={isFetching}
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border-secondary)] px-2 py-1 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
+          title="手动刷新系统资源"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />
+          刷新
+        </button>
       </CardHeader>
       <CardContent>
         {isError && (

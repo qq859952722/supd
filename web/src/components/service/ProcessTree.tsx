@@ -110,7 +110,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
 
   const killOrphanMutation = useMutation({
     mutationFn: (o: OrphanProcessTree) =>
-      apiPost('/api/system/orphans/kill', { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: false }),
+      apiPost('/api/system/orphans/kill', { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: false }, true),
     onSuccess: () => {
       toast.success('已发送终止信号清理关联孤儿进程')
       queryClient.invalidateQueries({ queryKey: ['service-processes', serviceName] })
@@ -235,7 +235,11 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
                   <Button
                     variant="danger"
                     size="sm"
-                    onClick={() => killOrphanMutation.mutate(o)}
+                    onClick={() => {
+                      if (window.confirm(`确认终止关联孤儿进程 PID ${o.pid} (${o.command})？`)) {
+                        killOrphanMutation.mutate(o)
+                      }
+                    }}
                     disabled={killOrphanMutation.isPending}
                   >
                     <Trash2 className="h-3 w-3" />

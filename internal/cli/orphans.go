@@ -24,7 +24,8 @@ var (
 var orphansCmd = &cobra.Command{
 	Use:   "orphans",
 	Short: "管理容器孤儿进程（list / kill / clean）",
-	Long:  "查看、溯源并清理 Docker 容器内脱离受管进程组的孤儿进程树。",
+	Long:    "查看、溯源并清理 Docker 容器内脱离受管进程组的孤儿进程树。通过 HTTP API 与运行中的 supd 通信。",
+	Example: "  supd orphans list\n  supd orphans kill 12345\n  supd orphans clean --all --yes",
 	RunE:  runOrphansList,
 }
 

@@ -136,7 +136,7 @@ func LoadExtension(path string) (*ExtensionMeta, error) {
 	}
 
 	meta := &ExtensionMeta{}
-	if err := SafeUnmarshal(data, meta, DefaultSafeYAMLOptions); err != nil {
+	if err := StrictUnmarshal(data, meta, DefaultSafeYAMLOptions); err != nil {
 		return nil, fmt.Errorf("parse extension meta %s: %w", path, err)
 	}
 

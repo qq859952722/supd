@@ -175,7 +175,7 @@ export function MountListEditor({ value, onChange, scope, serviceName }: MountLi
                         onClick={() => updateRow(idx, { readOnly: false })}
                         className={`inline-flex items-center gap-1 px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
                           !row.readOnly
-                            ? 'bg-[var(--color-brand-primary)] text-white'
+                            ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)]'
                             : 'bg-[var(--color-surface-secondary)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
                         }`}
                         title="读写模式 (rw)"

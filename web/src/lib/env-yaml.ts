@@ -15,11 +15,17 @@ export function isSensitiveKey(key: string): boolean {
   return ['PASSWORD', 'PWD', 'SECRET', 'TOKEN', 'KEY'].some((kw) => upper.includes(kw))
 }
 
-// YAML 字符串转义：含特殊字符时加双引号
+// YAML 字符串转义（E-EX-01 修复）：先转义反斜杠，再转义双引号与换行/制表符
 export function yamlStr(v: string): string {
   if (!v) return '""'
-  if (/[:#{}\[\],&*!|>'"%@`\n]/.test(v) || v.startsWith(' ') || v.endsWith(' ')) {
-    return `"${v.replace(/"/g, '\\"')}"`
+  if (/[\\:#{}\[\],&*!|>'"%@`\n\r\t]/.test(v) || v.startsWith(' ') || v.endsWith(' ')) {
+    const escaped = v
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r')
+      .replace(/\t/g, '\\t')
+    return `"${escaped}"`
   }
   return v
 }
@@ -87,10 +93,19 @@ export function parseEnvYaml(yaml: string): EnvEntry[] {
       const colonIdx = trimmed.indexOf(':')
       const subKey = trimmed.slice(0, colonIdx).trim()
       const subVal = trimmed.slice(colonIdx + 1).trim()
-      // 去引号
+      // 去引号并单次扫描反转义（E-EX-01 修复，避免 \\n 被链式 replace 误解为 \<换行>）
       let v = subVal
-      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-        v = v.slice(1, -1)
+      if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+        const unescapeMap: Record<string, string> = {
+          '\\': '\\',
+          n: '\n',
+          r: '\r',
+          t: '\t',
+          '"': '"',
+        }
+        v = v.slice(1, -1).replace(/\\(\\|n|r|t|")/g, (_, ch: string) => unescapeMap[ch] ?? ch)
+      } else if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
+        v = v.slice(1, -1).replace(/''/g, "'")
       }
       if (subKey === 'value') current.value = v
       else if (subKey === 'enabled') current.enabled = v !== 'false'

@@ -10,7 +10,8 @@ import (
 var signalCmd = &cobra.Command{
 	Use:   "signal <name> <SIGNAL>",
 	Short: "向服务进程发送信号",
-	Long:  "向指定服务的进程发送 UNIX 信号。通过 HTTP API 与运行中的 supd 通信。",
+	Long:    "向指定服务的进程发送 UNIX 信号。通过 HTTP API 与运行中的 supd 通信。",
+	Example: "  supd signal nginx SIGHUP\n  supd signal worker SIGUSR1",
 	Args:  exactArgs(2),
 	RunE:  runSignal,
 }

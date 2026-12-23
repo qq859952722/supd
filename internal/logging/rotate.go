@@ -27,11 +27,17 @@ type RotatingLogWriter struct {
 	diskBuffer    *DiskFullBuffer
 	lastWarnTime  time.Time
 	currentPath   string
+	flushInterval time.Duration
+	closed        bool
 }
 
 // NewRotatingLogWriter 创建带轮转功能的日志写入器
 // REQ-F-010: max_size_mb 默认 10，max_files 默认 5（0 自动应用默认值）
 func NewRotatingLogWriter(path string, maxSizeMB, maxFiles int) (*RotatingLogWriter, error) {
+	return newRotatingLogWriterWithInterval(path, maxSizeMB, maxFiles, 5*time.Second)
+}
+
+func newRotatingLogWriterWithInterval(path string, maxSizeMB, maxFiles int, flushInterval time.Duration) (*RotatingLogWriter, error) {
 	// 应用默认值（与 config.validateLogging 一致）
 	if maxSizeMB <= 0 {
 		maxSizeMB = 10
@@ -39,29 +45,106 @@ func NewRotatingLogWriter(path string, maxSizeMB, maxFiles int) (*RotatingLogWri
 	if maxFiles <= 0 {
 		maxFiles = 5
 	}
-
-	writer, err := NewLogWriter(path)
-	if err != nil {
-		return nil, err
+	if flushInterval <= 0 {
+		flushInterval = 5 * time.Second
 	}
 
 	dirPath := filepath.Dir(path)
 
-	// G-01-2 修复：初始化时获取当前文件大小作为基线
-	initialSize := int64(0)
-	if info, err := os.Stat(path); err == nil {
-		initialSize = info.Size()
+	r := &RotatingLogWriter{
+		maxSizeMB:     maxSizeMB,
+		maxFiles:      maxFiles,
+		dirPath:       dirPath,
+		diskBuffer:    NewDiskFullBuffer(), // G-01-001: 初始化磁盘满降级缓冲
+		currentPath:   path,
+		flushInterval: flushInterval,
 	}
 
-	return &RotatingLogWriter{
-		writer:      writer,
-		maxSizeMB:   maxSizeMB,
-		maxFiles:    maxFiles,
-		dirPath:     dirPath,
-		currentSize: initialSize,
-		diskBuffer:  NewDiskFullBuffer(), // G-01-001: 初始化磁盘满降级缓冲
-		currentPath: path,
-	}, nil
+	writer, err := r.openWriter(path)
+	if err != nil {
+		return nil, err
+	}
+	r.writer = writer
+
+	// G-01-2 修复：初始化时获取当前文件大小作为基线
+	if info, err := os.Stat(path); err == nil {
+		r.currentSize = info.Size()
+	}
+
+	return r, nil
+}
+
+// openWriter 创建底层 LogWriter 并统一绑定刷盘失败/静默恢复回调（避免轮转重开后丢失回调）。
+func (r *RotatingLogWriter) openWriter(path string) (*LogWriter, error) {
+	w, err := newLogWriterWithInterval(path, r.flushInterval)
+	if err != nil {
+		return nil, err
+	}
+	w.setFlushErrorHandler(r.onFlushError)
+	w.setFlushTickHandler(r.onFlushTick)
+	return w, nil
+}
+
+// drainDiskBufferLocked 在持锁状态下尽力将 diskBuffer 按序直写落盘，返回本次写出的字节数。
+func (r *RotatingLogWriter) drainDiskBufferLocked() int {
+	if r.writer == nil || r.diskBuffer.Len() == 0 {
+		return 0
+	}
+	var pendingFromBuf []byte
+	writtenBytes := 0
+	r.diskBuffer.FlushChecked(func(s string) error {
+		failed, err := r.writer.writeDirect([]byte(s))
+		if err != nil {
+			if len(failed) > 0 {
+				pendingFromBuf = failed
+			}
+			if time.Since(r.lastWarnTime) >= 30*time.Second {
+				r.lastWarnTime = time.Now()
+				stderrWarn("disk buffer flush write failed (retained)", err)
+			}
+			return err
+		}
+		writtenBytes += len(s)
+		return nil
+	})
+	if len(pendingFromBuf) > 0 {
+		for _, rawLine := range strings.SplitAfter(string(pendingFromBuf), "\n") {
+			if rawLine != "" {
+				r.diskBuffer.Add(rawLine)
+			}
+		}
+	}
+	return writtenBytes
+}
+
+// onFlushTick 在后台定期刷盘成功时尝试排空磁盘满内存缓冲（覆盖磁盘恢复后长期无新写入场景）。
+// 使用 TryLock 避免与 Write/Close/rotate 争锁或互等死锁；锁被占用时由持锁路径负责排空。
+func (r *RotatingLogWriter) onFlushTick() {
+	if !r.mu.TryLock() {
+		return
+	}
+	defer r.mu.Unlock()
+	if r.closed || r.writer == nil || r.diskBuffer.Len() == 0 {
+		return
+	}
+	if n := r.drainDiskBufferLocked(); n > 0 {
+		r.rotateIfNeeded(n)
+	}
+}
+
+// onFlushError 在 bufio 后台刷盘或自动刷盘失败时将未落盘行转入 DiskFullBuffer（G-01-01）。
+func (r *RotatingLogWriter) onFlushError(data []byte, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rawLine := range strings.SplitAfter(string(data), "\n") {
+		if rawLine != "" {
+			r.diskBuffer.Add(rawLine)
+		}
+	}
+	if time.Since(r.lastWarnTime) >= 30*time.Second {
+		r.lastWarnTime = time.Now()
+		stderrWarn(fmt.Sprintf("log flush failed (%s), buffered=%d", r.currentPath, r.diskBuffer.Len()), err)
+	}
 }
 
 // Write 写入日志行，写入后检查文件大小，超过 maxSizeMB 触发轮转
@@ -72,9 +155,13 @@ func (r *RotatingLogWriter) Write(line []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.closed {
+		return 0, nil
+	}
+
 	if r.writer == nil {
 		// G-EX-01 修复：轮转重开失败后尝试恢复打开，避免保留已关闭 writer 静默吞数据
-		if w, err := NewLogWriter(r.currentPath); err == nil {
+		if w, err := r.openWriter(r.currentPath); err == nil {
 			r.writer = w
 		} else {
 			r.diskBuffer.Add(string(line))
@@ -86,27 +173,39 @@ func (r *RotatingLogWriter) Write(line []byte) (int, error) {
 		}
 	}
 
-	n, err := r.writer.Write(line)
+	// G-01-01: 若缓冲中已有待落盘行（说明此前发生过写/刷盘失败），先直写底层文件尝试恢复，
+	// 严禁先写入 bufio 造成顺序错乱或把“入缓冲”误判为“已落盘”。
+	if r.diskBuffer.Len() > 0 {
+		if drainedBytes := r.drainDiskBufferLocked(); drainedBytes > 0 {
+			r.rotateIfNeeded(drainedBytes)
+		}
+		if r.diskBuffer.Len() > 0 {
+			// 磁盘仍不可写：当前行直接入缓冲，保持时间顺序且保留最近 1000 行
+			r.diskBuffer.Add(string(line))
+			return 0, nil
+		}
+		if r.writer == nil {
+			r.diskBuffer.Add(string(line))
+			return 0, nil
+		}
+	}
+
+	n, failedPending, err := r.writer.writeWithPending(line)
 	if err != nil {
-		// G-01-001: 写入失败（可能磁盘满），降级到内存缓冲
-		// G-01-01 修复：限频告警并输出到 stderr，避免写同盘 supd.log 加剧磁盘满
+		// G-01-001 / G-01-01: 写入或自动刷盘失败（可能磁盘满），先补存未落盘历史缓冲，再存当前行
+		if len(failedPending) > 0 {
+			for _, rawLine := range strings.SplitAfter(string(failedPending), "\n") {
+				if rawLine != "" {
+					r.diskBuffer.Add(rawLine)
+				}
+			}
+		}
 		r.diskBuffer.Add(string(line))
 		if time.Since(r.lastWarnTime) >= 30*time.Second {
 			r.lastWarnTime = time.Now()
 			stderrWarn(fmt.Sprintf("log write failed (%s), buffered=%d", r.currentPath, r.diskBuffer.Len()), err)
 		}
 		return 0, nil
-	}
-
-	// G-01-001: 写入成功后，若缓冲中有待 flush 的行，尝试写出（磁盘恢复后自动恢复）
-	// flush 期间的写入错误被忽略（最坏情况是部分行丢失，符合"允许低概率数据丢失"原则）
-	// C-01-001 修复：显式接收错误并记录到 stderr fallback
-	if r.diskBuffer.Len() > 0 {
-		r.diskBuffer.Flush(func(s string) {
-			if _, err := r.writer.Write([]byte(s)); err != nil {
-				stderrWarn("disk buffer flush write failed (ignored)", err)
-			}
-		})
 	}
 
 	r.rotateIfNeeded(n)
@@ -126,14 +225,31 @@ func (r *RotatingLogWriter) SetRotation(maxSizeMB, maxFiles int) {
 	r.mu.Unlock()
 }
 
-// Close 关闭日志写入器（加锁并判空，防止轮转失败后二次 Close panic）
+// Close 关闭日志写入器（加锁并判空，防止轮转失败后二次 Close panic；关闭前尽力排空磁盘满缓冲）
 func (r *RotatingLogWriter) Close() error {
+	r.mu.Lock()
+	if r.closed || r.writer == nil {
+		r.closed = true
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	w := r.writer
+	r.mu.Unlock()
+
+	// 先在锁外停止后台 flushLoop，避免与 onFlushError/onFlushTick 互等死锁，
+	// 同时确保在途刷盘失败行已入队后再统一排空。
+	w.stopFlushLoop()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.writer == nil {
 		return nil
 	}
-	return r.writer.Close()
+	r.drainDiskBufferLocked()
+	err := r.writer.Close()
+	r.writer = nil
+	return err
 }
 
 // Path 返回当前日志文件路径
@@ -213,7 +329,7 @@ func (r *RotatingLogWriter) rotate() {
 	// 重命名 current → 归档文件
 	if err := os.Rename(currentPath, fullArchivePath); err != nil {
 		// 重命名失败，重新打开 current 继续写
-		writer, err2 := NewLogWriter(currentPath)
+		writer, err2 := r.openWriter(currentPath)
 		if err2 == nil {
 			r.writer = writer
 		} else {
@@ -223,7 +339,7 @@ func (r *RotatingLogWriter) rotate() {
 	}
 
 	// 创建新的 current 文件
-	writer, err := NewLogWriter(currentPath)
+	writer, err := r.openWriter(currentPath)
 	if err != nil {
 		r.writer = nil
 		return

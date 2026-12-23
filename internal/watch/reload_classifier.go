@@ -479,7 +479,7 @@ func classifyConfigChange(filePath string, old, new_ *config.Config) []Classifie
 	if len(nextStartFields) > 0 {
 		changes = append(changes, ClassifiedChange{
 			File:     filePath,
-			Category: CategoryImmediate,
+			Category: CategoryNoImpact,
 			Fields:   nextStartFields,
 			Detail:   "不影响已运行服务，新启动的服务/扩展生效",
 		})

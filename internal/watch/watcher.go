@@ -218,35 +218,78 @@ func (w *Watcher) handleNewDir(path string) {
 	if !w.shouldWatchDir(path) {
 		return
 	}
-	// 递归添加该目录及其子目录（A-08-2：复用 shouldSkipDir 返回 filepath.SkipDir，防止遍历 rootfs/data 大树）
-	if err := filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			slog.Warn("walk new dir entry error", "path", p, "err", err)
-			return nil
-		}
-		if d.IsDir() && p != path && shouldSkipDir(w.baseDir, p) {
-			return filepath.SkipDir
-		}
-		if d.IsDir() && w.shouldWatchDir(p) {
-			if err := w.addWatch(p); err != nil {
-				// A-08-4 修复：瞬时目录创建后随即被删（ENOENT，注意 addWatch 使用 %w 包装错误，必须用 errors.Is 解包）
-				// 不应永久禁用 watcher，仅在 fd/inotify 资源耗尽等致命错误时才 disable（规格 §2.14.6）
-				if errors.Is(err, fs.ErrNotExist) {
-					slog.Debug("ignore transient vanished dir during watch add", "path", p, "err", err)
-					return nil
-				}
-				if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOSPC) {
-					w.disable(err.Error())
-					return err
-				}
-				slog.Warn("non-fatal addWatch failure for new dir, continuing", "path", p, "err", err)
-				return nil
-			}
-		}
-		return nil
-	}); err != nil {
+	// 递归添加该目录及其子目录（A-08-1 / A-08-2：支持 symlink 目录递归监听 + visited 防环 + shouldSkipDir 剪枝）
+	visited := make(map[string]struct{})
+	if err := w.walkDirRecursive(path, w.baseDir, path, w.shouldWatchDir, visited); err != nil {
 		slog.Warn("walk new dir failed", "path", path, "err", err)
 	}
+}
+
+// walkDirRecursive 递归遍历目录及目录符号链接，执行 visited realpath 防环、baseDir 边界校验与 shouldSkipDir 剪枝。
+func (w *Watcher) walkDirRecursive(logicalDir, root, startDir string, shouldWatch func(string) bool, visited map[string]struct{}) error {
+	realDir := logicalDir
+	if resolved, err := filepath.EvalSymlinks(logicalDir); err == nil && resolved != "" {
+		realDir = resolved
+	}
+	if root != "" {
+		realRoot := root
+		if rr, err := filepath.EvalSymlinks(root); err == nil && rr != "" {
+			realRoot = rr
+		}
+		rel, err := filepath.Rel(realRoot, realDir)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil
+		}
+	}
+	if _, seen := visited[realDir]; seen {
+		return nil
+	}
+	visited[realDir] = struct{}{}
+
+	if logicalDir != startDir && shouldSkipDir(root, logicalDir) {
+		return nil
+	}
+	if shouldWatch(logicalDir) {
+		if err := w.addWatch(realDir); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				slog.Debug("ignore transient vanished dir during watch add", "path", realDir, "err", err)
+				return nil
+			}
+			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOSPC) {
+				w.disable(err.Error())
+				return err
+			}
+			slog.Warn("non-fatal addWatch failure for dir, continuing", "path", realDir, "err", err)
+			return nil
+		}
+	}
+
+	entries, err := os.ReadDir(realDir)
+	if err != nil {
+		slog.Warn("read dir error during watch init", "path", realDir, "err", err)
+		return nil
+	}
+	for _, entry := range entries {
+		childLogical := filepath.Join(logicalDir, entry.Name())
+		if entry.IsDir() {
+			if err := w.walkDirRecursive(childLogical, root, startDir, shouldWatch, visited); err != nil {
+				return err
+			}
+		} else if entry.Type()&os.ModeSymlink != 0 {
+			childReal, symErr := filepath.EvalSymlinks(childLogical)
+			if symErr != nil {
+				continue
+			}
+			info, stErr := os.Stat(childReal)
+			if stErr != nil || !info.IsDir() {
+				continue
+			}
+			if err := w.walkDirRecursive(childLogical, root, startDir, shouldWatch, visited); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // addWatch 添加监控路径，记录错误不 panic
@@ -312,56 +355,9 @@ func (w *Watcher) walkAndWatch() error {
 }
 
 func (w *Watcher) walkRoot(root string, shouldWatch func(string) bool) error {
-	// A-08-1 修复：root 为符号链接时 filepath.WalkDir 的根节点 d.IsDir() 为 false 会导致 0 个 watch 注册；
-	// 先 EvalSymlinks 解析根路径，确保符号链接工作目录热重载正常生效。
-	walkTarget := root
-	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != "" {
-		walkTarget = resolved
-	}
-	if err := filepath.WalkDir(walkTarget, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			slog.Warn("walk config dir entry error", "path", path, "err", err)
-			return nil
-		}
-		if !d.IsDir() {
-			// A-08-1：支持工作区内指向实体目录的 symlink（如 services/<name> -> ...）
-			if d.Type()&os.ModeSymlink != 0 {
-				if resolved, symErr := filepath.EvalSymlinks(path); symErr == nil {
-					if info, stErr := os.Stat(resolved); stErr == nil && info.IsDir() {
-						logicalPath := path
-						if walkTarget != root {
-							if rel, relErr := filepath.Rel(walkTarget, path); relErr == nil {
-								logicalPath = filepath.Join(root, rel)
-							}
-						}
-						if shouldWatch(logicalPath) {
-							rel, relErr := filepath.Rel(walkTarget, resolved)
-							if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-								_ = w.addWatch(resolved)
-							}
-						}
-					}
-				}
-			}
-			return nil
-		}
-		// 若 walkTarget 与 root 不同，将相对路径映射回原 root 供 shouldSkipDir/shouldWatch 判定
-		logicalPath := path
-		if walkTarget != root {
-			if rel, relErr := filepath.Rel(walkTarget, path); relErr == nil {
-				logicalPath = filepath.Join(root, rel)
-			}
-		}
-		if logicalPath != root && shouldSkipDir(root, logicalPath) {
-			return filepath.SkipDir
-		}
-		if shouldWatch(logicalPath) {
-			if err := w.addWatch(path); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
+	// A-08-1 修复：统一走带 realpath visited 防环、边界校验与 symlink 子目录递归的 walkDirRecursive
+	visited := make(map[string]struct{})
+	if err := w.walkDirRecursive(root, root, root, shouldWatch, visited); err != nil {
 		return fmt.Errorf("initialize watcher for %s: %w", root, err)
 	}
 	return nil

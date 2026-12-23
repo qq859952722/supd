@@ -185,6 +185,13 @@ func RunSupervisor(
 	if callbacks.AcquireLifecycleLock != nil {
 		unlock = callbacks.AcquireLifecycleLock(name)
 	}
+	// A-07-1 修复：持锁后二次校验 ctx 与状态，消除退避后锁外检查窗口内的停止/重启竞态。
+	if ctx.Err() != nil || sm.Current() != StateStarting {
+		slog.Info("service state changed before restart lock acquired, skip restart ("+sourceTag+")",
+			"service", name, "state", sm.Current())
+		unlock()
+		return
+	}
 	newProc, preChecker, ok := doRestartProcess(name, svcEntry, sm, engine, callbacks)
 	unlock()
 	if !ok {
@@ -400,7 +407,18 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 	}
 
 	// 状态转移: starting → up；有 readiness 时在 ready 后记录稳定锚点。
-	sm.Transition(EventProcessStarted)
+	// A-07-1 修复：状态转移失败说明服务已被停止/外部改变，立即杀死新进程、排空管道并异步回收，避免僵尸进程、fd 泄漏与 managedPID 永久残留。
+	if _, ok := sm.Transition(EventProcessStarted); !ok {
+		slog.Warn("service state transition rejected after restart, killing process",
+			"service", name, "state", sm.Current())
+		if preChecker != nil {
+			preChecker.Close()
+		}
+		_ = newProc.KillProcessGroup()
+		DrainProcessPipes(newProc)
+		go func() { _, _, _ = newProc.Wait() }()
+		return nil, nil, false
+	}
 	if svcConfig.Readiness == nil {
 		engine.RecordStart()
 	}

@@ -1,5 +1,10 @@
 name: 手动构建并推送 Docker 镜像
 
+# R-03-003 修复：与 release.yml 共享 tjs-cache 并发组，防止并发构建互相覆盖缓存
+concurrency:
+  group: tjs-cache-maintenance
+  cancel-in-progress: false
+
 # 手动触发：在 GitHub Actions 页面点击 "Run workflow"
 on:
   workflow_dispatch:
@@ -198,10 +203,10 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.created=${{ github.event.repository.updated_at }}
+            org.opencontainers.image.created=${{ github.run_started_at }}
           build-args: |
             VERSION=${{ steps.ver.outputs.version }}
-            BUILD_TIME=${{ github.run_id }}
+            BUILD_TIME=${{ github.run_started_at }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max
 
@@ -381,10 +386,10 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.created=${{ github.event.repository.updated_at }}
+            org.opencontainers.image.created=${{ github.run_started_at }}
           build-args: |
             VERSION=${{ steps.ver.outputs.version }}
-            BUILD_TIME=${{ github.run_id }}
+            BUILD_TIME=${{ github.run_started_at }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-debian-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-debian-${{ matrix.arch }},mode=max
 

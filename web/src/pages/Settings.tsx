@@ -28,11 +28,11 @@ interface RestartDefaults {
 
 interface AboutInfo {
   version: string
-  build_time: string
+  start_time: string
   work_dir: string
 }
 
-interface SettingsData {
+export interface SettingsData {
   http_listen: string
   auth_mode: string
   auth_token_configured?: boolean
@@ -53,6 +53,37 @@ interface SettingsData {
   defaults?: {
     restart?: RestartDefaults
   }
+}
+
+// F-06-002 / F-06-01：保存前跨字段联动校验（纯函数，供 SettingsPage 与单测共享）
+export function validateSettingsBeforeSave(
+  formState: Partial<SettingsData>,
+  authTokenConfigured: boolean,
+): { level: 'warning' | 'error'; message: string } | null {
+  if (formState.auth_mode === 'always_token' && !authTokenConfigured) {
+    return {
+      level: 'warning',
+      message: '当前认证模式为 always_token 但尚未配置 Token，保存后将无法访问 API。请先在下方"Token 管理"生成 Token。',
+    }
+  }
+  // F-06-01 修复：前后端一致的跨字段联动校验（后端要求 hardLimit > defTimeout）
+  const defTimeout = formState.extension_default_timeout_seconds ?? 600
+  const hardLimit = formState.extension_hard_limit_seconds ?? 1800
+  if (hardLimit > 1800 || hardLimit <= defTimeout) {
+    return {
+      level: 'error',
+      message: `扩展硬性超时上限必须大于默认超时 (${defTimeout}s) 且 <= 1800s`,
+    }
+  }
+  const warnPct = formState.storage_guard?.disk_warn_percent ?? 85
+  const critPct = formState.storage_guard?.disk_critical_percent ?? 95
+  if (critPct <= warnPct || critPct > 99) {
+    return {
+      level: 'error',
+      message: `磁盘严重水位 (${critPct}%) 必须大于告警水位 (${warnPct}%) 且 <= 99%`,
+    }
+  }
+  return null
 }
 
 // 左侧锚点导航分段
@@ -130,7 +161,7 @@ export default function SettingsPage() {
   // E-01-003 修复：添加 isError 分支
   const { data, isLoading, isError } = useQuery({
     queryKey: ['settings'],
-    queryFn: () => apiGet<SettingsData>('/api/settings'),
+    queryFn: () => apiGet<SettingsData>('/api/settings', undefined, true),
   })
 
   // 系统状态（用于"关于"区块）
@@ -173,10 +204,15 @@ export default function SettingsPage() {
   // E-03-002 修复：保存按钮禁用状态（避免用户重复点击触发多次保存请求）
   const isSaving = saveMutation.isPending
 
-  // F-06-002 修复：防止切换到 always_token 但未配置 token 导致自锁定
+  // F-06-002 / F-06-01：保存前跨字段联动校验
   const handleSave = () => {
-    if (formState.auth_mode === 'always_token' && !data?.auth_token_configured) {
-      toast.warning('当前认证模式为 always_token 但尚未配置 Token，保存后将无法访问 API。请先在下方"Token 管理"生成 Token。')
+    const validation = validateSettingsBeforeSave(formState, Boolean(data?.auth_token_configured))
+    if (validation) {
+      if (validation.level === 'warning') {
+        toast.warning(validation.message)
+      } else {
+        toast.error(validation.message)
+      }
       return
     }
     saveMutation.mutate(formState)
@@ -265,7 +301,7 @@ export default function SettingsPage() {
 
   const aboutInfo: AboutInfo = {
     version: systemStatus?.version ?? '-',
-    build_time: systemStatus?.start_time ?? '-',
+    start_time: systemStatus?.start_time ?? '-',
     work_dir: systemStatus?.work_dir ?? '-',
   }
 
@@ -429,7 +465,7 @@ export default function SettingsPage() {
                 <Input
                   type="number"
                   min={1}
-                  max={3600}
+                  max={1800}
                   value={formState.extension_hard_limit_seconds ?? 1800}
                   onChange={(e) => setFormState({ ...formState, extension_hard_limit_seconds: Number(e.target.value) })}
                   placeholder="默认: 1800"
@@ -980,6 +1016,7 @@ export default function SettingsPage() {
                     <Input
                       type="number"
                       min={10}
+                      max={102400}
                       value={formState.storage_guard?.write_trigger_mb ?? 100}
                       onChange={(e) =>
                         setFormState((prev) => ({
@@ -1040,7 +1077,7 @@ export default function SettingsPage() {
                   <dt className="text-[var(--color-text-tertiary)]">supd 版本</dt>
                   <dd className="font-mono text-[var(--color-text-primary)]">{aboutInfo.version}</dd>
                   <dt className="text-[var(--color-text-tertiary)]">启动时间</dt>
-                  <dd className="font-mono text-[var(--color-text-primary)]">{aboutInfo.build_time}</dd>
+                  <dd className="font-mono text-[var(--color-text-primary)]">{aboutInfo.start_time}</dd>
                   <dt className="text-[var(--color-text-tertiary)]">工作目录</dt>
                   <dd className="font-mono text-[var(--color-text-primary)]">{aboutInfo.work_dir}</dd>
                 </dl>
@@ -1120,7 +1157,7 @@ function RuntimeSettings() {
 
   const { data: runtimesData, isLoading } = useQuery({
     queryKey: ['settings-runtimes'],
-    queryFn: () => apiGet<RuntimesResponse>('/api/runtimes'),
+    queryFn: () => apiGet<RuntimesResponse>('/api/runtimes', undefined, true),
   })
 
   const runtimes = runtimesData?.runtimes ?? []
@@ -1234,7 +1271,11 @@ function RuntimeSettings() {
                   <Button
                     variant="danger"
                     size="sm"
-                    onClick={() => deleteRuntimeMutation.mutate(rt.alias)}
+                    onClick={() => {
+                      if (window.confirm(`确认删除运行时文件 "${rt.alias}"？此操作不可撤销。`)) {
+                        deleteRuntimeMutation.mutate(rt.alias)
+                      }
+                    }}
                     disabled={deleteRuntimeMutation.isPending}
                     title="删除运行时文件"
                   >
@@ -1295,7 +1336,7 @@ function RuntimeSettings() {
                 className="block w-full text-sm text-[var(--color-text-secondary)]
                   file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0
                   file:text-sm file:font-medium file:bg-[var(--color-brand-primary)]
-                  file:text-white hover:file:bg-[var(--color-brand-primary-hover)]
+                  file:text-[var(--color-btn-primary-text)] hover:file:bg-[var(--color-brand-primary-hover)]
                   cursor-pointer"
               />
             </div>

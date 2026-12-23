@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/supdorg/supd/internal/errors"
+	"github.com/supdorg/supd/internal/logging"
 )
 
 // REQ-I-005: 长轮询请求参数
@@ -109,15 +112,24 @@ const DefaultEventRingCapacity = 200
 // EventRingBuffer 事件环形缓冲。
 // REQ-2.9.7: 200条上限，超出丢最旧
 type EventRingBuffer struct {
-	mu        sync.RWMutex
-	ring      []RingEvent
-	cap       int        // 200
-	head      int        // 下一个写入位置
-	size      int        // 当前事件数量
-	startNano int64      // 缓冲区最早事件的monotonic纳秒
-	refWall   time.Time  // 墙钟参考时间点
-	sigMu     sync.Mutex // 保护signalCh
-	signalCh  chan struct{} // 通知channel，Add时关闭并重建
+	mu          sync.RWMutex
+	ring        []RingEvent
+	cap         int       // 200
+	head        int       // 下一个写入位置
+	size        int       // 当前事件数量
+	startNano   int64     // 缓冲区最早事件的monotonic纳秒
+	lastNano    int64     // B-02-01：严格单调递增游标，防止同纳秒截断丢事件
+	refWall     time.Time // 墙钟参考时间点
+	eventLogger *logging.RotatingLogWriter
+	sigMu       sync.Mutex    // 保护signalCh
+	signalCh    chan struct{} // 通知channel，Add时关闭并重建
+}
+
+// SetEventLogger 设置可选的 events.log 轮转写入器（P-03-01，HD-10 统一格式 {time,type,payload}）。
+func (b *EventRingBuffer) SetEventLogger(w *logging.RotatingLogWriter) {
+	b.mu.Lock()
+	b.eventLogger = w
+	b.mu.Unlock()
 }
 
 // NewEventRingBuffer 创建环形缓冲区。
@@ -138,6 +150,11 @@ func (b *EventRingBuffer) Add(eventType string, payload any) {
 	nano := now.Sub(b.refWall).Nanoseconds()
 
 	b.mu.Lock()
+	// B-02-01 修复：锁内强制单调递增，确保 limit 截断时不会因同纳秒值丢失后续事件。
+	if nano <= b.lastNano {
+		nano = b.lastNano + 1
+	}
+	b.lastNano = nano
 
 	b.ring[b.head] = RingEvent{
 		Nano:    nano,
@@ -158,8 +175,27 @@ func (b *EventRingBuffer) Add(eventType string, payload any) {
 		// 缓冲区已满，最早事件在head位置
 		b.startNano = b.ring[b.head].Nano
 	}
-
+	evLogger := b.eventLogger
 	b.mu.Unlock()
+
+	// P-03-01 修复：events.log 按行 JSON 落盘（HD-10: {time,type,payload}），失败降级仅保留内存环
+	if evLogger != nil {
+		rec := struct {
+			Time    string `json:"time"`
+			Type    string `json:"type"`
+			Payload any    `json:"payload"`
+		}{
+			Time:    now.Format(time.RFC3339Nano),
+			Type:    eventType,
+			Payload: payload,
+		}
+		if raw, err := json.Marshal(rec); err == nil {
+			raw = append(raw, '\n')
+			if _, werr := evLogger.Write(raw); werr != nil {
+				slog.Warn("write events.log failed, falling back to memory ring", "error", werr)
+			}
+		}
+	}
 
 	// 通知等待者
 	b.sigMu.Lock()

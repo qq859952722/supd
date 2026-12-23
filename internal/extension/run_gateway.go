@@ -141,7 +141,6 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 	// 避免解析到错误服务的同名扩展（导致 SUPD_SERVICE/SUPD_SERVICE_DIR 归属错误）。
 	var extEntry *watch.ExtensionEntry
 	var svcName string
-	var err error
 	if spec.ServiceName != "" {
 		if svc, ok := disc.Services[spec.ServiceName]; ok {
 			if ext, ok := svc.Extensions[spec.ExtensionName]; ok {
@@ -152,15 +151,22 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 			return g.failSubmit(spec, runID, fmt.Errorf("service %s: extension %s not found", spec.ServiceName, spec.ExtensionName))
 		}
 	} else {
-		extEntry, svcName, err = findExtensionByName(disc, spec.ExtensionName)
-		if err != nil {
-			return g.failSubmit(spec, runID, err)
+		// A-09-EX-08 修复：全局阶段（ServiceName==""）仅查 GlobalExts，不回退到服务级同名扩展。
+		if disc.GlobalExts != nil {
+			extEntry = disc.GlobalExts[spec.ExtensionName]
+		}
+		if extEntry == nil {
+			return g.failSubmit(spec, runID, fmt.Errorf("global extension %s not found", spec.ExtensionName))
 		}
 	}
 	if extEntry.Meta == nil {
 		return g.failSubmit(spec, runID, fmt.Errorf("extension %s: meta.yaml parse failed, cannot trigger", spec.ExtensionName))
 	}
 	meta := extEntry.Meta
+	// A-09-EX-03 修复：网关层防御纵深门控，拒绝已禁用的扩展进入执行。
+	if meta.Enabled == nil || !*meta.Enabled {
+		return g.failSubmit(spec, runID, fmt.Errorf("extension %s is disabled", spec.ExtensionName))
+	}
 
 	// 校验/解析 actionID。
 	actionID := spec.ActionID
@@ -265,6 +271,8 @@ func (g *runGateway) recordPlannedFailed(spec RunSpec, runID string, cause error
 	}
 	planned := g.taskMgr.GetRun(runID)
 	if planned == nil {
+		// A-09-EX-04 修复：无预登记时清理 callbacks 防止泄漏（不伪造 taskMgr 历史）。
+		g.OffRunTerminal(runID)
 		return
 	}
 	if planned.IsTerminal() {

@@ -10,6 +10,7 @@ set -euo pipefail
 
 OUTPUT="${1:-dist/supd-rootfs-wolfi-glibc-amd64.tar.xz}"
 ARCH="${2:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
+WOLFI_BASE_IMAGE="${WOLFI_BASE_IMAGE:-cgr.dev/chainguard/wolfi-base:latest}"
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "错误：构建 Wolfi RootFS 需要可用的 Docker 环境。" >&2
@@ -38,8 +39,8 @@ compress_tar_stream() {
 mkdir -p "$(dirname "${OUTPUT}")"
 ABS_OUTPUT="$(cd "$(dirname "${OUTPUT}")" && pwd)/$(basename "${OUTPUT}")"
 
-echo ">>> 使用 Docker (cgr.dev/chainguard/wolfi-base, linux/${ARCH}) 构建 Wolfi glibc RootFS..."
-CID="$(docker create --platform "linux/${ARCH}" cgr.dev/chainguard/wolfi-base:latest /bin/sh -c "
+echo ">>> 使用 Docker (${WOLFI_BASE_IMAGE}, linux/${ARCH}) 构建 Wolfi glibc RootFS..."
+CID="$(docker create --platform "linux/${ARCH}" "${WOLFI_BASE_IMAGE}" /bin/sh -c "
   set -eu
   apk update
   apk add --no-cache ca-certificates-bundle curl xz jq bash

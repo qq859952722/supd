@@ -10,13 +10,10 @@ import { getNotificationTopics, pollNotificationChanges } from '@/lib/api-client
 
 export function useNotificationChanges(): { hasUnread: boolean } {
   const [hasUnread, setHasUnread] = useState(false)
-  const [epoch, setEpoch] = useState('')
-  const [seq, setSeq] = useState(0)
   const [topicVersion, setTopicVersion] = useState(0)
+  // J-03-02 修复：epoch/seq 仅作请求游标使用，不再冗余存 useState 避免每次长轮询触发无效重渲染
   const epochRef = useRef('')
   const seqRef = useRef(0)
-  epochRef.current = epoch
-  seqRef.current = seq
   const queryClient = useQueryClient()
 
   // 铃铛红点依据：任何 Topic last_seq > read_seq 即未读。
@@ -56,10 +53,8 @@ export function useNotificationChanges(): { hasUnread: boolean } {
         const prevSeq = seqRef.current
         if (res.epoch) {
           epochRef.current = res.epoch
-          setEpoch(res.epoch)
         }
         seqRef.current = res.seq
-        setSeq(res.seq)
         if (res.reload || res.seq > prevSeq) {
           // epoch 不符或新写 → 刷新铃铛红点、通知中心列表/详情与操作中心状态
           setTopicVersion((v) => v + 1)

@@ -7,6 +7,7 @@ import { Card, CardContent } from '@/components/ui/Card'
 import { Link } from 'react-router'
 import { IconRenderer } from '@/components/common/IconRenderer'
 import { useQuery } from '@tanstack/react-query'
+import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
 import { apiGet } from '@/lib/api-client'
 import { Play, Square, RotateCw, FileText, X, Loader2, Eraser, XCircle } from 'lucide-react'
 import { useState } from 'react'
@@ -170,23 +171,16 @@ function ServiceCardHistoryDialog({ serviceName, onClose }: { serviceName: strin
       exit_code: number
       started_at: string
       finished_at: string
-    }>>('/api/extensions/runs', { service: serviceName }),
+    }>>('/api/extensions/runs', { service_name: serviceName }),
     enabled: !!serviceName,
   })
 
-  const { data: logsData, isLoading: loadingLogs } = useQuery({
-    queryKey: ['run-logs-card', selectedRunId],
-    queryFn: async () => {
-      const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
-        `/api/extensions/runs/${encodeURIComponent(selectedRunId!)}/logs`,
-        { since_pos: 0 },
-      )
-      return resp
-    },
-    enabled: !!selectedRunId,
-  })
-
   const runs = Array.isArray(historyData) ? historyData : []
+  const selectedRun = runs.find((r) => r.run_id === selectedRunId) ?? null
+  const { data: logsData, isLoading: loadingLogs } = useExtensionRunLog(
+    selectedRunId,
+    selectedRun?.state === 'running' || selectedRun?.state === 'pending',
+  )
 
   return (
     <div

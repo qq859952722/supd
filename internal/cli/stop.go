@@ -70,6 +70,11 @@ func stopAllServices(client *APIClient) error {
 		if name == "" {
 			continue
 		}
+		// N-02-01 / HD-11：API 维持 400，CLI stop --all 过滤已停止状态跳过
+		if state, _ := svc["state"].(string); state == "down" || state == "failed" || state == "pending" {
+			infof("  服务 %s 已停止（状态: %s），跳过", name, state)
+			continue
+		}
 		if err := stopService(client, name); err != nil {
 			failed++
 			infof("  停止 %s 失败: %v", name, err)

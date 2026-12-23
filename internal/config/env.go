@@ -27,7 +27,7 @@ func LoadEnv(path string) (*EnvFile, error) {
 	}
 
 	ef := &EnvFile{}
-	if err := SafeUnmarshal(data, ef, DefaultSafeYAMLOptions); err != nil {
+	if err := StrictUnmarshal(data, ef, DefaultSafeYAMLOptions); err != nil {
 		return nil, fmt.Errorf("parse env file %s: %w", path, err)
 	}
 

@@ -65,14 +65,33 @@ func ListManagedPIDs() map[int]struct{} {
 	return out
 }
 
+// StartManagedCmd 在 managedSpawnMu.RLock() 屏障内启动 exec.Cmd 并注册其 PID，返回注销函数。
+// 供 archive 等无法直接依赖 core 的包注入使用（A-13-3）。
+func StartManagedCmd(cmd *exec.Cmd) (func(), error) {
+	managedSpawnMu.RLock()
+	if err := cmd.Start(); err != nil {
+		managedSpawnMu.RUnlock()
+		return nil, err
+	}
+	pid := cmd.Process.Pid
+	RegisterManagedPID(pid)
+	managedSpawnMu.RUnlock()
+	return func() { UnregisterManagedPID(pid) }, nil
+}
+
 // RunManagedCommand 启动并等待 exec.Cmd，期间将其 PID 注册到全局受管表，
 // 防止 PID 1 ZombieReaper 抢收以及孤儿治理器误判。
+// A-13-3 修复：使用 managedSpawnMu.RLock() 包裹 Start() + RegisterManagedPID()，形成 spawn 屏障。
 func RunManagedCommand(cmd *exec.Cmd) error {
-	if err := cmd.Start(); err != nil {
+	managedSpawnMu.RLock()
+	err := cmd.Start()
+	if err != nil {
+		managedSpawnMu.RUnlock()
 		return err
 	}
 	pid := cmd.Process.Pid
 	RegisterManagedPID(pid)
+	managedSpawnMu.RUnlock()
 	defer UnregisterManagedPID(pid)
 	return cmd.Wait()
 }

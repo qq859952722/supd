@@ -495,7 +495,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           build-args: |
             VERSION=${{ needs.meta.outputs.version }}
-            BUILD_TIME=${{ github.run_id }}
+            BUILD_TIME=${{ github.run_started_at }}
           # 使用 registry 缓存替代 GHA 缓存（GHA 缓存有 10GB 总量限制，
           # mode=max 在双架构下易触发 "error writing layer blob: not_found"）
           # registry 缓存存储在 GHCR 的 buildcache-<arch> tag 中，无大小限制，更可靠
@@ -560,7 +560,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           build-args: |
             VERSION=${{ needs.meta.outputs.version }}
-            BUILD_TIME=${{ github.run_id }}
+            BUILD_TIME=${{ github.run_started_at }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-debian-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-debian-${{ matrix.arch }},mode=max
 
@@ -724,8 +724,9 @@ jobs:
             echo "# 或拉取 Debian 版"
             echo "docker pull ${IMAGE}:${CURRENT_TAG}-debian"
             echo ""
-            echo "# 启动（镜像默认以非 root 系统用户 supd 运行，UID 由基础镜像自动分配；如宿主机挂载目录为 root 属主或需启用虚拟系统/用户降权，请附加 --user 0:0）"
+            echo "# 启动（镜像默认以非 root 系统用户 supd 运行；bind mount 宿主机目录通常为 root:root，故示例附加 --user 0:0；使用 named volume 时可省略）"
             echo "docker run -d --name supd \\"
+            echo "  --user 0:0 \\"
             echo "  -p 7979:7979 \\"
             echo "  -v /your/supd/config:/etc/supd \\"
             echo "  ${IMAGE}:${CURRENT_TAG}"

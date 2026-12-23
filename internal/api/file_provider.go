@@ -352,15 +352,27 @@ func strictValidateByFileNameWithBase(baseDir, path string, content []byte) erro
 		if err := config.StrictUnmarshal(content, &sc, config.DefaultSafeYAMLOptions); err != nil {
 			return err
 		}
-		return config.ValidateService(&sc)
+		if err := config.ValidateService(&sc); err != nil {
+			return err
+		}
+		expectedName := filepath.Base(filepath.Dir(path))
+		if expectedName != "." && expectedName != string(filepath.Separator) && expectedName != "services" && sc.Name != expectedName {
+			return fmt.Errorf("name: must match directory name %q, got %q", expectedName, sc.Name)
+		}
+		return nil
 	case "meta.yaml":
 		var em config.ExtensionMeta
 		if err := config.StrictUnmarshal(content, &em, config.DefaultSafeYAMLOptions); err != nil {
 			return err
 		}
+		em.TimeoutOmitted = em.TimeoutSeconds == 0
 		config.SetExtensionDefaults(&em)
 		if err := config.ValidateExtension(&em); err != nil {
 			return err
+		}
+		expectedName := filepath.Base(filepath.Dir(path))
+		if expectedName != "." && expectedName != string(filepath.Separator) && expectedName != "extensions" && em.Name != expectedName {
+			return fmt.Errorf("name: must match directory name %q, got %q", expectedName, em.Name)
 		}
 		// K-02-1 修复：文件编辑器与 validate 入口同步执行扩展作用域校验
 		return config.ValidateExtensionForScope(&em, isServiceLevelExtensionPath(path))

@@ -100,7 +100,7 @@ export default function SystemsPage() {
 
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['virtual-systems'],
-    queryFn: () => apiGet<VirtualSystemsResponse>('/api/systems'),
+    queryFn: () => apiGet<VirtualSystemsResponse>('/api/systems', undefined, true),
   })
 
   const systems = data?.systems ?? []

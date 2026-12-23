@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 )
@@ -46,8 +47,12 @@ func atomicWriteFile(path string, content []byte, perm os.FileMode) error {
 	}
 
 	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+		if serr := d.Sync(); serr != nil {
+			slog.Warn("directory fsync failed (ignored on some filesystems)", "dir", dir, "error", serr)
+		}
+		if cerr := d.Close(); cerr != nil {
+			slog.Warn("directory close failed after atomic write", "dir", dir, "error", cerr)
+		}
 	}
 	return nil
 }

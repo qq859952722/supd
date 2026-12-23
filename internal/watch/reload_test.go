@@ -1023,8 +1023,8 @@ func TestClassifyChange_GuardFieldsUIEnvSystemDescription(t *testing.T) {
 		},
 	}
 	cfgChanges := ClassifyChange("/etc/supd/config.yaml", oldCfg, newCfg)
-	assertCategoryForField(t, cfgChanges, CategoryImmediate, "env_files")
-	assertCategoryForField(t, cfgChanges, CategoryImmediate, "runtimes")
+	assertCategoryForField(t, cfgChanges, CategoryNoImpact, "env_files")
+	assertCategoryForField(t, cfgChanges, CategoryNoImpact, "runtimes")
 	assertCategoryForField(t, cfgChanges, CategoryImmediate, "settings.orphan_guard")
 	assertCategoryForField(t, cfgChanges, CategoryImmediate, "settings.storage_guard")
 

@@ -12,7 +12,8 @@ import (
 var tokenCmd = &cobra.Command{
 	Use:   "token",
 	Short: "Token 管理",
-	Long:  "管理 supd 认证 Token：生成、显示、验证。",
+	Long:    "管理 supd 认证 Token（generate/show 为本地操作，verify 通过 HTTP API 校验）：生成、显示、验证。",
+	Example: "  supd token show\n  supd token show --reveal\n  supd token generate",
 }
 
 var tokenGenerateCmd = &cobra.Command{

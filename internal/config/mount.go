@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -131,13 +132,37 @@ func ResolveMountSpecs(ownerDir string, rawMounts []string) ([]MountSpec, error)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("mounts[%d]: relative source %q escapes %q", i, src, absOwner)
 		}
-		// H-06-01 修复：解析符号链接防止相对路径通过 symlink 逃逸 ownerDir
+		// H-06-01 修复：解析符号链接防止相对路径通过 symlink 逃逸 ownerDir；
+		// 若叶子路径尚不存在，向上回溯到最近存在的祖先目录做 EvalSymlinks 边界校验。
 		if resolved, err := filepath.EvalSymlinks(joined); err == nil {
 			evalRel, rerr := filepath.Rel(evalOwner, resolved)
 			if rerr != nil || evalRel == ".." || strings.HasPrefix(evalRel, ".."+string(filepath.Separator)) {
 				return nil, fmt.Errorf("mounts[%d]: relative source %q resolves via symlink outside %q", i, src, absOwner)
 			}
 			joined = resolved
+		} else if os.IsNotExist(err) {
+			ancestor := joined
+			var tail []string
+			for {
+				parent := filepath.Dir(ancestor)
+				if parent == ancestor {
+					break
+				}
+				tail = append([]string{filepath.Base(ancestor)}, tail...)
+				ancestor = parent
+				if resolvedAnc, aerr := filepath.EvalSymlinks(ancestor); aerr == nil {
+					evalRel, rerr := filepath.Rel(evalOwner, resolvedAnc)
+					if rerr != nil || evalRel == ".." || strings.HasPrefix(evalRel, ".."+string(filepath.Separator)) {
+						return nil, fmt.Errorf("mounts[%d]: relative source %q resolves via parent symlink outside %q", i, src, absOwner)
+					}
+					joined = filepath.Join(append([]string{resolvedAnc}, tail...)...)
+					break
+				} else if !os.IsNotExist(aerr) {
+					return nil, fmt.Errorf("mounts[%d]: resolve parent of %q: %w", i, src, aerr)
+				}
+			}
+		} else {
+			return nil, fmt.Errorf("mounts[%d]: resolve source %q: %w", i, src, err)
 		}
 		specs[i].Source = joined
 	}

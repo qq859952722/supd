@@ -53,6 +53,17 @@ func clearRuntimeWarn(entry *RuntimeEntry) {
 	runtimeWarnDedup.mu.Unlock()
 }
 
+// pruneRuntimeWarnDedup 按本次活跃 runtime key 集合清理已删除/改名的去重记录（A-12-1）。
+func pruneRuntimeWarnDedup(activeKeys map[string]bool) {
+	runtimeWarnDedup.mu.Lock()
+	for k := range runtimeWarnDedup.seen {
+		if !activeKeys[k] {
+			delete(runtimeWarnDedup.seen, k)
+		}
+	}
+	runtimeWarnDedup.mu.Unlock()
+}
+
 // resetRuntimeWarnDedup 清空去重状态（测试辅助；也可用于进程内重置）。
 func resetRuntimeWarnDedup() {
 	runtimeWarnDedup.mu.Lock()

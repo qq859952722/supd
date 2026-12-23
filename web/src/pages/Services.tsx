@@ -6,7 +6,7 @@ import { useState, useMemo, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiUpload } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
-import type { ServiceState, ServicesResponse } from '@/types/service'
+import type { ServicesResponse } from '@/types/service'
 import { ServiceCard } from '@/components/service/ServiceCard'
 import { ServiceTable } from '@/components/service/ServiceTable'
 import { ServiceForm, type ServiceConfig } from '@/components/service/ServiceForm'
@@ -65,6 +65,8 @@ export function Services() {
   const queryClient = useQueryClient()
   const [viewMode, setViewMode] = useState<'table' | 'card'>('table')
   const [tagFilter, setTagFilter] = useState<string>('')
+  const [statusFilter, setStatusFilter] = useState<string>('')
+  const [sortBy, setSortBy] = useState<'name' | 'status'>('name')
   const [searchQuery, setSearchQuery] = useState('')
 
   // E-01-001 / G-03-2 修复：服务列表轮询对齐规格 10s（操作后由 invalidateQueries 即时刷新）
@@ -104,16 +106,14 @@ export function Services() {
     return Array.from(tagSet).sort()
   }, [services])
 
-  // 稳定排序：活跃服务优先（ready > up > starting > stopping > failed > down > pending），同状态按名称排
-  const statusOrder: Record<ServiceState, number> = {
-    ready: 0, up: 1, starting: 2, stopping: 3, failed: 4, down: 5, pending: 6,
-  }
-
   // 客户端过滤（REQ: 列表端点不提供过滤/排序参数，由客户端实现）
   const filteredServices = useMemo(() => {
     let result = services
     if (tagFilter) {
       result = result.filter((svc) => svc.tags?.includes(tagFilter))
+    }
+    if (statusFilter) {
+      result = result.filter((svc) => svc.status === statusFilter)
     }
     if (searchQuery) {
       const q = searchQuery.toLowerCase()
@@ -122,13 +122,15 @@ export function Services() {
         svc.tags?.some((tag) => tag.toLowerCase().includes(q))
       )
     }
+    // E-09-04 修复：默认按名称字母序排序（规格 §2.9.8），支持切换按状态排序
     return [...result].sort((a, b) => {
-      const sa = statusOrder[a.status] ?? 9
-      const sb = statusOrder[b.status] ?? 9
-      if (sa !== sb) return sa - sb
+      if (sortBy === 'status') {
+        const cmp = a.status.localeCompare(b.status)
+        if (cmp !== 0) return cmp
+      }
       return a.name.localeCompare(b.name)
     })
-  }, [services, tagFilter, searchQuery])
+  }, [services, tagFilter, statusFilter, sortBy, searchQuery])
 
   // E-02-004 修复：silent=true 避免与 onError 重复 toast，提取后端错误消息
   const startAllMutation = useMutation({
@@ -253,6 +255,30 @@ export function Services() {
         />
         <div className="flex items-center gap-2">
           <Filter className="h-4 w-4 text-[var(--color-text-tertiary)]" />
+          <Select
+            className="w-32"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            options={[
+              { value: '', label: '全部状态' },
+              { value: 'pending', label: t.status.pending },
+              { value: 'starting', label: t.status.starting },
+              { value: 'up', label: t.status.up },
+              { value: 'ready', label: t.status.ready },
+              { value: 'stopping', label: t.status.stopping },
+              { value: 'down', label: t.status.down },
+              { value: 'failed', label: t.status.failed },
+            ]}
+          />
+          <Select
+            className="w-28"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'name' | 'status')}
+            options={[
+              { value: 'name', label: '按名称' },
+              { value: 'status', label: '按状态' },
+            ]}
+          />
           <Select
             className="w-40"
             value={tagFilter}

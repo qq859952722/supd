@@ -7,6 +7,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { Link } from 'react-router'
 import { IconRenderer } from '@/components/common/IconRenderer'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
 import { apiGet, apiPost } from '@/lib/api-client'
 import { Play, Square, RotateCw, FileText, X, Loader2, Terminal, Eraser, XCircle, RefreshCw } from 'lucide-react'
 import { toast } from '@/components/ui/Toast'
@@ -121,26 +122,13 @@ function ServiceHistoryDialog({ serviceName, onClose }: { serviceName: string; o
     },
   })
 
-  // 获取选中运行的日志（运行中的任务也实时轮询）
-  const { data: logsData, isLoading: loadingLogs } = useQuery({
-    queryKey: ['run-logs', selectedRunId],
-    queryFn: async () => {
-      const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
-        `/api/extensions/runs/${encodeURIComponent(selectedRunId!)}/logs`,
-        { since_pos: 0, wait: 'true' },
-        true,
-      )
-      return resp
-    },
-    enabled: !!selectedRunId,
-    refetchInterval: (query) => {
-      const data = query.state.data
-      if (data?.has_more) return 1000
-      return false
-    },
-  })
-
+  // 获取选中运行的日志（E-05-01：增量游标 + apiLongPoll）
   const runs = Array.isArray(historyData) ? historyData : []
+  const selectedRun = runs.find((r) => r.run_id === selectedRunId) ?? null
+  const { data: logsData, isLoading: loadingLogs } = useExtensionRunLog(
+    selectedRunId,
+    selectedRun?.state === 'running' || selectedRun?.state === 'pending',
+  )
   useEscapeKey(true, onClose)
 
   return (

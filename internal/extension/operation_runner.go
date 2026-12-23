@@ -148,7 +148,7 @@ func (r *OperationRunner) beginExecution(opID string, params []byte) (*opExec, *
 	}
 	compact, err := normalizeParams(params)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrOperationParamInvalid, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrOperationParamInvalid, err)
 	}
 
 	executionID := uuid.Must(uuid.NewV7()).String() // execution UUIDv7（设计稿 §五/§七.2）
@@ -410,6 +410,9 @@ func (r *OperationRunner) submitOne(ctx context.Context, data *opExec, s opSubmi
 			if err := r.store.UpdateRunState(context.Background(), s.runID, string(TaskFailed), nil, &now); err != nil {
 				r.logger.Warn("update rejected operation run state failed", "run_id", s.runID, "error", err)
 			}
+		}
+		if unreg, ok := r.gateway.(interface{ OffRunTerminal(string) }); ok {
+			unreg.OffRunTerminal(s.runID)
 		}
 		// 用 finish()（sync.Once）而非直接 close：SubmitRun 拒绝路径若已同步
 		// 触发过终态回调（recordPlannedFailed 收口），close 会 double-close panic。

@@ -664,11 +664,42 @@ func (t *ActionTracker) UpdatePolicy(policy ConcurrencyPolicy, debounceMs int) {
 	}
 }
 
-// MarkDraining 标记关机阶段。调用方应在提交新扩展任务前检查 IsDraining。
+// MarkDraining 标记关机阶段，并取消/清空尚未启动的 serialize/debounce pending 任务（B-05-EX-07）。
+// 调用方应在提交新扩展任务前检查 IsDraining。
 func (m *ConcurrencyManager) MarkDraining() {
 	m.mu.Lock()
 	m.draining = true
+	trackers := make([]*ActionTracker, 0, len(m.trackers))
+	for _, t := range m.trackers {
+		trackers = append(trackers, t)
+	}
 	m.mu.Unlock()
+
+	for _, t := range trackers {
+		t.cancelPendingOnly()
+	}
+}
+
+func (t *ActionTracker) cancelPendingOnly() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.debouncer != nil {
+		t.debouncer.Stop()
+	}
+	for _, pending := range t.pendingRuns {
+		select {
+		case pending.resultCh <- applyResult{result: &RunResult{RunID: pending.runID, State: TaskCanceled}}:
+		default:
+		}
+	}
+	t.pendingRuns = nil
+	if t.debouncePending != nil {
+		select {
+		case t.debouncePending.resultCh <- applyResult{result: &RunResult{RunID: t.debouncePending.runID, State: TaskCanceled}}:
+		default:
+		}
+		t.debouncePending = nil
+	}
 }
 
 // IsDraining 返回是否已进入关机阶段。
@@ -767,31 +798,32 @@ func (m *ConcurrencyManager) RemoveExtension(serviceName, extName string) {
 }
 
 // WaitForAllRunning 等待所有运行中任务结束，最多等待 timeout
-// B-04-002 修复：关机流程需要等待扩展任务结束，避免孤儿进程
-// 返回仍在运行的任务数量
+// B-04-002 / B-05-EX-07 修复：循环收集直到无运行中任务或 deadline 到期，防止遗漏快照后被提升的任务。
 func (m *ConcurrencyManager) WaitForAllRunning(timeout time.Duration) int {
-	m.mu.RLock()
-	var dones []chan struct{}
-	for _, tracker := range m.trackers {
-		dones = append(dones, tracker.collectDones()...)
-	}
-	m.mu.RUnlock()
+	deadlineTimer := time.NewTimer(timeout)
+	defer deadlineTimer.Stop()
+	for {
+		m.mu.RLock()
+		var dones []chan struct{}
+		for _, tracker := range m.trackers {
+			dones = append(dones, tracker.collectDones()...)
+		}
+		m.mu.RUnlock()
 
-	if len(dones) == 0 {
-		return 0
-	}
+		if len(dones) == 0 {
+			return 0
+		}
 
-	deadline := time.After(timeout)
-	remaining := len(dones)
-	for _, done := range dones {
-		select {
-		case <-done:
-			remaining--
-		case <-deadline:
-			return remaining
+		remaining := len(dones)
+		for _, done := range dones {
+			select {
+			case <-done:
+				remaining--
+			case <-deadlineTimer.C:
+				return remaining
+			}
 		}
 	}
-	return 0
 }
 
 // collectDones 收集本 tracker 所有运行中任务的 done 通道（用于关机等待）
