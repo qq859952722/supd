@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	stderrors "errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -147,11 +149,15 @@ func (s *Server) handleRefreshStorage(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, guardMaxBodyBytes)
 	var req StorageRefreshRequest
-	if r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	// D-03-001 修复：使用 json.Decoder 识别 io.EOF 空体，兼容 chunked 传输空请求体（ContentLength=-1）
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !stderrors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if stderrors.As(err, &maxErr) {
+			respondError(w, errors.ErrFileTooLarge, "request body too large")
 			return
 		}
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return
 	}
 	entries, err := s.storageGuard.RefreshService(strings.TrimSpace(req.Service))
 	if err != nil {

@@ -29,7 +29,7 @@ const (
 //   - 其他 → DisplayActive
 func GetDisplayState(meta *config.ExtensionMeta) ExtensionDisplayState {
 	// enabled=false → DisplayDisabled
-	if meta.Enabled != nil && !*meta.Enabled {
+	if !meta.IsEnabled() {
 		return DisplayDisabled
 	}
 

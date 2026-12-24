@@ -71,14 +71,14 @@ func ValidateUpload(w http.ResponseWriter, r *http.Request, maxUploadMB int) (*U
 			"invalid filename after sanitization")
 	}
 
-	// 4. 检查文件名不含 ..
-	if strings.Contains(filename, "..") {
+	// 4. H-03-001 修复：仅拒绝独立 ".." 路径段，允许合法文件名（如 a..b.yaml）
+	if filename == ".." || strings.ContainsAny(filename, `/\`) {
 		// I-03-002 修复：Close 错误记录日志，便于诊断资源清理失败
 		if err := file.Close(); err != nil {
 			slog.Warn("close upload file failed", "filename", header.Filename, "error", err)
 		}
 		return nil, errors.NewServiceError(errors.ErrFileAccessDenied,
-			fmt.Sprintf("filename contains '..': %s", header.Filename))
+			fmt.Sprintf("invalid filename: %s", header.Filename))
 	}
 
 	// 5. 获取实际文件大小（G-04-001 修复：优先流式计数 + Seek 复用 multipart.File，避免 100MB 全量读入内存）
@@ -104,14 +104,18 @@ func ValidateUpload(w http.ResponseWriter, r *http.Request, maxUploadMB int) (*U
 		header.Size = size
 	}
 
-	// 6. 再次校验大小
-	if size > int64(MaxUploadSize) || (maxBytes > 0 && size > maxBytes) {
+	// 6. 再次校验大小（O-05-001 修复：报错信息使用实际配置上限）
+	effectiveLimit := int64(MaxUploadSize)
+	if maxBytes > 0 && maxBytes < effectiveLimit {
+		effectiveLimit = maxBytes
+	}
+	if size > effectiveLimit {
 		// I-03-002 修复：Close 错误记录日志，便于诊断资源清理失败
 		if err := file.Close(); err != nil {
 			slog.Warn("close upload file failed", "filename", header.Filename, "error", err)
 		}
 		return nil, errors.NewServiceError(errors.ErrFileTooLarge,
-			fmt.Sprintf("file size %d bytes exceeds limit %d bytes", size, MaxUploadSize))
+			fmt.Sprintf("file size %d bytes exceeds limit %d bytes", size, effectiveLimit))
 	}
 
 	return &UploadResult{

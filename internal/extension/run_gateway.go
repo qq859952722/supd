@@ -86,10 +86,11 @@ type runGateway struct {
 	discovery  *watch.DiscoveryResult // 供解析扩展 meta；宿主在热重载时更新引用
 
 	mu         sync.Mutex
-	callbacks  map[string]func(TerminalResult) // runID -> 尚未触发的回调
-	cached     map[string]TerminalResult       // runID -> 终态先于注册时缓存的结果
-	fired      map[string]bool                 // runID -> 终态回调已投递
-	firedOrder []string                        // fired 插入序，用于有界淘汰
+	callbacks   map[string]func(TerminalResult) // runID -> 尚未触发的回调
+	cached      map[string]TerminalResult       // runID -> 终态先于注册时缓存的结果
+	cachedOrder []string                        // G-02-001 修复：cached 插入序，用于有界淘汰
+	fired       map[string]bool                 // runID -> 终态回调已投递
+	firedOrder  []string                        // fired 插入序，用于有界淘汰
 }
 
 // NewRunGateway 创建 RunGateway。
@@ -163,8 +164,7 @@ func (g *runGateway) SubmitRun(spec RunSpec, runID string) (bool, error) {
 		return g.failSubmit(spec, runID, fmt.Errorf("extension %s: meta.yaml parse failed, cannot trigger", spec.ExtensionName))
 	}
 	meta := extEntry.Meta
-	// A-09-EX-03 修复：网关层防御纵深门控，拒绝已禁用的扩展进入执行。
-	if meta.Enabled == nil || !*meta.Enabled {
+	if !meta.IsEnabled() {
 		return g.failSubmit(spec, runID, fmt.Errorf("extension %s is disabled", spec.ExtensionName))
 	}
 
@@ -331,6 +331,15 @@ func (g *runGateway) emitTerminal(runID string, tr TerminalResult) {
 		return
 	}
 	// 未注册回调：缓存结果，待 OnRunTerminal 注册时补调（先终态后注册）。
+	// G-02-001 修复：限制 cached 容量上限（复用 maxFiredCache），防止无注册回调长期堆积
+	if _, exists := g.cached[runID]; !exists {
+		if len(g.cachedOrder) >= maxFiredCache {
+			oldest := g.cachedOrder[0]
+			g.cachedOrder = g.cachedOrder[1:]
+			delete(g.cached, oldest)
+		}
+		g.cachedOrder = append(g.cachedOrder, runID)
+	}
 	g.cached[runID] = tr
 	g.mu.Unlock()
 }

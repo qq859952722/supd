@@ -265,7 +265,7 @@ func (g *DependencyGraph) DetectSelfReference() []string {
 
 // GetDependents 获取依赖指定服务的所有服务（反向依赖）
 // 用于停止时按反序停止
-// REQ-F-005: 停止时按依赖反序停止（被依赖的先停）
+// REQ-F-005: 停止时按依赖反序停止（依赖方先停，被依赖方后停）
 func (g *DependencyGraph) GetDependents(name string) []string {
 	var result []string
 	for svc, deps := range g.services {
@@ -360,8 +360,7 @@ func (g *DependencyGraph) ReverseLayers() [][]string {
 	return reversed
 }
 
-// ReverseOrder 按依赖反序返回服务列表（停止顺序）
-// 被依赖的先停
+// ReverseOrder 按依赖反序返回服务列表（停止顺序：依赖方先停，被依赖方后停）
 // REQ-F-005: 停止时按依赖反序停止
 func (g *DependencyGraph) ReverseOrder() []string {
 	layers, cycle := g.TopologicalSort()

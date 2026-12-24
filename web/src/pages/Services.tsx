@@ -408,9 +408,16 @@ export function Services() {
         </div>
       )}
 
-      {/* 导入版本对比确认弹窗 */}
+      {/* 导入版本对比确认弹窗（E-03-001 修复：改为受控 Dialog，避免 Escape/遮罩关闭后无法再打开） */}
       {showImportDialog && importPreview && importFile && (
-        <Dialog defaultOpen>
+        <Dialog
+          open={showImportDialog}
+          onOpenChange={(open) => {
+            if (!open) {
+              setShowImportDialog(false)
+            }
+          }}
+        >
           <DialogContent className="max-w-lg">
             <DialogHeader>
               <DialogTitle>导入服务 — 版本对比</DialogTitle>

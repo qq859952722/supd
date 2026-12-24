@@ -328,49 +328,59 @@ export default function NotificationsPage() {
               const time = item.last_activity_at ?? item.created_at
               return (
                 <div key={item.id}>
-                  <button
-                    onClick={() => handleExpand(item.id)}
-                    className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-[var(--color-surface-hover)]"
-                  >
-                    <KindIcon kind={item.kind} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium text-[var(--color-text-primary)]">{item.source_name}</span>
-                        <Badge variant="secondary">{kindLabel(item.kind)}</Badge>
-                        {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--color-accent-danger)]" title={t.notifications.unreadDot} />}
+                  <div className="flex w-full items-center gap-1 px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)]">
+                    <button
+                      type="button"
+                      onClick={() => handleExpand(item.id)}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    >
+                      <KindIcon kind={item.kind} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-sm font-medium text-[var(--color-text-primary)]">{item.source_name}</span>
+                          <Badge variant="secondary">{kindLabel(item.kind)}</Badge>
+                          {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--color-accent-danger)]" title={t.notifications.unreadDot} />}
+                        </div>
+                        <div className="mt-0.5 truncate text-xs text-[var(--color-text-secondary)]">
+                          {item.last_content || t.notifications.noDetail}
+                        </div>
                       </div>
-                      <div className="mt-0.5 truncate text-xs text-[var(--color-text-secondary)]">
-                        {item.last_content || t.notifications.noDetail}
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        <span className="font-mono text-xs text-[var(--color-text-tertiary)]">{fmtTime(time)}</span>
+                        <span className="text-[10px] text-[var(--color-text-tertiary)]">{t.notifications.notificationsCount.replace('{n}', String(item.last_seq))}</span>
                       </div>
-                    </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1">
-                      <span className="font-mono text-xs text-[var(--color-text-tertiary)]">{fmtTime(time)}</span>
-                      <span className="text-[10px] text-[var(--color-text-tertiary)]">{t.notifications.notificationsCount.replace('{n}', String(item.last_seq))}</span>
-                    </div>
+                    </button>
                     <div className="flex shrink-0 items-center gap-1">
                       {item.execution_id && (
                         <button
+                          type="button"
                           title={t.operations.topicLink}
+                          aria-label={t.operations.topicLink}
                           className="rounded p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-brand-primary)]"
-                          onClick={(e) => {
-                            // 跳转操作中心并打开该 Topic 对应的执行详情（与执行抽屉的"关联通知"链接对称）
-                            e.stopPropagation()
-                            navigate(`/operations?execution=${encodeURIComponent(item.execution_id!)}`)
-                          }}
+                          onClick={() => navigate(`/operations?execution=${encodeURIComponent(item.execution_id!)}`)}
                         >
                           <AlertOctagon className="h-3 w-3" />
                         </button>
                       )}
                       <button
+                        type="button"
                         title={t.notifications.delete}
+                        aria-label={t.notifications.delete}
                         className="rounded p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-error)]"
-                        onClick={(e) => { e.stopPropagation(); setConfirmDelete(item) }}
+                        onClick={() => setConfirmDelete(item)}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
-                      {isSelected ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                      <button
+                        type="button"
+                        aria-label={isSelected ? '收起' : '展开'}
+                        onClick={() => handleExpand(item.id)}
+                        className="rounded p-0.5 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)]"
+                      >
+                        {isSelected ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                      </button>
                     </div>
-                  </button>
+                  </div>
 
                   {/* 页内展开详情（seq 正序不可变通知列表） */}
                   {isSelected && (

@@ -485,9 +485,9 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// D-07-001 修复：写入 service.yaml 前执行严格 YAML 解析与 ValidateService 校验
+	// D-07-001 / D-07-002 修复：写入 service.yaml 前执行严格 YAML 解析（拒绝未知字段）与 ValidateService 校验
 	var parsedSvc config.ServiceConfig
-	if err := config.SafeUnmarshal([]byte(req.Content), &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
+	if err := config.StrictUnmarshal([]byte(req.Content), &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("invalid service.yaml syntax: %v", err))
 		return
 	}
@@ -555,11 +555,20 @@ func (s *Server) handleSaveServiceEnv(w http.ResponseWriter, r *http.Request) {
 	// N-01-001: 限制请求体大小，防止超大请求 DoS
 	r.Body = http.MaxBytesReader(w, r.Body, MaxConfigSize)
 	if err := json.NewDecoder(r.Body).Decode(&envFile); err != nil {
+		var maxErr *http.MaxBytesError
+		if stderrors.As(err, &maxErr) {
+			respondError(w, errors.ErrFileTooLarge, "request body too large")
+			return
+		}
 		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid request body: %v", err))
 		return
 	}
 	if envFile.Env == nil {
 		envFile.Env = make(map[string]config.EnvVar)
+	}
+	if err := config.ValidateEnv(&envFile); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
+		return
 	}
 
 	// 确定环境变量文件路径

@@ -188,7 +188,7 @@ export function MountListEditor({ value, onChange, scope, serviceName }: MountLi
                         onClick={() => updateRow(idx, { readOnly: true })}
                         className={`inline-flex items-center gap-1 px-2.5 text-xs font-medium whitespace-nowrap transition-colors border-l border-[var(--color-border-secondary)] ${
                           row.readOnly
-                            ? 'bg-amber-600 text-white'
+                            ? 'bg-amber-700 text-white'
                             : 'bg-[var(--color-surface-secondary)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
                         }`}
                         title="只读模式 (ro)"

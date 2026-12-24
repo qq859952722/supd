@@ -74,11 +74,22 @@ func runExport(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("创建输出文件失败: %w", err)
 	}
-	defer f.Close()
+	// C-01-001 修复：检查 Close 错误，并在写入/关闭失败时清理半成品文件
+	writeOK := false
+	defer func() {
+		if !writeOK {
+			_ = os.Remove(exportOutput)
+		}
+	}()
 
 	if _, err := io.Copy(f, resp.Body); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("写入输出文件失败: %w", err)
 	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("关闭输出文件失败: %w", err)
+	}
+	writeOK = true
 
 	infof("已导出到 %s", exportOutput)
 	return nil

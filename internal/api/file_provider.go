@@ -17,6 +17,7 @@ import (
 
 type OsFileProvider struct {
 	mu            sync.RWMutex
+	histMu        sync.Mutex // R-01-001 修复：串行化文件历史快照编号与淘汰
 	BaseDir       string
 	PathValidator *PathValidator
 	HistoryDir    string // /var/lib/supd/history
@@ -360,7 +361,7 @@ func strictValidateByFileNameWithBase(baseDir, path string, content []byte) erro
 			return fmt.Errorf("name: must match directory name %q, got %q", expectedName, sc.Name)
 		}
 		return nil
-	case "meta.yaml":
+	case "meta.yaml", "meta.yml":
 		var em config.ExtensionMeta
 		if err := config.StrictUnmarshal(content, &em, config.DefaultSafeYAMLOptions); err != nil {
 			return err
@@ -378,7 +379,10 @@ func strictValidateByFileNameWithBase(baseDir, path string, content []byte) erro
 		return config.ValidateExtensionForScope(&em, isServiceLevelExtensionPath(path))
 	case "env.yaml":
 		var ef config.EnvFile
-		return config.StrictUnmarshal(content, &ef, config.DefaultSafeYAMLOptions)
+		if err := config.StrictUnmarshal(content, &ef, config.DefaultSafeYAMLOptions); err != nil {
+			return err
+		}
+		return config.ValidateEnv(&ef)
 	case "config.yaml":
 		// K-04-3：仅对根 config.yaml（及单测传入的 "/config.yaml"/"config.yaml"）按主配置校验，
 		// 避免 services/extensions/env/assets/systems 业务子目录中的同名 config.yaml 被误当主配置校验
@@ -433,6 +437,9 @@ func (p *OsFileProvider) saveHistory(path string) {
 		return
 	}
 	histDir := filepath.Join(p.HistoryDir, relPath)
+	// R-01-001 修复：串行化版本号递增与旧版本淘汰，防止并发碰撞覆写
+	p.histMu.Lock()
+	defer p.histMu.Unlock()
 	if err := os.MkdirAll(histDir, 0755); err != nil {
 		slog.Warn("create history dir failed", "dir", histDir, "err", err)
 		return
@@ -461,9 +468,21 @@ func (p *OsFileProvider) saveHistory(path string) {
 	if maxVersions <= 0 {
 		maxVersions = config.DefaultFileHistoryVersions
 	}
-	// 重新读取目录（含刚写入的新版本），超限时删除最旧版本
+	// 重新读取目录（含刚写入的新版本），超限时按整数版本号升序删除最旧版本（避免 "v1000" < "v999" 误删最新）
 	if entries, err := os.ReadDir(histDir); err == nil && len(entries) > maxVersions {
+		parseHistVer := func(name string) (int, bool) {
+			var ver int
+			if _, err := fmt.Sscanf(name, "v%d", &ver); err == nil {
+				return ver, true
+			}
+			return 0, false
+		}
 		sort.Slice(entries, func(i, j int) bool {
+			vi, oki := parseHistVer(entries[i].Name())
+			vj, okj := parseHistVer(entries[j].Name())
+			if oki && okj && vi != vj {
+				return vi < vj
+			}
 			return entries[i].Name() < entries[j].Name()
 		})
 		// 删除最旧的 (len - maxVersions) 个版本

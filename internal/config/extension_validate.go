@@ -313,8 +313,8 @@ func validateTriggers(triggers *Triggers, actionIDs map[string]bool) error {
 			if s.RetryOnFailure.MaxRetries < 0 {
 				return fmt.Errorf("triggers.on_schedule[%d].retry_on_failure.max_retries: must be non-negative, got %d", i, s.RetryOnFailure.MaxRetries)
 			}
-			if s.RetryOnFailure.IntervalMinutes < 0 {
-				return fmt.Errorf("triggers.on_schedule[%d].retry_on_failure.interval_minutes: must be non-negative, got %d", i, s.RetryOnFailure.IntervalMinutes)
+			if s.RetryOnFailure.IntervalMinutes < 1 {
+				return fmt.Errorf("triggers.on_schedule[%d].retry_on_failure.interval_minutes: must be >= 1, got %d", i, s.RetryOnFailure.IntervalMinutes)
 			}
 		}
 	}

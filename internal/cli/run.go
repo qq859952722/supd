@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -70,6 +72,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 	if loc, err := time.LoadLocation(tz); err == nil {
 		time.Local = loc
+	}
+	if tz != "Asia/Shanghai" {
+		// F-05-001 修复：明确提示双时区语义（cron 调度与 SUPD_TRIGGER_TIME 按规格固定 Asia/Shanghai）
+		slog.Info("时区配置提示：日志使用 TZ="+tz+"，但 cron 调度与 SUPD_TRIGGER_TIME 固定为 Asia/Shanghai")
 	}
 
 	dir := getWorkDir()
@@ -527,7 +533,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 			urls := enumerateAccessURLs(actual)
 			infof("%s", formatListenSummary(actual, urls))
 			slog.Info("HTTP 服务器已监听", "addr", actual, "access_urls", urls)
-		}); err != nil {
+		}); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			// P-03-001 修复：优雅关机返回 http.ErrServerClosed 为正常退出，不打 ERROR
 			slog.Error("HTTP 服务器异常退出", "error", err)
 			cancel()
 		}
@@ -624,6 +631,30 @@ func runRun(cmd *cobra.Command, args []string) error {
 	reloadMgr := watch.NewReloadManager(watch.NewDiscovery(dir, logDir, cfg.ExtensionDirs...))
 	apiServer.SetReloadManager(reloadMgr)
 	svcOperator.ReloadManager = reloadMgr
+	// F-06-001 / R-2 修复：PUT /api/settings 立即通过并发安全 setter 同步关机预算、扩展超时、保留期与运行时映射，
+	// 不从 HTTP goroutine 无锁覆写 Bootstrap 使用的 result.Config / result.RuntimeRegistry。
+	apiServer.SetConfigUpdatedHook(func(newCfg *config.Config) {
+		if newCfg == nil {
+			return
+		}
+		var discRuntimes map[string]string
+		if curDisc := svcOperator.GetDiscovery(); curDisc != nil {
+			discRuntimes = curDisc.Runtimes
+		}
+		if shutdownCoord != nil {
+			shutdownCoord.SetGraceSeconds(newCfg.Settings.ShutdownGraceSeconds)
+		}
+		if dispatcher != nil {
+			dispatcher.SetGlobalEnvFiles(newCfg.EnvFiles)
+			dispatcher.SetRuntimes(newCfg.Runtimes, discRuntimes)
+			dispatcher.SetHardLimitSeconds(newCfg.Settings.ExtensionHardLimitSeconds)
+			dispatcher.SetDefaultTimeoutSeconds(newCfg.Settings.ExtensionDefaultTimeoutSeconds)
+		}
+		config.SetExtensionHardLimit(newCfg.Settings.ExtensionHardLimitSeconds)
+		if taskMgr != nil && newCfg.Settings.RunHistoryRetentionSeconds > 0 {
+			taskMgr.SetRetentionDuration(time.Duration(newCfg.Settings.RunHistoryRetentionSeconds) * time.Second)
+		}
+	})
 	apiServer.SetReloadCallback(func(source string) *api.ReloadCallbackResult {
 		return applyReload(result, dir, logDir, reloadMgr,
 			serviceLifecycleTrigger, supdLifecycleTrigger,
@@ -675,6 +706,10 @@ shutdown:
 	if err := shutdownCoord.GracefulShutdown(graceCtx); err != nil {
 		slog.Error("优雅退出出错", "error", err)
 	}
+
+	// R-02-001 修复：先停止护卫协程（Stop 幂等），确保收尾通知不再写入已关闭的 dbStore
+	orphanGuard.Stop()
+	storageGuard.Stop()
 
 	// 排空 writer 队列并关闭存储，纳入 shutdown_grace_seconds 剩余预算（A-13-2 修复）。
 	if dbStore != nil {

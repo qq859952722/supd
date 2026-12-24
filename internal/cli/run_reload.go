@@ -177,14 +177,20 @@ func applyReload(
 			result.Config = newCfg
 			// K-03-1 修复：同步刷新 RuntimeRegistry，避免后续重启服务仍引用旧运行时路径
 			result.RuntimeRegistry = config.BuildRegistryAt(baseDir, newCfg.Runtimes, newDiscovery.Runtimes)
-			// K-04-1 修复：兑现全部立即生效全局 settings（日志级别/轮转、关机预算、扩展硬上限/默认超时）
-			logging.SetSupdLogLevel(newCfg.Settings.LogLevel)
-			logging.SetSupdLogRotation(newCfg.Settings.LogMaxSizeMB, newCfg.Settings.LogMaxFiles)
-			if shutdownCoord != nil {
-				shutdownCoord.SetGraceSeconds(newCfg.Settings.ShutdownGraceSeconds)
-			}
+			// K-04-1 / R-2 修复：日志级别/轮转、关机预算、扩展超时与保留期由 apiServer.UpdateConfig + configUpdatedHook 统一同步；
+			// 此处仅补充更新依赖 newDiscovery 的 RuntimeRegistry 与 dispatcher runtimes 映射。
 			if apiServer != nil {
 				apiServer.UpdateConfig(newCfg)
+			} else {
+				logging.SetSupdLogLevel(newCfg.Settings.LogLevel)
+				logging.SetSupdLogRotation(newCfg.Settings.LogMaxSizeMB, newCfg.Settings.LogMaxFiles)
+				if shutdownCoord != nil {
+					shutdownCoord.SetGraceSeconds(newCfg.Settings.ShutdownGraceSeconds)
+				}
+				config.SetExtensionHardLimit(newCfg.Settings.ExtensionHardLimitSeconds)
+				if taskMgr != nil && newCfg.Settings.RunHistoryRetentionSeconds > 0 {
+					taskMgr.SetRetentionDuration(time.Duration(newCfg.Settings.RunHistoryRetentionSeconds) * time.Second)
+				}
 			}
 			// A-13-2 修复：若热重载启用了孤儿治理，幂等启动 ZombieReaper（切回 disabled 不可 Stop，Linux subreaper 不可逆）
 			if reaper != nil && orphanGuard != nil && orphanGuard.IsActive() {
@@ -195,15 +201,6 @@ func applyReload(
 				dispatcher.SetRuntimes(newCfg.Runtimes, newDiscovery.Runtimes)
 				dispatcher.SetHardLimitSeconds(newCfg.Settings.ExtensionHardLimitSeconds)
 				dispatcher.SetDefaultTimeoutSeconds(newCfg.Settings.ExtensionDefaultTimeoutSeconds)
-			}
-			// K-04-3：热重载确认采用新主配置后显式同步全局扩展硬上限
-			config.SetExtensionHardLimit(newCfg.Settings.ExtensionHardLimitSeconds)
-			if taskMgr != nil && newCfg.Settings.RunHistoryRetentionSeconds > 0 {
-				retentionDays := newCfg.Settings.RunHistoryRetentionSeconds / 86400
-				if retentionDays <= 0 {
-					retentionDays = extension.DefaultTaskRetentionDays
-				}
-				taskMgr.SetRetentionDays(retentionDays)
 			}
 		}
 	}
@@ -318,7 +315,8 @@ func applyReload(
 			"message": de.Message,
 		})
 	}
-	if len(errDetails) == 0 && len(reloadResult.Errors) > 0 {
+	// C-01-001 修复：无论 newDiscovery.Errors 是否为空，均合并 config.yaml 加载错误到 errDetails
+	if len(reloadResult.Errors) > 0 {
 		for _, re := range reloadResult.Errors {
 			errDetails = append(errDetails, map[string]string{
 				"path":    "config.yaml",
@@ -340,7 +338,7 @@ func applyReload(
 func registerCronJobs(cronScheduler *extension.CronScheduler, discovery *watch.DiscoveryResult) {
 	// 全局扩展
 	for extName, extEntry := range discovery.GlobalExts {
-		if extEntry.Meta == nil || extEntry.Meta.Enabled == nil || !*extEntry.Meta.Enabled {
+		if !extEntry.Meta.IsEnabled() {
 			continue
 		}
 		for _, schedule := range extEntry.Meta.Triggers.OnSchedule {
@@ -357,7 +355,7 @@ func registerCronJobs(cronScheduler *extension.CronScheduler, discovery *watch.D
 	// 服务级扩展
 	for _, svcEntry := range discovery.Services {
 		for extName, extEntry := range svcEntry.Extensions {
-			if extEntry.Meta == nil || extEntry.Meta.Enabled == nil || !*extEntry.Meta.Enabled {
+			if !extEntry.Meta.IsEnabled() {
 				continue
 			}
 			for _, schedule := range extEntry.Meta.Triggers.OnSchedule {

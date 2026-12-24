@@ -103,7 +103,7 @@ func (p *CoreExtensionProvider) extEntryToInfo(name string, extEntry *watch.Exte
 		return info
 	}
 	meta := extEntry.Meta
-	enabled := meta.Enabled != nil && *meta.Enabled
+	enabled := meta.IsEnabled()
 	displayState := string(extension.GetDisplayState(meta))
 	triggerType := extension.GetTriggerType(meta)
 
@@ -353,8 +353,8 @@ func (p *CoreExtensionProvider) DeleteExtension(name string, service string) err
 
 	dir := filepath.Dir(info.ConfigPath)
 
-	// N-03-1 修复：删除前备份到 .bak.<timestamp>/，与导入流程一致
-	backupDir := dir + ".bak." + time.Now().Format("20060102-150405")
+	// N-03-1 / R-04-001 修复：删除前备份到 .bak.<timestamp>/（含纳秒防同秒冲突），与导入流程一致
+	backupDir := dir + ".bak." + time.Now().Format("20060102-150405.000000000")
 	if err := os.Rename(dir, backupDir); err != nil {
 		return fmt.Errorf("failed to backup extension before delete: %w", err)
 	}
@@ -395,6 +395,9 @@ func cleanupOldBackups(parentDir, prefix string) {
 }
 
 func (p *CoreExtensionProvider) SaveExtensionEnv(name string, envData *config.EnvFile, service string) error {
+	if err := config.ValidateEnv(envData); err != nil {
+		return errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+	}
 	// 修复多服务同名扩展误操作：service 非空时按服务作用域精确查找，
 	// 避免将 env.yaml 写入到错误服务的扩展目录。
 	info, ok := p.GetExtensionForService(service, name)
@@ -432,7 +435,7 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 		return nil, fmt.Errorf("extension %s has no meta", name)
 	}
 	// WP2-01：对齐 §2.2.14，enabled: false 的扩展完全不工作，不触发、不执行
-	if info.Meta.Enabled != nil && !*info.Meta.Enabled {
+	if !info.Meta.IsEnabled() {
 		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("extension %s is disabled", name))
 	}
 

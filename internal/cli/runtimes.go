@@ -127,6 +127,10 @@ func runRuntimesRemove(cmd *cobra.Command, args []string) error {
 	if runtimesMap == nil {
 		runtimesMap = make(map[string]string)
 	}
+	// F-07-002 修复：移除不存在的运行时别名时返回明确错误
+	if _, exists := runtimesMap[name]; !exists {
+		return fmt.Errorf("运行时 %s 不存在", name)
+	}
 	delete(runtimesMap, name)
 
 	var result map[string]any

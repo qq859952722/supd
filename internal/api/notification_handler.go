@@ -104,8 +104,8 @@ func (s *Server) handleGetTopic(w http.ResponseWriter, r *http.Request) {
 	limit := topicsDetailDefaultLimit
 	if lv := r.URL.Query().Get("limit"); lv != "" {
 		v, err := strconv.Atoi(lv)
-		if err != nil || v < 0 {
-			respondError(w, svcerr.ErrInvalidRequest, "invalid limit parameter")
+		if err != nil || v < 1 {
+			respondError(w, svcerr.ErrInvalidRequest, "invalid limit parameter: must be >= 1")
 			return
 		}
 		if v > topicsDetailMaxLimit {

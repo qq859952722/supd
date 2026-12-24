@@ -123,6 +123,11 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrFileNotFound, "file not found")
 		return
 	}
+	if info.IsDir() {
+		// D-04-001 修复：读取目录返回 400 而非 404
+		respondError(w, errors.ErrInvalidRequest, "path is a directory, not a file")
+		return
+	}
 	if info.Size() > MaxReadFileSize {
 		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("file size %d bytes exceeds read limit %d bytes", info.Size(), MaxReadFileSize))
 		return
@@ -213,7 +218,7 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 // 决定 FileWriteResponse.ReloadState 返回 queued 还是 skipped。
 func isReloadableConfigFile(path string) bool {
 	switch strings.ToLower(filepath.Base(path)) {
-	case "service.yaml", "meta.yaml", "env.yaml", "config.yaml":
+	case "service.yaml", "meta.yaml", "meta.yml", "env.yaml", "config.yaml", "system.yaml":
 		return true
 	default:
 		return false
@@ -260,6 +265,16 @@ func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		// D-04-001 修复：新建文件时若同名文件已存在，返回 409 Conflict（覆盖请使用 PUT /api/files）
+		if _, statErr := os.Stat(validatedPath); statErr == nil {
+			respondJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]string{
+					"code":    string(errors.ErrInvalidRequest),
+					"message": "file already exists; use PUT /api/files to overwrite",
+				},
+			})
+			return
+		}
 		content := []byte(req.Content)
 		// D-04-1 修复：新建配置文件与 PUT 保持对称校验，拒绝非法 YAML/配置落盘
 		if len(content) > 0 {

@@ -39,7 +39,7 @@ func TestParseHexIP_IPv6(t *testing.T) {
 		{"all zeros", "00000000000000000000000000000000", "::"},
 		{"IPv4 mapped 127.0.0.1", "0000000000000000FFFF00000100007F", "127.0.0.1"},
 		{"IPv4 mapped 0.0.0.0", "0000000000000000FFFF000000000000", "0.0.0.0"},
-		{"unknown ipv6 returns ::", "0102030405060708090A0B0C0D0E0F10", "::"},
+		{"full ipv6 decode", "0102030405060708090A0B0C0D0E0F10", "403:201:807:605:c0b:a09:100f:e0d"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

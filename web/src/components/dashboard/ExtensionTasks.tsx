@@ -24,6 +24,7 @@ interface ExtensionSummary {
 interface RunEntry {
   run_id: string
   extension_name: string
+  service_name?: string
   state: string
   action_id?: string
   started_at?: string
@@ -99,7 +100,7 @@ export function ExtensionTasks() {
               {running.slice(0, 5).map((run) => (
                 <Link
                   key={run.run_id}
-                  to={`/extensions/${run.extension_name}`}
+                  to={`/extensions/${encodeURIComponent(run.extension_name)}${run.service_name ? `?service=${encodeURIComponent(run.service_name)}` : ''}`}
                   className="flex items-center justify-between rounded border border-[var(--color-border-primary)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
                 >
                   <span className="font-mono text-[var(--color-text-primary)]">
@@ -126,7 +127,7 @@ export function ExtensionTasks() {
               {completed.map((run) => (
                 <Link
                   key={run.run_id}
-                  to={`/extensions/${run.extension_name}`}
+                  to={`/extensions/${encodeURIComponent(run.extension_name)}${run.service_name ? `?service=${encodeURIComponent(run.service_name)}` : ''}`}
                   className="flex items-center justify-between rounded border border-[var(--color-border-primary)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
                 >
                   <span className="font-mono text-[var(--color-text-primary)]">
@@ -137,8 +138,8 @@ export function ExtensionTasks() {
                     {run.finished_at && (
                       <span className="text-xs text-[var(--color-text-tertiary)]">{formatTime(run.finished_at)}</span>
                     )}
-                    <Badge variant={run.state === 'success' ? 'success' : 'danger'}>
-                      {run.state === 'success' ? '成功' : run.state === 'failed' ? '失败' : run.state === 'timeout' ? '超时' : run.state}
+                    <Badge variant={run.state === 'success' ? 'success' : run.state === 'timeout' || run.state === 'canceled' ? 'warning' : 'danger'}>
+                      {run.state === 'success' ? '成功' : run.state === 'failed' ? '失败' : run.state === 'timeout' ? '超时' : run.state === 'canceled' ? '已取消' : run.state === 'killed' ? '已终止' : run.state}
                     </Badge>
                   </div>
                 </Link>
@@ -160,7 +161,7 @@ export function ExtensionTasks() {
               {scheduled.slice(0, 5).map((ext) => (
                 <Link
                   key={ext.name}
-                  to={`/extensions/${ext.name}`}
+                  to={`/extensions/${encodeURIComponent(ext.name)}`}
                   className="flex items-center justify-between rounded border border-[var(--color-border-primary)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
                 >
                   <span className="font-mono text-[var(--color-text-primary)]">{ext.name}</span>

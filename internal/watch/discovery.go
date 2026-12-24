@@ -433,15 +433,18 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 			continue
 		}
 		extSubDir := filepath.Join(extDir, extName)
-		metaPath := filepath.Join(extSubDir, "meta.yaml")
-
-		// REQ-F-025: 子目录中必须包含 meta.yaml
-		if _, err := os.Stat(metaPath); err != nil {
+		// REQ-F-025 / A-08-001: 子目录中必须包含 meta.yaml（兼容 meta.yml）
+		metaPath, ok := config.ResolveExtensionMetaPath(extSubDir)
+		if !ok {
 			result.Errors = append(result.Errors, DiscoveryError{
 				Path:    extSubDir,
 				Message: "missing meta.yaml",
 			})
 			continue
+		}
+		if prev, dup := result.GlobalExts[extName]; dup && prev != nil && prev.ConfigPath != metaPath {
+			slog.Warn("duplicate global extension name across extension_dirs, later entry overrides earlier",
+				"extension", extName, "previous", prev.ConfigPath, "current", metaPath)
 		}
 
 		meta, err := config.LoadExtension(metaPath)
@@ -566,10 +569,9 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 			continue
 		}
 		extSubDir := filepath.Join(svcExtDir, extName)
-		metaPath := filepath.Join(extSubDir, "meta.yaml")
-
-		// REQ-F-025: 必须包含 meta.yaml
-		if _, err := os.Stat(metaPath); err != nil {
+		metaPath, ok := config.ResolveExtensionMetaPath(extSubDir)
+		// REQ-F-025 / A-08-001: 必须包含 meta.yaml（兼容 meta.yml）
+		if !ok {
 			result.Errors = append(result.Errors, DiscoveryError{
 				Path:    extSubDir,
 				Message: "missing meta.yaml",

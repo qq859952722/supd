@@ -356,15 +356,19 @@ func unpackFromReader(r io.Reader, destDir, prefix string) error {
 			return err
 		}
 
-		// 去除共同前缀
-		entryName := header.Name
+		// D-06-001 修复：统一剥离前导 "./" 与 detectCommonTopPrefix 对齐，避免合法 ./my-ext/ 包误报 403
+		entryName := strings.TrimPrefix(header.Name, "./")
+		if entryName == "" || entryName == "." {
+			continue
+		}
 		if prefix != "" {
-			entryName = strings.TrimPrefix(header.Name, prefix)
-			if entryName == header.Name {
+			trimmed := strings.TrimPrefix(entryName, prefix)
+			if trimmed == entryName {
 				// 条目不在前缀下（不应发生，但防御性处理）
 				return fmt.Errorf("%w: entry %q not under expected prefix %q", ErrPathTraversal, header.Name, prefix)
 			}
-			if entryName == "" {
+			entryName = trimmed
+			if entryName == "" || entryName == "." {
 				// 这是顶层目录条目本身，跳过
 				continue
 			}
@@ -388,14 +392,18 @@ func unpackFromReader(r io.Reader, destDir, prefix string) error {
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(header.Mode)); err != nil {
+			// D-06-001 修复：目录剥离特权位并保证属主可读写执行 (| 0700)
+			dirMode := (os.FileMode(header.Mode) & 0777) | 0700
+			if err := os.MkdirAll(target, dirMode); err != nil {
 				return err
 			}
 		case tar.TypeReg:
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return err
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode))
+			// D-06-001 修复：文件权限剥离 setuid/setgid/sticky 特权位 (& 0777)
+			fileMode := os.FileMode(header.Mode) & 0777
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileMode)
 			if err != nil {
 				return err
 			}
@@ -427,6 +435,7 @@ func ListEntries(r io.Reader) ([]string, error) {
 	tr := tar.NewReader(gr)
 	var entries []string
 
+	const maxArchiveEntries = 10000
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -434,6 +443,9 @@ func ListEntries(r io.Reader) ([]string, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if len(entries) >= maxArchiveEntries {
+			return nil, fmt.Errorf("archive exceeds max entry limit (%d)", maxArchiveEntries)
 		}
 
 		entries = append(entries, header.Name)
@@ -460,6 +472,8 @@ func FileContentFromArchive(r io.Reader, names []string) (map[string][]byte, err
 		want[filepath.Base(n)] = true
 	}
 
+	const maxTotalPreviewBytes = 50 << 20 // 50MB 总预览上限
+	var totalPreviewBytes int64
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -478,6 +492,10 @@ func FileContentFromArchive(r io.Reader, names []string) (map[string][]byte, err
 			}
 			if int64(len(data)) > maxPreviewFileBytes {
 				return nil, fmt.Errorf("archive entry %s exceeds max allowed preview size (%d bytes)", header.Name, maxPreviewFileBytes)
+			}
+			totalPreviewBytes += int64(len(data))
+			if totalPreviewBytes > maxTotalPreviewBytes {
+				return nil, fmt.Errorf("total archive preview size exceeds limit (%d bytes)", maxTotalPreviewBytes)
 			}
 			result[header.Name] = data
 		}

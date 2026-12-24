@@ -181,7 +181,22 @@ func (ct *CronTrigger) executeRetry(ctx context.Context, serviceName, extName, a
 	result, err := ct.scheduler.dispatcher.executeWithConcurrency(ctx, extEntry.Meta, tc, resolvedActionID, nil)
 	if err != nil {
 		slog.Error("cron retry: execution failed", "extension", extName, "error", err)
-		return
+		// A-05-001 修复：重试路径执行报错也记录历史
+		if result == nil {
+			result = &RunResult{
+				RunID:         uuid.New().String(),
+				ExtensionName: extName,
+				ActionID:      resolvedActionID,
+				ServiceName:   svcName,
+				State:         TaskFailed,
+				ExitCode:      -1,
+				ResultMsg:     err.Error(),
+				ResultLevel:   "error",
+				TriggerType:   "on_schedule",
+				StartedAt:     time.Now(),
+				FinishedAt:    time.Now(),
+			}
+		}
 	}
 
 	// 记录重试结果到 TaskManager（与 jobFunc 一致，使前端可见重试历史）
@@ -227,7 +242,7 @@ func (ct *CronTrigger) RegisterSchedule(extEntry *watch.ExtensionEntry, discover
 	if extEntry.Meta == nil {
 		return nil
 	}
-	if extEntry.Meta.Enabled == nil || !*extEntry.Meta.Enabled {
+	if !extEntry.Meta.IsEnabled() {
 		return nil
 	}
 
@@ -273,9 +288,14 @@ func (ct *CronTrigger) UnregisterSchedule(extEntry *watch.ExtensionEntry) {
 	}
 }
 
-// GetRetryAttempts 获取指定扩展 action 的当前重试次数
+// GetRetryAttempts 获取指定扩展 action 的当前重试次数（A-05-002：兼容按作用域索引）
 func (ct *CronTrigger) GetRetryAttempts(extName, actionID string) int {
-	key := extName + ":" + actionID
+	return ct.GetRetryAttemptsForService("", extName, actionID)
+}
+
+// GetRetryAttemptsForService 获取指定服务作用域下扩展 action 的当前重试次数
+func (ct *CronTrigger) GetRetryAttemptsForService(serviceName, extName, actionID string) int {
+	key := cronJobKey(serviceName, extName, actionID)
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 	return ct.retryAttempts[key]

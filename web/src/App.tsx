@@ -178,8 +178,13 @@ function AppLayout() {
       progress?: number
       started_at: string
       finished_at?: string
-    }>>('/api/extensions/runs?include_recent=true', undefined, true),
-    refetchInterval: 3_000,
+    }>>('/api/extensions/runs?include_recent=false', undefined, true),
+    // G-03-001 修复：仅在存在运行/排队任务时 3s 轮询，空闲时降频至 15s 减轻全局载荷
+    refetchInterval: (query) => {
+      const list = query.state.data
+      const hasActive = Array.isArray(list) && list.some((r) => r.state === 'running' || r.state === 'pending')
+      return hasActive ? 3_000 : 15_000
+    },
   })
 
   // P-03-01: 全局网络状态检测 — 定期 ping /api/health，断开时在顶部显示 banner

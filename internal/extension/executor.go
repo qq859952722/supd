@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -440,7 +441,10 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 				// 与服务侧 ServiceLogger 行为一致（否则脚本引号写错无任何提示）。
 				if pn, isProto := notification.ParseNotifyLine(line); isProto {
 					if pn != nil {
-						e.enqueueNotify(pn, meta, tc, runID)
+						// A-03-001 修复：dry_run 试运行不向生产通知中心写入通知
+						if !tc.DryRun {
+							e.enqueueNotify(pn, meta, tc, runID)
+						}
 					} else if extLogger != nil {
 						// Write 内部含时间戳/级别格式化（"[warn]" 触发 detectLevel→warn）；
 						// 写失败不告警：磁盘满场景 extLogger 主路径已 slog.Warn，避免重复告警。
@@ -495,7 +499,8 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 // 排水的 Reader 可能读到 os.ErrClosed/io.ErrClosedPipe）。此类错误不代表
 // 真实读取故障，按正常 EOF 处理，不记录告警。
 func isBenignReadErr(err error) bool {
-	return errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrInvalid)
+	// C-05-001 修复：纳入 io.ErrClosedPipe，避免正常进程退出管道关闭时误报告警
+	return errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrInvalid) || errors.Is(err, io.ErrClosedPipe)
 }
 
 // enqueueNotify 非阻塞提交通知。来源上下文由 supd 侧填充（脚本不可覆盖）。
@@ -619,7 +624,10 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		result.ResultMsg = err.Error()
 		result.ResultLevel = "error"
 		result.FinishedAt = time.Now()
-		e.storeResult(result)
+		// A-03-001 修复：dry_run 失败分支同样跳过 storeResult，不污染运行结果缓存
+		if !tc.DryRun {
+			e.storeResult(result)
+		}
 		slog.Error("extension build context failed",
 			"extension", meta.Name,
 			"run_as", meta.RunAs,

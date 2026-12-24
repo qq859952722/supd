@@ -7,10 +7,10 @@
 FROM node:24-alpine AS web-builder
 WORKDIR /web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
-# 用 npx 临时调用 pnpm@11（避免 corepack/npm 全局安装的兼容性问题）
-RUN npx -y pnpm@11 install --frozen-lockfile
+# 用 npx 临时调用锁定的 pnpm@11.29.1（与 web/package.json packageManager 对齐）
+RUN npx -y pnpm@11.29.1 install --frozen-lockfile
 COPY web/ ./
-RUN npx -y pnpm@11 build
+RUN npx -y pnpm@11.29.1 build
 
 # ---------- Stage 2: 后端构建 ----------
 FROM golang:1.26-alpine AS go-builder
@@ -26,7 +26,7 @@ RUN CGO_ENABLED=0 go build -tags '!dev' \
     -o /supd ./cmd/supd/
 
 # ---------- Stage 3: 最终运行时（amd64 / arm64 统一，均含 tjs）----------
-FROM alpine:3.20 AS runtime
+FROM alpine:3.21 AS runtime
 LABEL org.opencontainers.image.title="supd" \
       org.opencontainers.image.description="Lightweight process supervisor for home NAS" \
       org.opencontainers.image.source="https://github.com/qq859952722/supd" \
@@ -99,6 +99,8 @@ ENV TZ=Asia/Shanghai
 USER supd
 EXPOSE 7979 2222
 VOLUME ["/etc/supd", "/var/log/supd"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:7979/api/health || exit 1
 ENTRYPOINT ["/usr/local/bin/supd"]
 CMD ["--workdir", "/etc/supd", "run"]
 STOPSIGNAL SIGTERM

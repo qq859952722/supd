@@ -625,10 +625,7 @@ func (b *Bootstrap) checkReadiness(
 		var err error
 		checker, err = NewReadinessCheckerWithIsolation(readinessCfg, workdir, env, serviceRoot, isolation)
 		if err != nil {
-			sm.Transition(EventReadinessTimeout)
-			if kerr := proc.KillProcessGroup(); kerr != nil {
-				slog.Warn("KillProcessGroup failed after readiness checker creation error", "service", name, "error", kerr)
-			}
+			b.cleanupFailedReadiness(name, sm, proc, "readiness checker creation error")
 			return fmt.Errorf("readiness checker for %s: %w", name, err)
 		}
 	}
@@ -670,30 +667,8 @@ func (b *Bootstrap) checkReadiness(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			// readiness 检查超时
-			// REQ-F-004: 规则6 up→failed，readiness检查超时
-			// C-04-001 修复：超时后必须终止进程，避免进程继续运行+supervisor goroutine 泄漏
-			sm.Transition(EventReadinessTimeout)
-			// C-04-001: 记录 KillProcessGroup 错误，便于运维诊断僵尸进程
-			if err := proc.KillProcessGroup(); err != nil {
-				slog.Warn("KillProcessGroup failed after readiness timeout", "service", name, "error", err)
-			}
 			// C-04-1 修复：显式注销 ProcessManager、清理 PID 文件并关闭 logger，防止残留已注册失败进程。
-			if b.result != nil && b.result.ProcessMgr != nil {
-				b.result.ProcessMgr.Unregister(name)
-			}
-			b.loggersMu.Lock()
-			var staleLogger *logging.ServiceLogger
-			if b.result != nil && b.result.Loggers != nil {
-				staleLogger = b.result.Loggers[name]
-				delete(b.result.Loggers, name)
-			}
-			b.loggersMu.Unlock()
-			if staleLogger != nil {
-				if cerr := staleLogger.Close(); cerr != nil {
-					slog.Warn("close service logger after readiness timeout failed", "service", name, "error", cerr)
-				}
-			}
+			b.cleanupFailedReadiness(name, sm, proc, "readiness timeout")
 			return fmt.Errorf("readiness check timeout for service %s", name)
 		case <-ctx.Done():
 			return ctx.Err()
@@ -939,10 +914,14 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 					RuntimeRegistry: b.result.RuntimeRegistry,
 					Systems:         b.result.Discovery.SystemsSnapshot(),
 				})
-				if err == nil {
-					isolation = spec
-					env = isoEnv
+				if err != nil {
+					// H-06-001 修复：严禁吞错降级宿主机执行 script readiness（fail-closed）
+					slog.Error("build service isolation spec failed on restart readiness, aborting", "service", n, "error", err)
+					b.cleanupFailedReadiness(n, s, p, "isolation spec error on restart readiness")
+					return fmt.Errorf("build isolation spec for %s: %w", n, err)
 				}
+				isolation = spec
+				env = isoEnv
 			}
 			if env == nil {
 				env = BuildServiceProcessEnv(b.cfg.BaseDir, n, b.result.Config.EnvFiles)
@@ -954,6 +933,52 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 	}
 
 	RunSupervisor(ctx, name, svcEntry, sm, proc, engine, callbacks)
+}
+
+// cleanupFailedReadiness 统一清理 readiness 创建失败/超时/隔离构建失败后的进程与资源（C-04-001 / H-06-001）。
+func (b *Bootstrap) cleanupFailedReadiness(name string, sm *StateMachine, proc *Process, reason string) {
+	// R-4 修复：取消并清理已提前启动的 supervisor goroutine，与 service_operator.go 对齐
+	if b.result != nil && b.result.CancelFuncs != nil {
+		b.cancelFuncsMu.Lock()
+		if cancel, exists := b.result.CancelFuncs[name]; exists {
+			cancel()
+			delete(b.result.CancelFuncs, name)
+		}
+		b.cancelFuncsMu.Unlock()
+	}
+	if sm != nil {
+		sm.Transition(EventReadinessTimeout)
+	}
+	if proc != nil {
+		if err := proc.KillProcessGroup(); err != nil {
+			slog.Warn("KillProcessGroup failed after "+reason, "service", name, "error", err)
+		}
+		waitDone := make(chan struct{})
+		go func() {
+			proc.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+		}
+		UnregisterManagedPID(proc.PID())
+	}
+	if b.result != nil && b.result.ProcessMgr != nil {
+		b.result.ProcessMgr.Unregister(name)
+	}
+	b.loggersMu.Lock()
+	var staleLogger *logging.ServiceLogger
+	if b.result != nil && b.result.Loggers != nil {
+		staleLogger = b.result.Loggers[name]
+		delete(b.result.Loggers, name)
+	}
+	b.loggersMu.Unlock()
+	if staleLogger != nil {
+		if cerr := staleLogger.Close(); cerr != nil {
+			slog.Warn("close service logger after "+reason+" failed", "service", name, "error", cerr)
+		}
+	}
 }
 
 // UpdateServiceLoggers 热重载时原地更新由 Bootstrap 启动的运行中服务日志开关与轮转参数（NEW-02）。

@@ -86,7 +86,17 @@ export default function EventsPage() {
           setServiceBusy(false)
           if (resp.data && resp.data.length > 0) {
             const items = resp.data.map(apiEventToEventItem)
-            setEvents((prev) => [...items, ...prev].slice(0, 200))
+            // E-08-001 修复：合并事件时按 time+type+payload 去重，避免重连产生重复条目
+            setEvents((prev) => {
+              const seen = new Set(prev.map((e) => `${e.timestamp}|${e.type}|${JSON.stringify(e.payload)}`))
+              const fresh = items.filter((e) => {
+                const k = `${e.timestamp}|${e.type}|${JSON.stringify(e.payload)}`
+                if (seen.has(k)) return false
+                seen.add(k)
+                return true
+              })
+              return fresh.length > 0 ? [...fresh, ...prev].slice(0, 200) : prev
+            })
           }
           if (resp.next_since) {
             sinceRef.current = resp.next_since
@@ -111,7 +121,7 @@ export default function EventsPage() {
       cancelled = true
       abortRef.current?.abort()
     }
-  }, [isStreaming, selectedTypes])
+  }, [isStreaming])
 
   function toggleStreaming() {
     if (isStreaming) {

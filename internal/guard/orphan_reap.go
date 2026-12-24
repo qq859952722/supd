@@ -661,7 +661,12 @@ func (g *OrphanGuard) killSingleOrphanTreeCtx(ctx context.Context, tree OrphanPr
 			}
 			if _, exists := expanded[child]; !exists {
 				if crp := freshSnap.Procs[child]; crp != nil {
-					expanded[child] = ProcKey{PID: child, StartTimeTicks: crp.StartTimeTicks}
+					ck := ProcKey{PID: child, StartTimeTicks: crp.StartTimeTicks}
+					// A-14-002 修复：SIGSTOP 前校验 procKey，防 PID 复用误冻无关进程
+					if !verifyProcKey(ck, g.snapEngine.pageSize) {
+						continue
+					}
+					expanded[child] = ck
 					_ = syscall.Kill(child, syscall.SIGSTOP)
 					expandChildren(child, depth+1)
 				}

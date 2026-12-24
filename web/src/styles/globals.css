@@ -39,7 +39,7 @@
   /* 文字色 */
   --color-text-primary: #f1f5f9;
   --color-text-secondary: #94a3b8;
-  --color-text-tertiary: #7c8995; /* E-06 修复：提亮至 AA 4.5:1+ 对比度 */
+  --color-text-tertiary: #94a3b8; /* E-06-001 修复：提亮至在 #1e293b 上 AA >= 4.5:1 对比度 */
   --color-text-inverse: #0f172a;
   --color-text-error: #f87171;
   --color-text-success: #4ade80;

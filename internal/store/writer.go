@@ -125,12 +125,11 @@ func (w *writer) submit(ctx context.Context, c *command) error {
 }
 
 // close 停止接收新命令并排空队列（带 deadline，超时记录剩余丢弃数）。
-// 幂等。
+// 幂等，且全部并发调用方均等待 <-w.stopDone 或超时（B-04-002 修复）。
 func (w *writer) close(timeout time.Duration) {
-	if !w.closed.CompareAndSwap(false, true) {
-		return
+	if w.closed.CompareAndSwap(false, true) {
+		close(w.done)
 	}
-	close(w.done)
 	select {
 	case <-w.stopDone:
 	case <-time.After(timeout):

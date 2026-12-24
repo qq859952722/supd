@@ -163,7 +163,7 @@ triggers:
 
 - 队列固定最多 **16 个待执行任务**（`maxSerializeQueue`）。
 - 超过上限的新触发立即以 `failed` 结束，`result_msg="serialize queue full"`。
-- 该 `failed` 记录会写入任务历史（runs），包含完整的 `extension_name`/`action_id`/`started_at` 等元数据，可通过 `GET /api/extensions/runs` 查询。
+- 该 `failed` 记录会写入任务历史（runs），包含完整的 `extension_name`/`action_id`/`started_at` 等元数据，可通过 `GET /api/extensions/runs` 查询；对于 `on_schedule` 触发且配置了 `retry_on_failure` 的扩展，同样会进入失败重试判断。
 - 扩展开发者无需特殊处理；队列满是 supd 的自动限流，防止高频触发下 pending 无限堆积。
 
 > **on_demand 异步执行模式**：`POST /api/extensions/{name}/run` 立即返回 `state=running` 和 `run_id`，扩展在后台 goroutine 中执行。最终结果（success/failed）通过 `GET /api/extensions/runs/{runID}` 或 `GET /api/extensions/runs` 查询。

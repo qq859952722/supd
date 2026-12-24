@@ -1084,7 +1084,7 @@ export default function SettingsPage() {
               </div>
               <div className="flex gap-2 pt-2 border-t border-[var(--color-border-primary)]">
                 <a
-                  href="https://github.com/supdorg/supd/releases"
+                  href="https://github.com/qq859952722/supd/releases"
                   target="_blank"
                   rel="noreferrer"
                   className="text-sm text-[var(--color-brand-primary)] hover:underline"

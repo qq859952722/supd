@@ -168,12 +168,21 @@ export const supdYamlSchemas: SchemasSettings[] = [
           type: 'object',
           properties: {
             on_demand: { type: 'boolean' },
-            on_schedule: { type: 'array' },
+            on_schedule: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  cron: { type: 'string' },
+                  action: { type: 'string' },
+                  retry_on_failure: { type: 'object' },
+                },
+              },
+            },
             service_lifecycle: { type: 'array' },
             supd_lifecycle: { type: 'array' },
           },
         },
-        retry_on_failure: { type: 'object' },
       },
     },
   },
@@ -220,12 +229,12 @@ export const supdYamlSchemas: SchemasSettings[] = [
 ]
 
 export const protocolCompletions = [
-  { label: '::notify::info::', insertText: '::notify::info::${1:message}', detail: '发送 info 通知' },
-  { label: '::notify::success::', insertText: '::notify::success::${1:message}', detail: '发送 success 通知' },
-  { label: '::notify::warning::', insertText: '::notify::warning::${1:message}', detail: '发送 warning 通知' },
-  { label: '::notify::error::', insertText: '::notify::error::${1:message}', detail: '发送 error 通知' },
-  { label: '::progress::', insertText: '::progress::${1:50}', detail: '上报进度 0-100' },
-  { label: '::result::', insertText: '::result::${1:info}::${2:summary}', detail: '上报执行摘要' },
+  { label: '::notify:: info', insertText: '::notify:: info "${1:message}"', detail: '发送 info 通知' },
+  { label: '::notify:: success', insertText: '::notify:: success "${1:message}"', detail: '发送 success 通知' },
+  { label: '::notify:: warning', insertText: '::notify:: warning "${1:message}"', detail: '发送 warning 通知' },
+  { label: '::notify:: error', insertText: '::notify:: error "${1:message}"', detail: '发送 error 通知' },
+  { label: '::progress::', insertText: '::progress:: ${1:50} "${2:message}"', detail: '上报进度 0-100' },
+  { label: '::result::', insertText: '::result:: ${1|success,warning,error|} "${2:summary}"', detail: '上报执行摘要' },
   { label: 'SUPD_SERVICE', insertText: 'SUPD_SERVICE', detail: '所属服务名' },
   { label: 'SUPD_SERVICE_DIR', insertText: 'SUPD_SERVICE_DIR', detail: '所属服务目录路径' },
   { label: 'SUPD_VIRTUAL_SYSTEM', insertText: 'SUPD_VIRTUAL_SYSTEM', detail: '绑定的虚拟系统名称' },

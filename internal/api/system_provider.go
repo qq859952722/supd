@@ -19,6 +19,7 @@ type CoreSystemProvider struct {
 	StartTime time.Time
 	BaseDir   string
 	Version   string // supd 版本号（由 cli.Version 注入，避免与 ldflags 注入的版本不一致）
+	procMu    sync.Mutex
 	proc      *process.Process // 缓存 gopsutil Process 对象，CPUPercent 需要基线
 	procOnce  sync.Once
 }
@@ -48,9 +49,12 @@ func (p *CoreSystemProvider) GetSystemStatus() SystemStatusInfo {
 	var cpuPercent float64
 	var memMB float64
 	if p.proc != nil {
+		// B-06-003 修复：互斥保护共享 gopsutil Process.CPUPercent()
+		p.procMu.Lock()
 		if v, err := p.proc.CPUPercent(); err == nil {
 			cpuPercent = v
 		}
+		p.procMu.Unlock()
 		if mi, err := p.proc.MemoryInfo(); err == nil && mi != nil {
 			memMB = float64(mi.RSS) / 1024 / 1024
 		}

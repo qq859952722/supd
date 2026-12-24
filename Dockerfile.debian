@@ -15,10 +15,10 @@
 FROM node:24-slim AS web-builder
 WORKDIR /web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
-# 用 npx 临时调用 pnpm@11（避免 corepack/npm 全局安装的兼容性问题）
-RUN npx -y pnpm@11 install --frozen-lockfile
+# 用 npx 临时调用锁定的 pnpm@11.29.1（与 web/package.json packageManager 对齐）
+RUN npx -y pnpm@11.29.1 install --frozen-lockfile
 COPY web/ ./
-RUN npx -y pnpm@11 build
+RUN npx -y pnpm@11.29.1 build
 
 # ---------- Stage 2: 后端构建 ----------
 FROM golang:1.26 AS go-builder
@@ -109,6 +109,8 @@ ENV TZ=Asia/Shanghai
 USER supd
 EXPOSE 7979 2222
 VOLUME ["/etc/supd", "/var/log/supd"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:7979/api/health || exit 1
 ENTRYPOINT ["/usr/local/bin/supd"]
 CMD ["--workdir", "/etc/supd", "run"]
 STOPSIGNAL SIGTERM

@@ -84,6 +84,8 @@ func (p *CoreTaskProvider) GetRunLogs(runID string, sincePos int64) ([]string, i
 
 	lines := []string{}
 	scanner := bufio.NewScanner(f)
+	// G-04-001 修复：提升扩展日志行缓冲至 1MB，避免超长行报 ErrTooLong
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 	}

@@ -56,7 +56,9 @@ func (p *FileLogProvider) GetServiceLogsLimited(serviceName string, sincePos int
 		if len(raw) > 0 {
 			offset += int64(len(raw))
 			line := strings.TrimRight(string(raw), "\r\n")
-			if !strings.Contains(line, "[ext:") {
+			// R-04-001 修复：仅过滤格式为 "[timestamp] [level] [ext:...]" 的真实扩展协议行，避免误过滤含 "[ext:" 的正常服务日志
+			isExtLine := strings.HasPrefix(line, "[ext:") || (strings.HasPrefix(line, "[") && strings.Contains(line, "] [ext:"))
+			if !isExtLine {
 				if limit > 0 && len(lines) >= limit {
 					hasMore = true
 					break

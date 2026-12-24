@@ -164,6 +164,12 @@ func (o *CoreServiceOperator) SetConfig(cfg *config.Config) {
 	o.smMu().Unlock()
 }
 
+// GetDiscovery 并发安全地读取当前 Discovery 快照（R-2 修复）。
+func (o *CoreServiceOperator) GetDiscovery() *watch.DiscoveryResult {
+	_, d := o.snapshotConfigAndDiscovery()
+	return d
+}
+
 func (o *CoreServiceOperator) snapshotConfigAndDiscovery() (*config.Config, *watch.DiscoveryResult) {
 	o.smMu().RLock()
 	defer o.smMu().RUnlock()
@@ -565,10 +571,27 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 						RuntimeRegistry: reg,
 						Systems:         curSystems,
 					})
-					if err == nil {
-						isolation = spec
-						env = isoEnv
+					if err != nil {
+						// H-06-001 修复：严禁吞错降级宿主机执行 script readiness（fail-closed）
+						slog.Error("build service isolation spec failed on restart readiness, aborting", "service", n, "error", err)
+						o.cancelFuncsMu.Lock()
+						if cancel, exists := o.cancelFuncs[n]; exists {
+							cancel()
+							delete(o.cancelFuncs, n)
+						}
+						o.cancelFuncsMu.Unlock()
+						s.Transition(core.EventReadinessTimeout)
+						if kerr := p.KillProcessGroup(); kerr != nil {
+							slog.Warn("KillProcessGroup failed after isolation spec error on restart", "service", n, "error", kerr)
+						}
+						reapProcessBounded(p, 3*time.Second)
+						core.UnregisterManagedPID(p.PID())
+						o.ProcessMgr.Unregister(n)
+						o.closeLogger(n)
+						return fmt.Errorf("build isolation spec for %s: %w", n, err)
 					}
+					isolation = spec
+					env = isoEnv
 				}
 				if env == nil {
 					env = core.BuildServiceProcessEnv(o.BaseDir, n, curEnvFiles)

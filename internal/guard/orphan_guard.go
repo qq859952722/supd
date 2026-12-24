@@ -185,6 +185,9 @@ type OrphanGuard struct {
 	triggerCh chan string
 	stopCh    chan struct{}
 	stopped   chan struct{}
+	stopOnce  sync.Once
+	burstWG   sync.WaitGroup
+	stopping  bool
 	started   bool
 }
 
@@ -293,14 +296,15 @@ func (g *OrphanGuard) Stop() {
 		g.mu.Unlock()
 		return
 	}
+	g.stopping = true
 	g.mu.Unlock()
 
-	select {
-	case <-g.stopCh:
-	default:
+	// B-05-001 根治：g.mu 下的 stopping 与 burstWG.Add(1) 严格定序，消除与 Wait() 的竞态窗口。
+	g.stopOnce.Do(func() {
 		close(g.stopCh)
-	}
+	})
 	<-g.stopped
+	g.burstWG.Wait()
 }
 
 // IsActive 返回孤儿治理引擎当前是否处于激活态（A-13-1/A-13-2 单点真相源）。
@@ -387,12 +391,13 @@ func (g *OrphanGuard) runLoop(ctx context.Context) {
 			}
 			// 事件驱动瞬时嗅探：+1.5s 与 +5s 双次快扫（防抖合并）
 			stopBurst()
-			burstTimer1 = time.AfterFunc(1500*time.Millisecond, func() {
-				g.ScanAndEnforce(ctx, true)
-			})
-			burstTimer2 = time.AfterFunc(5*time.Second, func() {
-				g.ScanAndEnforce(ctx, true)
-			})
+			scheduleBurst := func(delay time.Duration) *time.Timer {
+				return time.AfterFunc(delay, func() {
+					g.runBurstScan(ctx)
+				})
+			}
+			burstTimer1 = scheduleBurst(1500 * time.Millisecond)
+			burstTimer2 = scheduleBurst(5 * time.Second)
 		case <-timer.C:
 			g.mu.Lock()
 			active := g.active
@@ -404,6 +409,18 @@ func (g *OrphanGuard) runLoop(ctx context.Context) {
 			timer.Reset(next)
 		}
 	}
+}
+
+func (g *OrphanGuard) runBurstScan(ctx context.Context) {
+	g.mu.Lock()
+	if g.stopping || ctx.Err() != nil {
+		g.mu.Unlock()
+		return
+	}
+	g.burstWG.Add(1)
+	g.mu.Unlock()
+	defer g.burstWG.Done()
+	g.ScanAndEnforce(ctx, true)
 }
 
 func (g *OrphanGuard) nextScanInterval() time.Duration {

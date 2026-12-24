@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -186,9 +187,10 @@ func runExtRun(cmd *cobra.Command, args []string) error {
 		envMap := make(map[string]string)
 		for _, e := range extEnv {
 			parts := splitEnvVar(e)
-			if len(parts) == 2 {
-				envMap[parts[0]] = parts[1]
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+				return fmt.Errorf("无效的 --env 参数 %q：必须为 KEY=VALUE 格式", e)
 			}
+			envMap[parts[0]] = parts[1]
 		}
 		body["env"] = envMap
 	}
@@ -199,7 +201,7 @@ func runExtRun(cmd *cobra.Command, args []string) error {
 	if u := os.Getenv("USER"); u != "" {
 		client.SetHeader("X-Supd-Trigger-User", u)
 	}
-	runURL := "/api/extensions/" + name + "/run"
+	runURL := "/api/extensions/" + url.PathEscape(name) + "/run"
 	if extService != "" {
 		runURL = fmt.Sprintf("/api/services/%s/extensions/%s/run", url.PathEscape(extService), url.PathEscape(name))
 	}

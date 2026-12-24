@@ -101,16 +101,8 @@ type ExtensionLogger struct {
 // REQ-F-010: 服务级扩展前缀 [ext:<ext-name>]，全局扩展写入 extensions/<ext-name>/<run_id>.log
 // 服务级扩展同时写入：1) 独立扩展日志文件（用于 GetRunLogs 读取）2) 服务日志文件（带 [ext:xxx] 前缀）
 func NewExtensionLogger(cfg ExtensionLogConfig) (*ExtensionLogger, error) {
-	var logPath string
-
-	if cfg.IsServiceLevel {
-		// 服务级扩展：主 writer 指向独立扩展日志文件（与全局扩展格式一致，用于 GetRunLogs）
-		logPath = filepath.Join(cfg.LogRootDir, "extensions", cfg.ExtName, cfg.RunID+".log")
-	} else {
-		// REQ-F-010: 全局扩展（on_schedule/on_demand 触发）的输出写入
-		// /var/log/supd/extensions/<ext-name>/<run_id>.log
-		logPath = filepath.Join(cfg.LogRootDir, "extensions", cfg.ExtName, cfg.RunID+".log")
-	}
+	// REQ-F-010: 独立扩展日志文件（服务级与全局扩展格式一致，用于 GetRunLogs）
+	logPath := filepath.Join(cfg.LogRootDir, "extensions", cfg.ExtName, cfg.RunID+".log")
 
 	dir := filepath.Dir(logPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -193,10 +185,13 @@ func SupdLifecycleLog(extName string, msg string, logDir string) {
 	timestamp := time.Now().Format(time.RFC3339Nano)
 	line := fmt.Sprintf("[%s] [info] [ext:%s] %s\n", timestamp, extName, msg)
 
-	// 直接写入 supd.log
-	if supdLogger != nil {
+	// 直接写入 supd.log（B-06-002 修复：持读锁拷贝局部指针）
+	supdLoggerMu.RLock()
+	logger := supdLogger
+	supdLoggerMu.RUnlock()
+	if logger != nil {
 		// C-01-001 修复：显式接收错误并记录到 stderr fallback
-		if _, err := supdLogger.Write([]byte(line)); err != nil {
+		if _, err := logger.Write([]byte(line)); err != nil {
 			stderrWarn("supd lifecycle log write failed", err)
 		}
 		return

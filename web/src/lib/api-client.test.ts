@@ -25,7 +25,8 @@ describe('ApiException', () => {
     expect(e).toBeInstanceOf(ApiException)
     expect(e.code).toBe('SERVICE_NOT_FOUND')
     expect(e.status).toBe(404)
-    expect(e.message).toBe('服务不存在')
+    // E-02-001 修复：保留后端具体 message 以便排障
+    expect(e.message).toBe('服务不存在: original')
   })
 
   it('未知错误码回退到原始 message', () => {

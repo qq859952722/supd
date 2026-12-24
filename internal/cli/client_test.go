@@ -67,7 +67,7 @@ func TestAPIClient_202_204_503(t *testing.T) {
 	if err == nil {
 		t.Fatal("PutJSON 503 should return error")
 	}
-	if !strings.Contains(err.Error(), "supd 未运行") && !strings.Contains(err.Error(), "服务") {
-		t.Errorf("PutJSON 503 error = %q, want service unavailable / not running error", err.Error())
+	if !strings.Contains(err.Error(), "并发超限") && !strings.Contains(err.Error(), "暂不可用") && !strings.Contains(err.Error(), "too many requests") {
+		t.Errorf("PutJSON 503 error = %q, want parsed 503 error", err.Error())
 	}
 }

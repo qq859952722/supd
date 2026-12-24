@@ -160,6 +160,7 @@ func searchFile(filePath string, params *SearchParams, result *SearchResult) err
 	}()
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	ctxLines := params.ContextLines
 	// before-context 环形缓冲：保存最近 ctxLines 行，匹配时提供前文

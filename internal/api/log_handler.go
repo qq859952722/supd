@@ -59,8 +59,8 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 	if sinceStr != "" {
 		var err error
 		sincePos, err = strconv.ParseInt(sinceStr, 10, 64)
-		if err != nil {
-			respondError(w, errors.ErrInvalidRequest, "invalid since parameter")
+		if err != nil || sincePos < 0 {
+			respondError(w, errors.ErrInvalidRequest, "invalid since parameter: must be >= 0")
 			return
 		}
 	}

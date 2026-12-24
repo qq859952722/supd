@@ -126,8 +126,8 @@ const (
 	MsgFileNotFound = "file not found; 请检查文件路径是否正确"
 	// MsgFilePermission FILE_PERMISSION 默认消息
 	MsgFilePermission = "file permission denied; 请检查文件读写权限"
-	// MsgFileTooLarge FILE_TOO_LARGE 默认消息
-	MsgFileTooLarge = "file too large; 上传限制为 100MB"
+	// MsgFileTooLarge FILE_TOO_LARGE 默认消息（O-05-001 修复：去除硬编码 "100MB"，具体上限由调用方动态填充）
+	MsgFileTooLarge = "file too large; 请检查 settings.max_upload_size_mb 配置"
 	// MsgFileAccessDenied FILE_ACCESS_DENIED 默认消息
 	MsgFileAccessDenied = "file access denied; 路径不在白名单内，请使用工作目录下的文件"
 

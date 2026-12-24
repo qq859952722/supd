@@ -72,7 +72,7 @@ jobs:
   # ────────────────────────────────────────────────────────────
   # Job 1: 编译 tjs（矩阵构建 amd64 / arm64 并缓存）
   # 重要：必须在 Alpine 容器中编译，确保产出 musl 链接的二进制。
-  # 运行时镜像为 alpine:3.20（musl libc），若在 ubuntu（glibc）上编译，
+  # 运行时镜像为 alpine:3.21（musl libc），若在 ubuntu（glibc）上编译，
   # 产出的二进制因依赖 /lib64/ld-linux-x86-64.so.2 与 glibc 符号而无法运行
   # （症状：tjs-bin: cannot execute: required file not found）。
   # ────────────────────────────────────────────────────────────
@@ -189,13 +189,13 @@ jobs:
       - name: 在 Alpine 容器中编译 txiki.js（确保 musl 兼容）
         if: steps.cache.outputs.cache-hit != 'true' && steps.release-cache.outputs.hit != 'true'
         run: |
-          # 使用与运行时镜像一致的 alpine:3.20 编译 tjs
+          # 使用与运行时镜像一致的 alpine:3.21 编译 tjs
           # 编译产物为 musl 动态链接，可在 alpine 运行时镜像中正常执行
           mkdir -p /tmp/tjs-binary
           docker run --rm \
             -e TJS_VERSION \
             -v /tmp/tjs-binary:/output \
-            alpine:3.20 sh -c '
+            alpine:3.21 sh -c '
               set -e
               echo "=== 安装编译依赖（Alpine）==="
               apk add --no-cache \
@@ -408,7 +408,7 @@ jobs:
 
       - name: 构建前端
         run: |
-          corepack enable && corepack prepare pnpm@11 --activate
+          corepack enable && corepack prepare pnpm@11.29.1 --activate
           cd web && pnpm install --frozen-lockfile && pnpm build
 
       - name: 编译 supd 二进制
@@ -683,7 +683,7 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           CURRENT_TAG="${GITHUB_REF_NAME}"
-          PREV_TAG=$(git tag --sort=-version:refname | grep -v "$CURRENT_TAG" | head -1)
+          PREV_TAG=$(git tag --sort=-version:refname | grep -v '^rootfs-' | grep -vxF "$CURRENT_TAG" | head -1)
           IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
 
           {

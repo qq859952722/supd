@@ -354,7 +354,7 @@ const serviceFormSchema = z.object({
   maxSizeMb: intStr(1, 10240, '单文件上限 '),
   maxFiles: intStr(1, 1000, '保留文件数 '),
   uid: intStr(1, 4294967295, 'UID '),
-  gid: intStr(1, 4294967295, 'GID '),
+  gid: intStr(0, 4294967295, 'GID '),
   maxDirSizeMb: intStr(0, 10_485_760, '目录空间配额 '),
 })
 

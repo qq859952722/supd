@@ -265,6 +265,12 @@ func (p *Process) Wait() (exitCode int, signaled bool, sig syscall.Signal) {
 // SendSignal 向进程组发送信号
 // REQ-F-006: 使用 syscall.Kill(-pgid, sig) 发到整个进程组
 func (p *Process) SendSignal(sig syscall.Signal) error {
+	// B-01-002 修复：发送信号前检查进程是否已退出，缩小 PID/PGID 复用误杀窗口
+	select {
+	case <-p.done:
+		return fmt.Errorf("process %s: already exited (pgid %d)", p.name, p.pgid)
+	default:
+	}
 	// -pgid 表示向整个进程组发送信号
 	if err := syscall.Kill(-p.pgid, sig); err != nil {
 		return fmt.Errorf("process %s: send signal %d to pgid %d: %w", p.name, sig, p.pgid, err)
@@ -275,6 +281,11 @@ func (p *Process) SendSignal(sig syscall.Signal) error {
 // KillProcessGroup 强制杀死进程组（SIGKILL）
 // REQ-F-006: 使用 syscall.Kill(-pgid, SIGKILL) 强制杀死整个进程组
 func (p *Process) KillProcessGroup() error {
+	select {
+	case <-p.done:
+		return fmt.Errorf("process %s: already exited (pgid %d)", p.name, p.pgid)
+	default:
+	}
 	if err := syscall.Kill(-p.pgid, syscall.SIGKILL); err != nil {
 		return fmt.Errorf("process %s: kill pgid %d: %w", p.name, p.pgid, err)
 	}

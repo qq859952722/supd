@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/supdorg/supd/internal/config"
 	supderr "github.com/supdorg/supd/internal/errors"
@@ -172,12 +173,21 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 			return nil, nil, fmt.Errorf("service %s mounts: %w", name, err)
 		}
 		// 对相对服务目录的可写目录源路径（如 ./config、./data），若尚未创建则自动创建目录，避免首次启动 ENOENT；
-		// X-3 修复：若路径含文件扩展名（如 ./app.conf），疑似单文件挂载，不盲目 MkdirAll 以免后续 bind mount 报 wrong fs type
+		// X-3 / A-11-001 修复：若源或目标含文件扩展名，或 rootfs 内目标已为常规文件，不盲目 MkdirAll
 		for i, raw := range svcConfig.Mounts {
 			if parsed, perr := config.ParseMountSpec(raw); perr == nil && !filepath.IsAbs(parsed.Source) && !svcMounts[i].ReadOnly {
-				if _, serr := os.Stat(svcMounts[i].Source); os.IsNotExist(serr) && filepath.Ext(parsed.Source) == "" {
-					if mkErr := os.MkdirAll(svcMounts[i].Source, 0755); mkErr != nil {
-						return nil, nil, fmt.Errorf("service %s create writable mount source %q: %w", name, svcMounts[i].Source, mkErr)
+				if _, serr := os.Stat(svcMounts[i].Source); os.IsNotExist(serr) && filepath.Ext(parsed.Source) == "" && filepath.Ext(parsed.Target) == "" {
+					skipMkdir := false
+					if sysEntry != nil && sysEntry.RootFSPath != "" {
+						targetInRoot := filepath.Join(sysEntry.RootFSPath, strings.TrimPrefix(parsed.Target, "/"))
+						if tInfo, tErr := os.Stat(targetInRoot); tErr == nil && !tInfo.IsDir() {
+							skipMkdir = true
+						}
+					}
+					if !skipMkdir {
+						if mkErr := os.MkdirAll(svcMounts[i].Source, 0755); mkErr != nil {
+							return nil, nil, fmt.Errorf("service %s create writable mount source %q: %w", name, svcMounts[i].Source, mkErr)
+						}
 					}
 				}
 			}

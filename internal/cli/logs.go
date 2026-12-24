@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -69,7 +70,7 @@ func fetchLogTailPages(client *APIClient, name string, cutoff time.Time, maxLine
 	var tail []string
 	const pageLimit = 1000
 	for {
-		pollResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=%s&limit=%d", name, cursor, pageLimit))
+		pollResp, err := fetchLogPoll(client, fmt.Sprintf("/api/services/%s/logs?since=%s&limit=%d", url.PathEscape(name), url.QueryEscape(cursor), pageLimit))
 		if err != nil {
 			return nil, cursor, err
 		}

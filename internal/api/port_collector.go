@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -219,22 +220,20 @@ func parseHexIP(hex, proto string) string {
 			strconv.Itoa(int((b>>24)&0xFF))
 	}
 
-	// IPv6: 32字符十六进制，按 4 字节小端序分组
-	// 简化处理：如果是全零返回 "::"，如果是 IPv4 映射地址返回 IPv4
-	if hex == "00000000000000000000000000000000" {
+	// IPv6: 32字符十六进制，按 Linux /proc/net/tcp6 的 4×32-bit 小端序解码（F-02-001 修复）
+	if len(hex) != 32 {
 		return "::"
 	}
-	// IPv4 映射地址: 最后8字符为 IPv4 的十六进制小端序
-	if strings.HasPrefix(hex, "0000000000000000FFFF0000") {
-		v4Part := hex[24:32]
-		n, err := strconv.ParseUint(v4Part, 16, 32)
-		if err == nil {
-			b := uint32(n)
-			return strconv.Itoa(int(b&0xFF)) + "." +
-				strconv.Itoa(int((b>>8)&0xFF)) + "." +
-				strconv.Itoa(int((b>>16)&0xFF)) + "." +
-				strconv.Itoa(int((b>>24)&0xFF))
+	var addr16 [16]byte
+	for i := 0; i < 4; i++ {
+		word, err := strconv.ParseUint(hex[i*8:(i+1)*8], 16, 32)
+		if err != nil {
+			return "::"
 		}
+		addr16[i*4+0] = byte(word & 0xFF)
+		addr16[i*4+1] = byte((word >> 8) & 0xFF)
+		addr16[i*4+2] = byte((word >> 16) & 0xFF)
+		addr16[i*4+3] = byte((word >> 24) & 0xFF)
 	}
-	return "::"
+	return netip.AddrFrom16(addr16).Unmap().String()
 }

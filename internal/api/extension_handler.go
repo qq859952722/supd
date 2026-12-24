@@ -231,7 +231,7 @@ func (s *Server) handleCreateExtension(w http.ResponseWriter, r *http.Request) {
 		Name:         meta.Name,
 		Version:      meta.Version,
 		Description:  meta.Description,
-		Enabled:      meta.Enabled != nil && *meta.Enabled,
+		Enabled:      meta.IsEnabled(),
 		Config:       &meta,
 		DisplayState: string(getDisplayStateFromMeta(&meta)),
 	})
@@ -249,8 +249,20 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
+	// D-07-001 修复：先读取原始请求体，部分更新时深拷贝现有配置并叠加全部传入字段后校验；超限返回 413
+	r.Body = http.MaxBytesReader(w, r.Body, settingsMaxBodyBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if stderrors.As(err, &maxErr) {
+			respondError(w, errors.ErrFileTooLarge, "request body too large")
+			return
+		}
+		respondError(w, errors.ErrInvalidRequest, "failed to read request body: "+err.Error())
+		return
+	}
 	var meta config.ExtensionMeta
-	if err := decodeJSONBody(r, &meta); err != nil {
+	if err := json.Unmarshal(rawBody, &meta); err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
@@ -263,7 +275,7 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// F-01-001: 部分更新检测 — 请求体未提供 name 时，视为部分更新
+	// F-01-001 / D-07-001: 部分更新检测 — 请求体未提供 name 时，在现有配置克隆上叠加全部请求字段
 	if meta.Name == "" {
 		var (
 			existing *ExtensionInfo
@@ -279,18 +291,49 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if existing.Meta != nil {
-			// 保存请求中提供的字段
-			enabledFromRequest := meta.Enabled
-			// 以现有配置为基础
-			meta = *existing.Meta
-			// 仅应用请求中提供的字段更新
-			if enabledFromRequest != nil {
-				meta.Enabled = enabledFromRequest
+			// R-1 修复：通过 JSON 往返深拷贝 existing.Meta，避免 json.Unmarshal 浅拷贝原地篡改共享切片/指针
+			var merged config.ExtensionMeta
+			baseBytes, merr := json.Marshal(existing.Meta)
+			if merr != nil {
+				respondError(w, errors.ErrInternal, "failed to clone existing extension metadata")
+				return
+			}
+			if uerr := json.Unmarshal(baseBytes, &merged); uerr != nil {
+				respondError(w, errors.ErrInternal, "failed to clone existing extension metadata")
+				return
+			}
+			if err := json.Unmarshal(rawBody, &merged); err != nil {
+				respondError(w, errors.ErrInvalidRequest, err.Error())
+				return
+			}
+			// 保留 TimeoutOmitted 语义：该字段带 json:"-"，未显式传 timeout_seconds 时继承原值，避免硬上限下调误拒部分更新
+			var rawFields map[string]json.RawMessage
+			if err := json.Unmarshal(rawBody, &rawFields); err == nil {
+				if _, hasTimeout := rawFields["timeout_seconds"]; !hasTimeout {
+					merged.TimeoutOmitted = existing.Meta.TimeoutOmitted
+				} else {
+					merged.TimeoutOmitted = merged.TimeoutSeconds == 0
+				}
+			}
+			merged.Name = existing.Meta.Name
+			meta = merged
+			if existing.Meta.Version != "" {
+				if err := config.ValidateExtension(&meta); err != nil {
+					respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+					return
+				}
+				if err := config.ValidateExtensionForScope(&meta, serviceQuery != ""); err != nil {
+					respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+					return
+				}
 			}
 		}
-		// 部分更新无需重新校验（现有配置已校验过）
 	} else {
-		// 完整更新，走正常校验流程
+		// 完整更新：校验路径名与请求体 name 一致，走正常校验流程
+		if meta.Name != name {
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension name mismatch: path %q vs body %q", name, meta.Name))
+			return
+		}
 		meta.TimeoutOmitted = meta.TimeoutSeconds == 0
 		config.SetExtensionDefaults(&meta)
 		if err := config.ValidateExtension(&meta); err != nil {
@@ -312,7 +355,7 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 		Name:         meta.Name,
 		Version:      meta.Version,
 		Description:  meta.Description,
-		Enabled:      meta.Enabled != nil && *meta.Enabled,
+		Enabled:      meta.IsEnabled(),
 		Config:       &meta,
 		DisplayState: string(getDisplayStateFromMeta(&meta)),
 	})
@@ -373,6 +416,10 @@ func (s *Server) handleSaveExtensionEnv(w http.ResponseWriter, r *http.Request) 
 	}
 	if envFile.Env == nil {
 		envFile.Env = make(map[string]config.EnvVar)
+	}
+	if err := config.ValidateEnv(&envFile); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
+		return
 	}
 
 	if err := s.extProvider.SaveExtensionEnv(name, &envFile, serviceQuery); err != nil {
@@ -765,10 +812,19 @@ func (s *Server) handleImportExtensionConfirm(w http.ResponseWriter, r *http.Req
 
 	// R-001 修复：导入成功后显式触发热重载，避免依赖 fsnotify 异步检测的延迟和漏事件风险
 	// 失败时不影响导入本身（导入已成功），仅记录 warn 日志
+	// H-03-001 修复：脱敏 backup_dir，避免泄露服务端绝对工作目录路径
+	displayBackupDir := backupDir
+	if displayBackupDir != "" && s.pathValidator != nil && s.pathValidator.baseDir != "" {
+		if rel, rerr := filepath.Rel(s.pathValidator.baseDir, displayBackupDir); rerr == nil && !strings.HasPrefix(rel, "..") {
+			displayBackupDir = filepath.ToSlash(rel)
+		} else {
+			displayBackupDir = filepath.Base(displayBackupDir)
+		}
+	}
 	resp := map[string]any{
 		"name":       name,
 		"message":    "extension imported, hot-reload triggered",
-		"backup_dir": backupDir,
+		"backup_dir": displayBackupDir,
 	}
 	newDiscovery, errCount, errDetails := s.triggerReload()
 	if newDiscovery != nil {
@@ -924,7 +980,7 @@ func (s *Server) handleCreateServiceExtension(w http.ResponseWriter, r *http.Req
 		Name:         meta.Name,
 		Version:      meta.Version,
 		Description:  meta.Description,
-		Enabled:      meta.Enabled != nil && *meta.Enabled,
+		Enabled:      meta.IsEnabled(),
 		Config:       &meta,
 		DisplayState: string(getDisplayStateFromMeta(&meta)),
 	})
@@ -966,7 +1022,7 @@ func (s *Server) handleUpdateServiceExtension(w http.ResponseWriter, r *http.Req
 		Name:         meta.Name,
 		Version:      meta.Version,
 		Description:  meta.Description,
-		Enabled:      meta.Enabled != nil && *meta.Enabled,
+		Enabled:      meta.IsEnabled(),
 		Config:       &meta,
 		DisplayState: string(getDisplayStateFromMeta(&meta)),
 	})
@@ -1014,6 +1070,10 @@ func (s *Server) handleSaveServiceExtensionEnv(w http.ResponseWriter, r *http.Re
 	}
 	if envFile.Env == nil {
 		envFile.Env = make(map[string]config.EnvVar)
+	}
+	if err := config.ValidateEnv(&envFile); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
+		return
 	}
 
 	if err := s.extProvider.SaveExtensionEnv(extName, &envFile, svcName); err != nil {
@@ -1116,7 +1176,7 @@ func (s *Server) buildRunContextWithTimeout(r *http.Request, timeoutSeconds int)
 
 // getDisplayStateFromMeta 从 ExtensionMeta 获取展示状态
 func getDisplayStateFromMeta(meta *config.ExtensionMeta) string {
-	if meta.Enabled != nil && !*meta.Enabled {
+	if !meta.IsEnabled() {
 		return "disabled"
 	}
 	if len(meta.Actions) == 0 {

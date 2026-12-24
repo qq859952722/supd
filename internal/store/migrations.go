@@ -119,29 +119,36 @@ func runMigrations(db *sql.DB, list []string) error {
 		return fmt.Errorf("db schema version %d is newer than supported version %d", current, len(list))
 	}
 	for i := current; i < len(list); i++ {
-		tx, err := db.Begin()
-		if err != nil {
-			return fmt.Errorf("migration v%d begin: %w", i+1, err)
+		if err := applySingleMigration(db, i+1, list[i]); err != nil {
+			return err
 		}
-		ok := false
-		defer func() {
-			if !ok {
-				_ = tx.Rollback()
-			}
-		}()
-		for _, stmt := range splitStatements(list[i]) {
-			if _, err := tx.Exec(stmt); err != nil {
-				return fmt.Errorf("migration v%d: %w", i+1, err)
-			}
-		}
-		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
-			return fmt.Errorf("migration v%d set version: %w", i+1, err)
-		}
-		if err := tx.Commit(); err != nil {
-			ok = false
-			return fmt.Errorf("migration v%d commit: %w", i+1, err)
-		}
-		ok = true
 	}
+	return nil
+}
+
+func applySingleMigration(db *sql.DB, version int, sqlText string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("migration v%d begin: %w", version, err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tx.Rollback()
+		}
+	}()
+	for _, stmt := range splitStatements(sqlText) {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("migration v%d: %w", version, err)
+		}
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", version)); err != nil {
+		return fmt.Errorf("migration v%d set version: %w", version, err)
+	}
+	if err := tx.Commit(); err != nil {
+		ok = false
+		return fmt.Errorf("migration v%d commit: %w", version, err)
+	}
+	ok = true
 	return nil
 }

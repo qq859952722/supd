@@ -34,6 +34,9 @@ func LoadEnv(path string) (*EnvFile, error) {
 	if ef.Env == nil {
 		ef.Env = make(map[string]EnvVar)
 	}
+	if err := ValidateEnv(ef); err != nil {
+		return nil, fmt.Errorf("validate env file %s: %w", path, err)
+	}
 
 	return ef, nil
 }
@@ -57,4 +60,23 @@ func IsSensitive(name string) bool {
 		}
 	}
 	return false
+}
+
+// ValidateEnv 校验环境变量键名合法性（K-05-001 修复：拒绝空键、含 '=' 或 NUL 字节）。
+func ValidateEnv(ef *EnvFile) error {
+	if ef == nil {
+		return nil
+	}
+	for k, v := range ef.Env {
+		if strings.TrimSpace(k) == "" {
+			return fmt.Errorf("env: key must not be empty")
+		}
+		if strings.ContainsRune(k, '=') || strings.ContainsRune(k, 0) {
+			return fmt.Errorf("env: key %q contains invalid character ('=' or NUL)", k)
+		}
+		if strings.ContainsRune(v.Value, 0) {
+			return fmt.Errorf("env: value for key %q contains NUL byte", k)
+		}
+	}
+	return nil
 }

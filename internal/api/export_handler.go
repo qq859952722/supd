@@ -116,6 +116,10 @@ func executeImportTransaction(cfg importTransactionConfig) (backupDir string, er
 		return "", fmt.Errorf("stat target: %w", statErr)
 	}
 
+	// D-06-002 修复：MkdirTemp 默认 0700，Rename 前显式设置为 0755，避免非 root run_as 用户无法访问目录
+	if err := os.Chmod(stagingDir, 0755); err != nil {
+		return "", fmt.Errorf("chmod staging dir: %w", err)
+	}
 	if err := os.Rename(stagingDir, cfg.TargetDir); err != nil {
 		if backupDir != "" {
 			if rollbackErr := os.Rename(backupDir, cfg.TargetDir); rollbackErr != nil {
@@ -154,8 +158,15 @@ func writeImportMarker(path string, marker importTransactionMarker) error {
 
 // RecoverInterruptedImports 清理未切换的 staging，并在目标缺失时恢复完整备份。
 func RecoverInterruptedImports(baseDir string) {
-	for _, container := range []string{"services", "extensions"} {
-		parentDir := filepath.Join(baseDir, container)
+	parentDirs := []string{
+		filepath.Join(baseDir, "services"),
+		filepath.Join(baseDir, "extensions"),
+	}
+	// D-06-002 修复：同时恢复服务级扩展目录 services/*/extensions/
+	if svcExtDirs, err := filepath.Glob(filepath.Join(baseDir, "services", "*", "extensions")); err == nil {
+		parentDirs = append(parentDirs, svcExtDirs...)
+	}
+	for _, parentDir := range parentDirs {
 		markers, _ := filepath.Glob(filepath.Join(parentDir, ".*.importing"))
 		for _, markerPath := range markers {
 			data, readErr := os.ReadFile(markerPath)
@@ -267,15 +278,22 @@ func validateServiceImport(stagingDir, expectedName string) error {
 		if !entry.IsDir() {
 			continue
 		}
-		meta, err := config.LoadExtension(filepath.Join(stagingDir, "extensions", entry.Name(), "meta.yaml"))
+		extDir := filepath.Join(stagingDir, "extensions", entry.Name())
+		metaPath, ok := config.ResolveExtensionMetaPath(extDir)
+		if !ok {
+			return fmt.Errorf("extension %s: missing meta.yaml", entry.Name())
+		}
+		meta, err := config.LoadExtension(metaPath)
 		if err != nil {
+			return fmt.Errorf("extension %s: %w", entry.Name(), err)
+		}
+		if err := config.ValidateExtensionForScope(meta, true); err != nil {
 			return fmt.Errorf("extension %s: %w", entry.Name(), err)
 		}
 		if meta.Name != entry.Name() {
 			return fmt.Errorf("extension directory/name mismatch: %s/%s", entry.Name(), meta.Name)
 		}
-		extDir := filepath.Join(stagingDir, "extensions", entry.Name())
-		if err := validateExtensionForExport(extDir, filepath.Join(extDir, "meta.yaml"), extDir, ""); err != nil {
+		if err := validateExtensionForExport(extDir, metaPath, extDir, ""); err != nil {
 			return err
 		}
 	}
@@ -294,9 +312,15 @@ func importErrorCode(err error) errors.ErrorCode {
 }
 
 func validateExtensionImport(stagingDir, expectedName, finalExtDir string) error {
-	metaPath := filepath.Join(stagingDir, "meta.yaml")
+	metaPath, ok := config.ResolveExtensionMetaPath(stagingDir)
+	if !ok {
+		return fmt.Errorf("missing meta.yaml")
+	}
 	meta, err := config.LoadExtension(metaPath)
 	if err != nil {
+		return err
+	}
+	if err := config.ValidateExtensionForScope(meta, isServiceLevelExtensionPath(finalExtDir)); err != nil {
 		return err
 	}
 	if meta.Name != expectedName {
@@ -541,7 +565,7 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f2.Close()
-	fileContents, err := archive.FileContentFromArchive(f2, []string{"service.yaml", "meta.yaml"})
+	fileContents, err := archive.FileContentFromArchive(f2, []string{"service.yaml", "meta.yaml", "meta.yml"})
 	if err != nil {
 		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("failed to read archive: %v", err))
 		return
@@ -579,7 +603,8 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 
 	// 解析 extensions/*/meta.yaml 获取扩展版本
 	for path, data := range fileContents {
-		if filepath.Base(path) == "meta.yaml" && filepath.Dir(path) != "." {
+		base := filepath.Base(path)
+		if (base == "meta.yaml" || base == "meta.yml") && filepath.Dir(path) != "." {
 			var meta config.ExtensionMeta
 			// C-03-002 修复：解析失败时记录具体文件路径
 			if err := config.SafeUnmarshal(data, &meta, config.DefaultSafeYAMLOptions); err != nil {

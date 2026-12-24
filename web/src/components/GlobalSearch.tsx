@@ -173,6 +173,7 @@ export function GlobalSearch({ open, onClose, onSearch, onSelect }: GlobalSearch
             {query && (
               <button
                 onClick={() => setQuery('')}
+                aria-label="清除搜索"
                 className="rounded p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)]"
               >
                 <X className="h-3.5 w-3.5" />

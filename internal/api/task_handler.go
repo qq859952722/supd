@@ -69,6 +69,16 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	runs := s.taskProvider.ListRuns(filter)
+	// G-03-001 修复：支持 include_recent=false，仅返回运行中/排队中任务，降低轮询载荷
+	if ir := r.URL.Query().Get("include_recent"); ir == "false" || ir == "0" {
+		active := make([]*extension.RunResult, 0)
+		for _, run := range runs {
+			if run != nil && (run.State == extension.TaskRunning || run.State == extension.TaskPending) {
+				active = append(active, run)
+			}
+		}
+		runs = active
+	}
 	respondJSON(w, http.StatusOK, runs)
 }
 

@@ -113,6 +113,25 @@ export function TaskToastProvider({ children }: { children: ReactNode }) {
 
       runPromise
         .then((result: any) => {
+          // A-03-001 修复：dry_run 不会写入 TaskMgr 历史，禁止进入轮询（否则必然无限 404）
+          if (dryRun) {
+            setNotifications((prev) =>
+              prev.map((n) =>
+                n.id === id
+                  ? {
+                      ...n,
+                      status: 'done',
+                      runId: result?.run_id,
+                      resultState: result?.state === 'running' || result?.state === 'pending' ? 'success' : (result?.state || 'success'),
+                      resultMsg: result?.result_msg || '试运行已触发（不写入运行历史与通知中心）',
+                      resultLevel: result?.result_level || 'info',
+                      completedAt: Date.now(),
+                    }
+                  : n,
+              ),
+            )
+            return
+          }
           // 异步模式：POST 立即返回 state=running + run_id
           if (result?.state === 'running' || result?.state === 'pending') {
             setNotifications((prev) =>
@@ -211,12 +230,17 @@ function TaskToastCard({
 }) {
   const { id, extensionName, action, serviceName, dryRun, status, runId, resultState, resultMsg, resultLevel } = notification
 
-  // running 状态时轮询特定 run_id 获取进度
-  const { data: runData } = useQuery({
+  // running 状态时轮询特定 run_id 获取进度（A-03-001 修复：dry_run 与 404 立即停止轮询）
+  const { data: runData, error: runError } = useQuery({
     queryKey: ['task-run', runId],
     queryFn: () => apiGet<any>(`/api/extensions/runs/${runId}`, undefined, true),
-    enabled: status === 'running' && !!runId,
+    enabled: status === 'running' && !!runId && !dryRun,
+    retry: (failureCount, err: any) => (err?.status === 404 ? false : failureCount < 2),
     refetchInterval: (query) => {
+      const err = query.state.error as any
+      if (err?.status === 404) {
+        return false
+      }
       const data = query.state.data
       if (data && TERMINAL_STATES.has(data.state)) {
         return false
@@ -225,12 +249,15 @@ function TaskToastCard({
     },
   })
 
-  // 检测终态，回调更新通知
+  // 检测终态或 404，回调更新通知
   useEffect(() => {
-    if (runData && TERMINAL_STATES.has(runData.state) && status === 'running') {
+    if (status !== 'running') return
+    if (runData && TERMINAL_STATES.has(runData.state)) {
       onComplete(id, runData.state, runData.result_msg || '', runData.result_level || '')
+    } else if ((runError as any)?.status === 404) {
+      onComplete(id, 'canceled', '运行记录不存在或已过期', 'warning')
     }
-  }, [runData, status, id, onComplete])
+  }, [runData, runError, status, id, onComplete])
 
   const isRunning = status === 'pending' || status === 'running'
   const isDone = status === 'done'
@@ -252,7 +279,8 @@ function TaskToastCard({
           {isRunning && <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-brand-primary)] shrink-0" />}
           {isDone && isSuccess && !isWarning && <CheckCircle2 className="h-3.5 w-3.5 text-[var(--color-text-success)] shrink-0" />}
           {isDone && isFailed && <XCircle className="h-3.5 w-3.5 text-[var(--color-text-error)] shrink-0" />}
-          {isDone && isWarning && <AlertTriangle className="h-3.5 w-3.5 text-[var(--color-text-warning)] shrink-0" />}
+          {isDone && isCanceled && <AlertTriangle className="h-3.5 w-3.5 text-[var(--color-text-tertiary)] shrink-0" />}
+          {isDone && isWarning && !isCanceled && <AlertTriangle className="h-3.5 w-3.5 text-[var(--color-text-warning)] shrink-0" />}
           <span className="text-xs font-medium text-[var(--color-text-primary)] truncate">
             {dryRun && <span className="text-[var(--color-brand-primary)]">[试运行] </span>}
             {extensionName}

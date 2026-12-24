@@ -1513,7 +1513,7 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
   const isRunning = selectedTask?.state === 'running' || selectedTask?.state === 'pending'
 
   // 日志查询 — E-05-01 增量游标 + apiLongPoll
-  const { data: logsData, isLoading: loadingLogs } = useExtensionRunLog(selectedRunId, isRunning)
+  const { data: logsData, isLoading: loadingLogs, reset: resetRunLogs } = useExtensionRunLog(selectedRunId, isRunning)
 
   if (tasks.length === 0) {
     return (
@@ -1620,6 +1620,7 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
                     onClick={() => {
                       apiDelete(`/api/extensions/runs/${encodeURIComponent(selectedRunId)}/logs`)
                         .then(() => {
+                          resetRunLogs()
                           queryClient.invalidateQueries({ queryKey: ['run-logs', selectedRunId] })
                         })
                         .catch((err) => {

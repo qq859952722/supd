@@ -12,6 +12,7 @@ import (
 type TaskHistory struct {
 	runs          map[string]*RunResult // key=runID
 	retentionDays int                   // REQ-F-020: 默认7天
+	retentionDur  time.Duration         // F-06-002 修复：支持秒级保留时长（>0 时优先于 retentionDays）
 	maxLogSize    int64                 // REQ-F-024: 扩展运行日志上限10MB硬编码
 	onEvict       func(*RunResult)      // A-10-3 修复：淘汰超期记录时同步清理对应日志文件
 	mu            sync.RWMutex
@@ -31,6 +32,21 @@ func (h *TaskHistory) SetRetentionDays(days int) {
 	}
 	h.mu.Lock()
 	h.retentionDays = days
+	h.retentionDur = 0
+	h.mu.Unlock()
+}
+
+// SetRetentionDuration 动态更新任务历史保留时长（秒级精度，F-06-002）。
+func (h *TaskHistory) SetRetentionDuration(d time.Duration) {
+	if d <= 0 {
+		d = time.Duration(DefaultTaskRetentionDays) * 24 * time.Hour
+	}
+	h.mu.Lock()
+	h.retentionDur = d
+	h.retentionDays = int(d / (24 * time.Hour))
+	if h.retentionDays <= 0 {
+		h.retentionDays = DefaultTaskRetentionDays
+	}
 	h.mu.Unlock()
 }
 
@@ -171,7 +187,12 @@ func (h *TaskHistory) CountByState(state TaskState) int {
 // DEC-001: 每次记录新任务时顺带删除超期记录
 // 必须在持有写锁时调用
 func (h *TaskHistory) lazyCleanupLocked() {
-	cutoff := time.Now().AddDate(0, 0, -h.retentionDays)
+	var cutoff time.Time
+	if h.retentionDur > 0 {
+		cutoff = time.Now().Add(-h.retentionDur)
+	} else {
+		cutoff = time.Now().AddDate(0, 0, -h.retentionDays)
+	}
 	var evicted []*RunResult
 	for id, r := range h.runs {
 		// WP2-09：惰性清理跳过非终态记录，与 ClearByFilter 语义一致

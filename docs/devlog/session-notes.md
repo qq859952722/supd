@@ -10,8 +10,8 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.3.6（v0.3.5 基线 107 项审计六轮验收问题全量收口；版本升级见 `version-upgrade-guide.md`）
-- **审计状态**：**2026-12-23 v0.3.5 基线 107 项审计与六轮验收问题全量收口并发布 v0.3.6**（🔴1/🟠22 与全部合理 🟡/🔵 已修复并验证，详见 [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md)）
+- **当前版本**：v0.3.7（v0.3.6 基线 83 项审计全量修复、三次深审收口与依赖升级；版本升级见 `version-upgrade-guide.md`）
+- **审计状态**：**2026-12-24 v0.3.6 基线 83 项审计与三次深审结构性根治全量收口并发布 v0.3.7**（详见 [notes/2026-12-24.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-24.md)）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -116,10 +116,24 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-23 | **第六轮全面审计验收（只读）** | 三维度独立核验（门禁实跑 + overlay 探针 + 变异测试 + A/B 基线 + 真实实例 E2E）：门禁全绿（16/16 包、7 包 `-race` 0 竞态、前端 72/72+build 0 warning、A/B 54 yaml 判决一致）；🔴1/🟠22 全部实测生效（`F-07-01` 基线 495-499 vs 修复 1495-1499；`G-01-01` 保留 1000 行；`E-03-01`/`E-03-02`/`E-EX-01`/`E-04-04`/`E-06-01` 真实库复现）；变异测试 7 项守护有效。**新发现 1 项 🟠**：`RotatingLogWriter.Close()` 不写回 `diskBuffer`，「磁盘满→恢复→Close/静默」两条路径稳定丢 1000 行；**6 项 🟡 暂缓未登记偏差**（`O-01-001`/`O-03-001`/`I-03-001`/`L-03-001`/`F-07-02`/`M-04-001`）；`A-07-1` 持锁复检与 3 项前端断言缺守护；`D-05-01` 误报经复核成立。全程仓库零改动（130 项 md5 一致） | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
 | 12-23 | **第六轮审计验收报告评估与全量收口** | 逐项核实第六轮报告（澄清 `ci.yml` Actions 版本已在第四轮对齐）；根治 `RotatingLogWriter` `Close()`/静默恢复 `diskBuffer` 排空缺口并顺带消除 `rotate()` 丢回调与 `Close()` 锁内等 `flushDone` 潜在死锁；补 `A-07-1` 持锁复检双子测试与 `E-03-01`/`E-03-02`/`F-06-01` 前端 8 项断言；`deviations.md` 补登 `DEV-029`～`DEV-035`；`build-wolfi-rootfs.sh` 支持 `WOLFI_BASE_IMAGE` 覆盖；前端 80/80+build、重建 `./supd`、`vet`/`staticcheck` 0 警告、`-race` 与 16/16 包全量单测全绿 | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
 | 12-23 | **v0.3.6 发版：v0.3.5 六轮审计收口成果提交与 PATCH 发布** | 将 12-23 六轮审计全量修复（1🔴+22🟠+合理🟡/🔵、`RotatingLogWriter` `diskBuffer` 排空根治、`DEV-027`～`DEV-035` 偏差登记与回归测试）提交 `main` 并打 tag `v0.3.6` 推送 GitHub；发布前门禁：`go build/vet/staticcheck` 0 警告、16/16 包 `go test ./... -count=1` 全 PASS（2m16s）、前端 `tsc --strict` + 80/80 单测、`ldflags` 版本注入 `supd 0.3.6`、Skill 12 示例 `validate_dev.py` 0 err 0 warn | [notes/2026-12-23.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-23.md) |
+| 12-24 | **v0.3.6 审计报告评审、全量修复收口与依赖升级** | 评审并修复 v0.3.6 基线审计全部 3🔴+20🟠 及大量 🟡/🔵；落地 R1（`RotatingLogWriter` 独占 `flushLoop` 根治 AB-BA 死锁）、R2（`shutdown` 补锁+超时必强杀）、R4（重启隔离 fail-closed+资源清理）、R3（`configUpdatedHook`+秒级保留期）；复审发现并收口 R-1～R-5（深拷贝、无锁覆写、CI `alpine:3.21`+`pnpm@11.29.1`、取消残留 supervisor、`url.Parse`）；升级 `chi/v5 v5.5.0`/`yaml/v4 v4.0.0`/`sqlite v1.64.0`/`vitest 4.1.12`；`staticcheck`/`govulncheck`/前端 80/80+build/`-race`/重建 `./supd` 全绿 | [notes/2026-12-24.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-24.md) |
+| 12-24 | **v0.3.7 发布：三次深审漏项收口与正式发版** | 补齐服务级扩展 `run_reload.go`/`cron_provider.go` `IsEnabled()`、导入预览 `meta.yml` 及 `operation_registry.go`/`extension_handler.go` 统一写法；更新 `README.md`/`version-upgrade-guide.md`/`session-notes.md` 至 `v0.3.7`；提交 `main` 并打 tag `v0.3.7` 推送 GitHub | [notes/2026-12-24.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-24.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-23：v0.3.6 发版 — v0.3.5 六轮审计收口成果提交与 PATCH 发布）
+## 七、最近会话重点（2026-12-24：v0.3.6 审计全量修复、二次深审与结构性根治收口）
+
+- **触发**：评审并全量修复 `tmp/audit/审计报告.md`（v0.3.6 基线 83 项），随后对修复质量进行全面只读深审与 `unshare -rm`/overlay 实测，并针对暴露的 1 项 🔴 回归与多处结构性缺口执行 Phase 1～3 彻底根治。
+- **核心结构性重构**：
+  - `buildIsolatedCmd` 内聚 `ctx.Done() != nil` 成对 `CommandContext` + `cmd.Cancel`（删除 `readiness_script.go` 外部赋值，彻底消除 `A-07-002` 🔴 回归）；
+  - `OrphanGuard` 增加 `g.mu` 保护的 `stopping bool` + `runBurstScan(ctx)`，消除 `burstWG.Add` 与 `Stop()` `Wait()` 竞态；
+  - `RotatingLogWriter` 抽取 `bufferFailedBytesLocked`/`flushAndBufferLocked` 并接入 `rotate()`，真实 `/dev/full` ENOSPC 零丢缓冲；
+  - 新增 `ExtensionMeta.IsEnabled()` 与 `ResolveExtensionMetaPath(extDir)` 单一真相源，全仓收口 11 个文件裸判与 `meta.yml` 兼容（覆盖发现/导入/文件校验/热重载白名单）；
+  - `CronTrigger.GetRetryAttemptsForService` 删除无前缀旧键回退；`ValidateEnv`/`ValidateExtensionForScope`/`StrictUnmarshal`/`TimeoutOmitted` 部分更新保护全入口收口。
+- **验收结果（全部实跑全绿）**：`go build/vet/staticcheck/govulncheck` 0 警告 0 漏洞；`go test -count=1 ./...` 16/16 包全 PASS；`unshare -rm TestIsolation` + `TestBuildIsolatedCommandContext` 全 PASS（1.343s）；前端 `tsc --strict` + 80/80 + `pnpm build`（14.32s）全 PASS；三次深审补齐 `run_reload.go`/`cron_provider.go` 服务级 `IsEnabled()`、`export_handler.go` 预览 `meta.yml` 及 `operation_registry.go`/`extension_handler.go` 统一写法后，受影响包 `-race` 与 `./supd` 重建全绿。
+- **详情**：见 [notes/2026-12-24.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-24.md)。
+
+### 更早会话重点（2026-12-23：v0.3.6 发版 — v0.3.5 六轮审计收口成果提交与 PATCH 发布）
 
 - **触发**：用户要求「升级0.0.1小版本号，推送github」。工作区持有 2026-12-23 六轮审计全量修复的 132 项未提交改动，本次整体提交并发布为 `v0.3.6`（PATCH）。
 - **版本升级**：`README.md` 3 处（Docker 拉取示例 2 + 项目状态表 1）→ `v0.3.6`；`docs/devlog/version-upgrade-guide.md` 变更记录追加 `v0.3.6` 条目；本文件「当前版本」「审计状态」与索引表同步。

@@ -38,7 +38,7 @@ lint:
 
 ## 前端构建
 web:
-	cd web && pnpm install && pnpm build
+	cd web && pnpm install --frozen-lockfile && pnpm build
 
 ## 清理
 clean:

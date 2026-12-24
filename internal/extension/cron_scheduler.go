@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 	"github.com/supdorg/supd/internal/identity"
 	"github.com/supdorg/supd/internal/watch"
@@ -108,6 +109,10 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 			slog.Error("cron trigger: extension not found", "service", serviceName, "extension", extName, "error", err)
 			return
 		}
+		if !extEntry.Meta.IsEnabled() {
+			slog.Info("cron trigger: extension disabled, skipping", "service", serviceName, "extension", extName)
+			return
+		}
 
 		resolvedActionID := FindActionByID(extEntry.Meta, actionID)
 		workDir := buildWorkDir(s.dispatcher.baseDir, extEntry)
@@ -148,7 +153,22 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 		result, err := s.dispatcher.executeWithConcurrency(ctx, extEntry.Meta, tc, resolvedActionID, nil)
 		if err != nil {
 			slog.Error("cron trigger: execution failed", "extension", extName, "error", err)
-			return
+			// A-05-001 修复：队列满/执行报错时也构造失败记录写入历史并进入重试判断
+			if result == nil {
+				result = &RunResult{
+					RunID:         uuid.New().String(),
+					ExtensionName: extName,
+					ActionID:      resolvedActionID,
+					ServiceName:   svcName,
+					State:         TaskFailed,
+					ExitCode:      -1,
+					ResultMsg:     err.Error(),
+					ResultLevel:   "error",
+					TriggerType:   "on_schedule",
+					StartedAt:     time.Now(),
+					FinishedAt:    time.Now(),
+				}
+			}
 		}
 
 		// 记录执行结果到 TaskManager，使前端可以看到 cron 触发的执行历史
@@ -244,6 +264,10 @@ func (s *CronScheduler) Stop(ctx context.Context) {
 		slog.Info("cron scheduler stopped")
 	case <-ctx.Done():
 		slog.Warn("cron scheduler stop timed out, some jobs may still be running")
+	}
+	// A-05-002 修复：Stop 时清理残留重试状态
+	if s.cronTrigger != nil {
+		s.cronTrigger.ClearRetryState()
 	}
 }
 

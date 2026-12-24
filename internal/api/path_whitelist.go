@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,9 +132,18 @@ func (v *PathValidator) Validate(requestedPath string) (string, error) {
 	if strings.ContainsRune(requestedPath, 0) {
 		return "", errors.NewServiceError(errors.ErrInvalidRequest, "path must not contain NUL byte")
 	}
-	if strings.Contains(requestedPath, "..") {
-		return "", errors.NewServiceError(errors.ErrInvalidRequest,
-			fmt.Sprintf("path must not contain '..': %s", requestedPath))
+	// H-03-001 修复：按路径段检查 ".."（同时检查原始与 URL 解码后路径），拦截 ..%2F 且允许合法文件名（如 a..b.yaml）
+	checkPaths := []string{requestedPath}
+	if unescaped, uerr := url.PathUnescape(requestedPath); uerr == nil && unescaped != requestedPath {
+		checkPaths = append(checkPaths, unescaped)
+	}
+	for _, cp := range checkPaths {
+		for _, seg := range strings.Split(filepath.ToSlash(cp), "/") {
+			if seg == ".." {
+				return "", errors.NewServiceError(errors.ErrInvalidRequest,
+					fmt.Sprintf("path must not contain '..' segment: %s", requestedPath))
+			}
+		}
 	}
 
 	var absPath string

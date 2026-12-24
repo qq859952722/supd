@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -155,15 +156,22 @@ func (sc *ShutdownCoordinator) GracefulShutdown(ctx context.Context) error {
 		resultCh <- sc.executeShutdown(ctx)
 	}()
 
+	var err error
 	select {
-	case err := <-resultCh:
-		return err
+	case err = <-resultCh:
 	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	// A-13-001 修复：无论 resultCh 与 ctx.Done() 哪个先被 select 选中，只要总预算到期均无条件强杀剩余进程。
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		// REQ-F-047: 关机超时→强制SIGKILL所有剩余进程
 		slog.Warn("shutdown: grace period exceeded, force killing all remaining processes")
 		sc.forceKillAll()
-		return ctx.Err()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
+	return err
 }
 
 // executeShutdown 执行关机的6个步骤
@@ -311,8 +319,8 @@ func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []str
 	for _, name := range layer {
 		if sm, ok := sms[name]; ok {
 			state := sm.Current()
-			// REQ-F-032: 只停止运行中的服务
-			if state == StateUp || state == StateReady || state == StateStarting {
+			// REQ-F-032 / A-01-001: 停止运行中或正在停止中的服务，避免漏停
+			if state == StateUp || state == StateReady || state == StateStarting || state == StateStopping {
 				runningServices = append(runningServices, name)
 			}
 		} else if sc.processManager != nil {
@@ -388,10 +396,23 @@ func (sc *ShutdownCoordinator) stopSingleService(ctx context.Context, name strin
 	}
 	defer unlock()
 
+	// B-06-001 修复：读取共享 stateMachines map 前必须持 sharedStateMu.RLock()，与 stopServiceLayer 对齐
 	sc.mu.RLock()
-	sm := sc.stateMachines[name]
+	sms := sc.stateMachines
+	sharedMu := sc.sharedStateMu
 	cfg, hasCfg := sc.stopConfigs[name]
 	sc.mu.RUnlock()
+
+	var sm *StateMachine
+	if sharedMu != nil {
+		sharedMu.RLock()
+	}
+	if sms != nil {
+		sm = sms[name]
+	}
+	if sharedMu != nil {
+		sharedMu.RUnlock()
+	}
 
 	if sm != nil {
 		// REQ-F-032: 状态变更为stopping

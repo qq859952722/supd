@@ -671,7 +671,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   const extSelectedRunId = extSelectedRun?.run_id ?? null
 
   // 获取选中 run 的日志内容（E-05-01：增量游标 + apiLongPoll）
-  const { data: extRunLogsData, isLoading: extRunLogsLoading } = useExtensionRunLog(
+  const { data: extRunLogsData, isLoading: extRunLogsLoading, reset: resetExtRunLogs } = useExtensionRunLog(
     extSelectedRunId,
     !!(extSelectedRun && (extSelectedRun.state === 'running' || extSelectedRun.state === 'pending')),
   )
@@ -1040,7 +1040,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                     </div>
                   </div>
                 )}
-                {resources?.disk_total_mb != null && resources?.disk_used_mb != null && (
+                {resources?.disk_total_mb != null && resources.disk_total_mb > 0 && resources?.disk_used_mb != null && (
                   <div className="flex items-center justify-between border-t border-[var(--color-border-secondary)] pt-2.5 text-xs text-[var(--color-text-tertiary)]">
                     <span>所在分区已用 {((resources.disk_used_mb / resources.disk_total_mb) * 100).toFixed(1)}%</span>
                     <span className="font-mono">{formatMB(resources.disk_used_mb)} / {formatMB(resources.disk_total_mb)}</span>
@@ -2100,6 +2100,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                     if (!extSelectedRunId) return
                     apiDelete(`/api/extensions/runs/${encodeURIComponent(extSelectedRunId)}/logs`)
                       .then(() => {
+                        resetExtRunLogs()
                         queryClient.invalidateQueries({ queryKey: ['ext-run-logs', extSelectedRunId] })
                       })
                       .catch((err) => {

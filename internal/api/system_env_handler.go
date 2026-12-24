@@ -360,6 +360,10 @@ func (p *CoreVirtualSystemProvider) ImportSystem(name, description, filename str
 
 	if _, err := io.Copy(tmpFile, r); err != nil {
 		_ = tmpFile.Close()
+		var maxErr *http.MaxBytesError
+		if stderrors.As(err, &maxErr) {
+			return nil, errors.NewServiceError(errors.ErrFileTooLarge, "uploaded archive exceeds size limit")
+		}
 		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("read uploaded archive: %v", err))
 	}
 	if err := tmpFile.Close(); err != nil {

@@ -117,11 +117,37 @@ func writePIDFile(baseDir, name string, proc *Process) error {
 	}
 
 	path := pidFilePath(baseDir, name)
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	// A-13-002 修复：使用 CreateTemp 唯一临时文件 + fsync + 失败清理，避免固定 .tmp 竞态或断电撕裂
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+name+".pid-*")
+	if err != nil {
+		return fmt.Errorf("create pidfile temp: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0644); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return fmt.Errorf("chmod pidfile temp: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
 		return fmt.Errorf("write pidfile: %w", err)
 	}
-	return os.Rename(tmpPath, path)
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return fmt.Errorf("sync pidfile: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("close pidfile: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("rename pidfile: %w", err)
+	}
+	return nil
 }
 
 // removePIDFile 删除服务的 PID 文件
@@ -208,10 +234,11 @@ func ReapOrphans(baseDir string) []string {
 			_ = os.Remove(path)
 			continue
 		}
-		// 确认是孤儿进程，SIGKILL 整个进程组（守卫 PGID > 1 && != 自身进程组）
+		// 确认是孤儿进程，SIGKILL 整个进程组（守卫 PGID > 1 && != 自身进程组，且校验 PGID 仍属于该 PID）
 		slog.Warn("检测到孤儿进程，正在清理",
 			"service", name, "pid", rec.PID, "pgid", rec.PGID)
-		if rec.PGID > 1 && rec.PGID != syscall.Getpgrp() {
+		actualPGID, pgidErr := syscall.Getpgid(rec.PID)
+		if rec.PGID > 1 && rec.PGID != syscall.Getpgrp() && pgidErr == nil && actualPGID == rec.PGID {
 			if err := syscall.Kill(-rec.PGID, syscall.SIGKILL); err != nil {
 				// 进程组可能已不存在，尝试 kill 单个 PID
 				_ = syscall.Kill(rec.PID, syscall.SIGKILL)

@@ -56,9 +56,13 @@ export class ApiException extends Error {
   status: number
 
   constructor(status: number, error: ApiError) {
-    // P-01-01: 优先使用错误码对应的中文提示，无映射时回退到原始 message
+    // P-01-01 / E-02-001 修复：保留后端具体 error.message（若与通用提示不同则拼接），避免丢失关键排障信息
     const localized = error.code ? getLocalizedErrorMessage(error.code) : undefined
-    super(localized ?? error.message)
+    const msg =
+      localized && error.message && error.message !== localized
+        ? `${localized}: ${error.message}`
+        : (localized ?? error.message)
+    super(msg)
     this.name = 'ApiException'
     this.code = error.code
     this.details = error.details

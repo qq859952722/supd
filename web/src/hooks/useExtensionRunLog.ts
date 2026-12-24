@@ -37,7 +37,15 @@ export function useExtensionRunLog(runId: string | null, isRunning: boolean) {
   const [lines, setLines] = useState<string[]>([])
   const [isLoading, setIsLoading] = useState(false)
   const [hasMore, setHasMore] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
   const cursorRef = useRef(0)
+
+  const reset = () => {
+    setLines([])
+    setHasMore(false)
+    cursorRef.current = 0
+    setReloadTick((t) => t + 1)
+  }
 
   useEffect(() => {
     setLines([])
@@ -113,7 +121,7 @@ export function useExtensionRunLog(runId: string | null, isRunning: boolean) {
       active = false
       controller.abort()
     }
-  }, [runId, isRunning])
+  }, [runId, isRunning, reloadTick])
 
-  return { data: { lines, next_pos: cursorRef.current, has_more: hasMore }, isLoading }
+  return { data: { lines, next_pos: cursorRef.current, has_more: hasMore }, isLoading, reset }
 }

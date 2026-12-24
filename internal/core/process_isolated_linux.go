@@ -124,8 +124,18 @@ func buildIsolatedCmd(ctx context.Context, spec nsenter.IsolationSpec, extraFile
 	specFD := 3 + len(extraFiles)
 
 	var cmd *exec.Cmd
-	if ctx != nil && ctx != context.Background() {
+	if ctx != nil && ctx.Done() != nil {
 		cmd = exec.CommandContext(ctx, "/proc/self/exe", nsenter.ReexecArg)
+		if !spec.Interactive {
+			// A-07-002 根治：与 exec.CommandContext 及 Setpgid:!spec.Interactive 严格成对绑定，
+			// 杜绝调用方在非 CommandContext 的 Cmd 上赋 cmd.Cancel 导致 Start() 报错。
+			cmd.Cancel = func() error {
+				if cmd.Process != nil && cmd.Process.Pid > 0 {
+					return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				}
+				return nil
+			}
+		}
 	} else {
 		cmd = exec.Command("/proc/self/exe", nsenter.ReexecArg)
 	}

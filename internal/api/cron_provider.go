@@ -42,7 +42,7 @@ func (p *CoreCronProvider) ListCronEntries() []CronEntryInfo {
 
 	// 遍历全局扩展的 on_schedule 触发器
 	for name, extEntry := range p.Discovery.GlobalExts {
-		if extEntry.Meta == nil || extEntry.Meta.Enabled == nil || !*extEntry.Meta.Enabled {
+		if !extEntry.Meta.IsEnabled() {
 			continue
 		}
 		for _, schedule := range extEntry.Meta.Triggers.OnSchedule {
@@ -62,7 +62,7 @@ func (p *CoreCronProvider) ListCronEntries() []CronEntryInfo {
 	// 遍历服务级扩展
 	for _, svcEntry := range p.Discovery.Services {
 		for extName, extEntry := range svcEntry.Extensions {
-			if extEntry.Meta == nil || extEntry.Meta.Enabled == nil || !*extEntry.Meta.Enabled {
+			if !extEntry.Meta.IsEnabled() {
 				continue
 			}
 			for _, schedule := range extEntry.Meta.Triggers.OnSchedule {

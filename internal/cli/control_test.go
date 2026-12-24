@@ -515,8 +515,8 @@ func TestAPIClient_PostJSON_ServiceUnavailable(t *testing.T) {
 	if err == nil {
 		t.Errorf("503 应返回错误")
 	}
-	if err.Error() != "supd 未运行" {
-		t.Errorf("错误消息 = %q, want 'supd 未运行'", err.Error())
+	if err.Error() != "supd 服务暂不可用（HTTP 503）" {
+		t.Errorf("错误消息 = %q, want 'supd 服务暂不可用（HTTP 503）'", err.Error())
 	}
 }
 
@@ -535,8 +535,8 @@ func TestAPIClient_GetJSON_ServiceUnavailable(t *testing.T) {
 	if err == nil {
 		t.Errorf("503 应返回错误")
 	}
-	if err.Error() != "supd 未运行" {
-		t.Errorf("错误消息 = %q, want 'supd 未运行'", err.Error())
+	if err.Error() != "supd 服务暂不可用（HTTP 503）" {
+		t.Errorf("错误消息 = %q, want 'supd 服务暂不可用（HTTP 503）'", err.Error())
 	}
 }
 

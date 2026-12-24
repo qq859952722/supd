@@ -302,7 +302,7 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 		// Meta=nil 表示 meta.yaml 解析失败，扩展保留在列表仅供诊断，不参与触发匹配
 		return nil
 	}
-	if meta.Enabled == nil || !*meta.Enabled {
+	if !meta.IsEnabled() {
 		return nil
 	}
 
@@ -324,8 +324,9 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 				actionID := schedule.Action
 				if actionID == "" {
 					actionID = FindActionByID(meta, "")
-				} else {
-					FindActionByID(meta, actionID) // 仅校验存在性
+				} else if FindActionByID(meta, actionID) == "" {
+					slog.Warn("extension trigger references unknown action, skipping", "extension", meta.Name, "trigger", "on_schedule", "action", actionID)
+					continue
 				}
 				out = append(out, matchedExtension{
 					extEntry:    extEntry,
@@ -341,8 +342,9 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 				actionID := lc.Action
 				if actionID == "" {
 					actionID = FindActionByID(meta, "")
-				} else {
-					FindActionByID(meta, actionID) // 仅校验存在性
+				} else if FindActionByID(meta, actionID) == "" {
+					slog.Warn("extension trigger references unknown action, skipping", "extension", meta.Name, "trigger", "service_lifecycle", "action", actionID)
+					continue
 				}
 				out = append(out, matchedExtension{
 					extEntry:    extEntry,
@@ -358,8 +360,9 @@ func matchExtension(extEntry *watch.ExtensionEntry, req DispatchRequest, service
 				actionID := lc.Action
 				if actionID == "" {
 					actionID = FindActionByID(meta, "")
-				} else {
-					FindActionByID(meta, actionID) // 仅校验存在性
+				} else if FindActionByID(meta, actionID) == "" {
+					slog.Warn("extension trigger references unknown action, skipping", "extension", meta.Name, "trigger", "supd_lifecycle", "action", actionID)
+					continue
 				}
 				out = append(out, matchedExtension{
 					extEntry:    extEntry,

@@ -128,14 +128,18 @@ export function EditorTabs() {
       apiPost('/api/files/rollback?path=' + encodeURIComponent(path), { version }, true),
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ['file-versions', variables.path] })
-      // 重新拉取文件内容并同步到标签
-      apiGet<{ path: string; content: string }>('/api/files', { path: variables.path }).then((res) => {
-        const tab = useEditorStore.getState().tabs.find((item) => item.path === variables.path)
-        if (tab) {
-          updateTabContent(tab.id, res.content)
-          markTabSaved(tab.id)
-        }
-      })
+      // E-04-002 修复：补齐 .catch()，避免回滚后重拉文件失败产生未捕获 Promise 异常
+      apiGet<{ path: string; content: string }>('/api/files', { path: variables.path })
+        .then((res) => {
+          const tab = useEditorStore.getState().tabs.find((item) => item.path === variables.path)
+          if (tab) {
+            updateTabContent(tab.id, res.content)
+            markTabSaved(tab.id)
+          }
+        })
+        .catch((err: unknown) => {
+          toast.error(getErrorMessage(err, '回滚后刷新文件内容失败'))
+        })
       toast.success('已回滚到指定版本')
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '版本回滚失败')) },
@@ -254,33 +258,37 @@ export function EditorTabs() {
         {/* 标签列表 */}
         <div className="flex flex-1 overflow-x-auto">
           {tabs.map((tab) => (
-            <button
+            <div
               key={tab.id}
-              onClick={() => handleSwitchTab(tab.id)}
               onContextMenu={(e) => {
                 e.preventDefault()
                 setContextMenu({ x: e.clientX, y: e.clientY, tab })
               }}
               title={tab.path || tab.name}
-              className={`group flex shrink-0 items-center gap-1.5 border-r border-[var(--color-border-primary)] px-3 py-1.5 text-xs transition-colors ${
+              className={`group flex shrink-0 items-center border-r border-[var(--color-border-primary)] text-xs transition-colors ${
                 tab.id === activeTabId
                   ? 'bg-[var(--color-bg-primary)] text-[var(--color-text-primary)]'
                   : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)]'
               }`}
             >
-              <FileText className="h-3 w-3 shrink-0" />
-              <span className="max-w-[120px] truncate">{tab.name}</span>
-              {tab.isDirty && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-brand-primary)]" />}
-              <span
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleCloseTab(tab)
-                }}
-                className="ml-1 rounded p-0.5 opacity-0 hover:bg-[var(--color-surface-hover)] group-hover:opacity-100 transition-opacity"
+              <button
+                type="button"
+                onClick={() => handleSwitchTab(tab.id)}
+                className="flex items-center gap-1.5 py-1.5 pl-3 pr-1"
+              >
+                <FileText className="h-3 w-3 shrink-0" />
+                <span className="max-w-[120px] truncate">{tab.name}</span>
+                {tab.isDirty && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-brand-primary)]" />}
+              </button>
+              <button
+                type="button"
+                aria-label={`关闭 ${tab.name}`}
+                onClick={() => handleCloseTab(tab)}
+                className="mr-1.5 rounded p-0.5 opacity-0 hover:bg-[var(--color-surface-hover)] group-hover:opacity-100 focus:opacity-100 transition-opacity"
               >
                 <X className="h-3 w-3" />
-              </span>
-            </button>
+              </button>
+            </div>
           ))}
         </div>
         {/* 版本历史按钮（基于当前激活标签） */}

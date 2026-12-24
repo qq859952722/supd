@@ -108,7 +108,7 @@ func (r *OperationRegistry) Rebuild(discovery *watch.DiscoveryResult) {
 			continue // 解析失败扩展不参与注册（§十二.5.2）
 		}
 		meta := extEntry.Meta
-		if meta.Enabled != nil && !*meta.Enabled {
+		if !meta.IsEnabled() {
 			continue
 		}
 		for _, a := range meta.Actions {
@@ -173,7 +173,7 @@ func (r *OperationRegistry) Rebuild(discovery *watch.DiscoveryResult) {
 					continue
 				}
 				meta := extEntry.Meta
-				if meta.Enabled != nil && !*meta.Enabled {
+				if !meta.IsEnabled() {
 					continue
 				}
 				for _, a := range meta.Actions {
@@ -212,19 +212,28 @@ func (r *OperationRegistry) Rebuild(discovery *watch.DiscoveryResult) {
 	r.warnings = warnings
 }
 
+// cloneOperationInfo 深拷贝 OperationInfo 避免调用方并发读取内部切片（A-09-001 修复）。
+func cloneOperationInfo(info *OperationInfo) OperationInfo {
+	cp := *info
+	if info.Responders != nil {
+		cp.Responders = append([]ResponderRef(nil), info.Responders...)
+	}
+	return cp
+}
+
 // List 返回所有已注册操作（按 ID 稳定序）。
 func (r *OperationRegistry) List() []OperationInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]OperationInfo, 0, len(r.ops))
 	for _, info := range r.ops {
-		out = append(out, *info)
+		out = append(out, cloneOperationInfo(info))
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// Get 返回某操作的合并展示信息；不存在返回 false。
+// Get 返回某操作的合并展示信息（深拷贝）；不存在返回 false。
 func (r *OperationRegistry) Get(id string) (*OperationInfo, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -232,7 +241,8 @@ func (r *OperationRegistry) Get(id string) (*OperationInfo, bool) {
 	if !ok {
 		return nil, false
 	}
-	return info, true
+	cp := cloneOperationInfo(info)
+	return &cp, true
 }
 
 // Warnings 返回某操作的配置 warning 列表。

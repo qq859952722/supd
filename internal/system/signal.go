@@ -19,6 +19,7 @@ type SignalHandler struct {
 	shutdownCh chan os.Signal
 	reloadCh   chan os.Signal
 	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 // NewSignalHandler 创建信号处理器
@@ -55,16 +56,13 @@ func (h *SignalHandler) WaitReload() <-chan os.Signal {
 	return h.reloadCh
 }
 
-// Stop 停止信号处理，释放资源
+// Stop 停止信号处理，释放资源（B-04-002 修复：sync.Once 防并发双关 panic）
 func (h *SignalHandler) Stop() {
 	signal.Stop(h.shutdownCh)
 	signal.Stop(h.reloadCh)
-	select {
-	case <-h.stopCh:
-		// 已关闭
-	default:
+	h.stopOnce.Do(func() {
 		close(h.stopCh)
-	}
+	})
 }
 
 // ZombieReaper 僵尸进程回收器
@@ -81,6 +79,7 @@ type ZombieReaper struct {
 	sigChld   chan os.Signal
 	stopCh    chan struct{}
 	stopped   chan struct{}
+	stopOnce  sync.Once
 	mu        sync.RWMutex
 	started   bool
 	isManaged func(pid int) bool
@@ -156,7 +155,7 @@ func (r *ZombieReaper) Start() {
 }
 
 // Stop 停止僵尸进程回收 goroutine，释放信号注册
-// 幂等：多次调用安全
+// 幂等：多次并发调用安全（B-04-002 修复）
 func (r *ZombieReaper) Stop() {
 	r.mu.RLock()
 	started := r.started
@@ -164,12 +163,9 @@ func (r *ZombieReaper) Stop() {
 	if !started {
 		return
 	}
-	select {
-	case <-r.stopCh:
-		// 已停止
-	default:
+	r.stopOnce.Do(func() {
 		close(r.stopCh)
-	}
+	})
 	<-r.stopped
 }
 

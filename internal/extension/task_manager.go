@@ -56,6 +56,11 @@ func (m *TaskManager) SetRetentionDays(days int) {
 	m.history.SetRetentionDays(days)
 }
 
+// SetRetentionDuration 动态更新任务历史保留时长（秒级精度，F-06-002）。
+func (m *TaskManager) SetRetentionDuration(d time.Duration) {
+	m.history.SetRetentionDuration(d)
+}
+
 // CancelRun 取消指定 runID 的运行中任务
 // N-03-001 修复：实际调用 ConcurrencyManager.CancelRun 终止进程
 func (m *TaskManager) CancelRun(runID string) bool {

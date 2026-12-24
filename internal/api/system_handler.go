@@ -108,6 +108,7 @@ type diagnosticEvent struct {
 }
 
 type diagnosticCron struct {
+	Service       string `json:"service,omitempty"`
 	ExtensionName string `json:"extension_name"`
 	ActionID      string `json:"action_id"`
 	Schedule      string `json:"schedule"`
@@ -273,9 +274,9 @@ func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 5. 最近事件
+	// 5. 最近事件（D-05-001 修复：使用 Recent(50) 取最新 50 条而非 Since(0, 50) 最旧 50 条）
 	if s.eventRing != nil {
-		events, _ := s.eventRing.Since(0, 50)
+		events := s.eventRing.Recent(50)
 		for _, e := range events {
 			info.RecentEvents = append(info.RecentEvents, diagnosticEvent{
 				Type:      e.Type,
@@ -288,6 +289,7 @@ func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
 	if s.cronProvider != nil {
 		for _, entry := range s.cronProvider.ListCronEntries() {
 			info.CronJobs = append(info.CronJobs, diagnosticCron{
+				Service:       entry.Service,
 				ExtensionName: entry.ExtensionName,
 				ActionID:      entry.ActionID,
 				Schedule:      entry.Schedule,

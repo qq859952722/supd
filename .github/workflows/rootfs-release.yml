@@ -25,6 +25,9 @@ on:
           - wolfi
         default: "all"
 
+permissions:
+  contents: read
+
 jobs:
   meta:
     name: "解析 RootFS 发布元数据"

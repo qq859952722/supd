@@ -178,8 +178,8 @@ func StrictUnmarshal(data []byte, out any, opts SafeYAMLOptions) error {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(out); err != nil {
-		// io.EOF 表示空输入，不是错误
-		if err.Error() == "EOF" {
+		// io.EOF 表示空输入，不是错误（R-04-001 修复：使用 errors.Is 替代字符串比较）
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		return fmt.Errorf("yaml strict decode: %w", err)

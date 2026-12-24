@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -267,6 +268,11 @@ func validateReadiness(r *ReadinessConfig) error {
 	case "http_check":
 		if r.URL == "" {
 			return fmt.Errorf("readiness.url: required for http_check type")
+		}
+		// K-01-001 修复：校验 http_check URL scheme 仅允许 http/https
+		u, err := url.Parse(r.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("readiness.url: must be a valid http:// or https:// URL, got %q", r.URL)
 		}
 		if r.ExpectedStatus != 0 && (r.ExpectedStatus < 100 || r.ExpectedStatus > 599) {
 			return fmt.Errorf("readiness.expected_status: must be in range 100..599, got %d", r.ExpectedStatus)

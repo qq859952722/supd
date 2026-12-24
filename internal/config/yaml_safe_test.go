@@ -64,7 +64,8 @@ func TestYAMLSafeUnmarshalAliasExceeded(t *testing.T) {
 
 // TestYAMLSafeUnmarshalInvalidYAML 非法YAML
 func TestYAMLSafeUnmarshalInvalidYAML(t *testing.T) {
-	data := []byte(":\n  :\n    bad yaml [[[[")
+	// yaml/v4 v4.0.0 按 YAML 1.2 将 ":\n  :\n    bad yaml [[[[" 视为合法空键映射；改用明确语法错误的未闭合序列
+	data := []byte("key: [unclosed\n  bad: }{")
 	var result map[string]any
 	opts := DefaultSafeYAMLOptions
 	err := SafeUnmarshal(data, &result, opts)

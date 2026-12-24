@@ -51,6 +51,7 @@ type Server struct {
 	storageGuard          *guard.StorageGuard
 	reloadManager         *watch.ReloadManager
 	reloadCallback        func(source string) *ReloadCallbackResult
+	configUpdatedHook     func(cfg *config.Config) // F-06-001 修复：PUT /api/settings 后同步全部运行期组件
 	eventRing             *EventRingBuffer
 	longPollLimiter      *LongPollLimiter
 	pathValidator        *PathValidator
@@ -233,6 +234,13 @@ func (s *Server) UpdateDiscovery(d *watch.DiscoveryResult) {
 	}
 }
 
+// SetConfigUpdatedHook 注入 PUT /api/settings 后的全局运行期组件同步回调（F-06-001）。
+func (s *Server) SetConfigUpdatedHook(fn func(cfg *config.Config)) {
+	s.httpServerMu.Lock()
+	s.configUpdatedHook = fn
+	s.httpServerMu.Unlock()
+}
+
 // UpdateConfig 热重载后并发安全地更新所有支持刷新 Config 引用的 providers（B-06-002 / D-EX-001 / J-01-001 修复）。
 func (s *Server) UpdateConfig(cfg *config.Config) {
 	if cfg == nil {
@@ -240,6 +248,7 @@ func (s *Server) UpdateConfig(cfg *config.Config) {
 	}
 	s.httpServerMu.Lock()
 	s.config = cfg
+	hook := s.configUpdatedHook
 	s.httpServerMu.Unlock()
 	for _, p := range s.registeredProviders() {
 		if u, ok := p.(configUpdater); ok {
@@ -258,6 +267,9 @@ func (s *Server) UpdateConfig(cfg *config.Config) {
 	}
 	if cfg.Settings.LogMaxSizeMB > 0 || cfg.Settings.LogMaxFiles > 0 {
 		logging.SetSupdLogRotation(cfg.Settings.LogMaxSizeMB, cfg.Settings.LogMaxFiles)
+	}
+	if hook != nil {
+		hook(cfg)
 	}
 }
 
@@ -610,6 +622,7 @@ func (s *Server) Start(addrReady func(addr string)) error {
 	server := &http.Server{
 		Handler:           s.router,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second, // D-03-001 修复：限制空闲 keep-alive 连接生命周期
 	}
 	s.httpServerMu.Lock()
 	s.httpServer = server

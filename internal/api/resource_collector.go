@@ -17,8 +17,15 @@ import (
 // procEntry 缓存条目：Process 对象 + CPUPercent 基线建立时间
 // 用于识别"首次采样返回 ~0"的情况并做二次采样补偿
 type procEntry struct {
+	mu          sync.Mutex // B-06-003 修复：保护 gopsutil Process.CPUPercent() 非并发安全内部状态
 	proc        *process.Process
 	baselineSet time.Time // CPUPercent() 第一次调用（建立基线）的时间
+}
+
+func (pe *procEntry) cpuPercent() (float64, error) {
+	pe.mu.Lock()
+	defer pe.mu.Unlock()
+	return pe.proc.CPUPercent()
 }
 
 var procCache sync.Map // map[int32]*procEntry
@@ -47,31 +54,32 @@ func getProcess(pid int32) (*process.Process, error) {
 		return nil, err
 	}
 	// 预热：建立 CPU 基线
-	_, _ = p.CPUPercent()
-	now := time.Now()
-	procCache.Store(pid, &procEntry{proc: p, baselineSet: now})
+	pe := &procEntry{proc: p, baselineSet: time.Now()}
+	_, _ = pe.cpuPercent()
+	procCache.Store(pid, pe)
 	return p, nil
 }
 
 // getProcessWithBaseline 从缓存获取或创建 Process 对象，同时返回基线建立时间
 // 用于 collectProcessResources 的 CPU 首次采样补偿
-func getProcessWithBaseline(pid int32) (*process.Process, time.Time, error) {
+func getProcessWithBaseline(pid int32) (*procEntry, time.Time, error) {
 	if cached, ok := procCache.Load(pid); ok {
 		pe := cached.(*procEntry)
 		if _, err := pe.proc.Status(); err != nil {
 			procCache.Delete(pid)
 		} else {
-			return pe.proc, pe.baselineSet, nil
+			return pe, pe.baselineSet, nil
 		}
 	}
 	p, err := process.NewProcess(pid)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	_, _ = p.CPUPercent()
 	now := time.Now()
-	procCache.Store(pid, &procEntry{proc: p, baselineSet: now})
-	return p, now, nil
+	pe := &procEntry{proc: p, baselineSet: now}
+	_, _ = pe.cpuPercent()
+	procCache.Store(pid, pe)
+	return pe, now, nil
 }
 
 // cleanupProcCache 清理已失效的进程缓存条目
@@ -112,14 +120,15 @@ func collectProcessResources(pid int) (*ResourceResponse, error) {
 	// G-06-001: 清理已失效的进程缓存，防止 PID 复用导致数据混淆
 	cleanupProcCache()
 
-	p, _, err := getProcessWithBaseline(int32(pid))
+	pe, _, err := getProcessWithBaseline(int32(pid))
 	if err != nil {
 		return nil, fmt.Errorf("process %d not found: %w", pid, err)
 	}
+	p := pe.proc
 
 	// G-06-01 修复：移除 HTTP handler 内的同步 time.Sleep(200ms)，避免冷采样阻塞请求线程；
 	// 首次请求建立基线（返回当前值），后续轮询即返回真实 CPU 差值。
-	cpuPercent, _ := p.CPUPercent()
+	cpuPercent, _ := pe.cpuPercent()
 
 	memInfo, _ := p.MemoryInfo()
 	memPercent, _ := p.MemoryPercent()
@@ -165,7 +174,8 @@ func collectProcessTree(pid int) ([]ProcessInfo, error) {
 	ppidMap := buildPPIDMap()
 
 	var processes []ProcessInfo
-	collectTreeDFS(pid, &processes, ppidMap, ctx, 0)
+	visited := make(map[int]bool)
+	collectTreeDFS(pid, &processes, ppidMap, ctx, 0, visited)
 
 	if processes == nil {
 		processes = []ProcessInfo{}
@@ -220,11 +230,12 @@ func buildPPIDMap() map[int][]int {
 // collectTreeDFS 深度优先遍历收集进程树信息
 // 优先使用 gopsutil 获取丰富数据（CPU、内存），降级时从 /proc 读取基本信息
 // depth 限制最大递归深度为 10，防止极端情况下的无限递归
-func collectTreeDFS(pid int, processes *[]ProcessInfo, ppidMap map[int][]int, ctx context.Context, depth int) {
-	// 深度限制防止极端情况
-	if depth > 10 {
+func collectTreeDFS(pid int, processes *[]ProcessInfo, ppidMap map[int][]int, ctx context.Context, depth int, visited map[int]bool) {
+	// 深度限制与 visited 环防护（G-06-001 修复）
+	if depth > 10 || visited[pid] {
 		return
 	}
+	visited[pid] = true
 	if ctx.Err() != nil {
 		return
 	}
@@ -246,7 +257,7 @@ func collectTreeDFS(pid int, processes *[]ProcessInfo, ppidMap map[int][]int, ct
 
 	// 递归遍历子进程
 	for _, childPID := range ppidMap[pid] {
-		collectTreeDFS(childPID, processes, ppidMap, ctx, depth+1)
+		collectTreeDFS(childPID, processes, ppidMap, ctx, depth+1, visited)
 	}
 }
 

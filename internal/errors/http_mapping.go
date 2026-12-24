@@ -60,10 +60,11 @@ func WriteErrorResponse(w http.ResponseWriter, err *ServiceError) {
 	if err.Message == "" {
 		err.Message = DefaultMessage(err.Code)
 	}
-	// 对 500 内部错误，将原始消息记录到日志，向客户端返回通用提示
+	// 对 500 内部错误，将原始消息记录到日志，向客户端返回通用提示并清空 Details 防御泄露
 	if status == http.StatusInternalServerError && err.Message != "" {
-		slog.Error("internal error", "code", err.Code, "message", err.Message)
+		slog.Error("internal error", "code", err.Code, "message", err.Message, "details", err.Details)
 		err.Message = "服务器内部错误，请查看服务端日志"
+		err.Details = nil
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

@@ -1244,10 +1244,13 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
     },
   })
 
+  const resetRunLogsRef = useRef<() => void>(() => {})
+
   const deleteLogsMutation = useMutation({
     mutationFn: (runId: string) => apiDelete(`/api/extensions/runs/${encodeURIComponent(runId)}/logs`, true),
     onSuccess: () => {
       toast.success('已删除此次运行的日志')
+      resetRunLogsRef.current()
       queryClient.invalidateQueries({ queryKey: ['ext-run-logs', currentRunId] })
     },
     onError: (err) => {
@@ -1287,10 +1290,11 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
     : runs[0] ?? null
   const currentRunId = selectedRun?.run_id ?? null
 
-  const { data: logsData, isLoading: loadingLogs } = useExtensionRunLog(
+  const { data: logsData, isLoading: loadingLogs, reset: resetRunLogs } = useExtensionRunLog(
     currentRunId,
     !!(selectedRun && (selectedRun.state === 'running' || selectedRun.state === 'pending')),
   )
+  resetRunLogsRef.current = resetRunLogs
 
   useEscapeKey(true, onClose)
 

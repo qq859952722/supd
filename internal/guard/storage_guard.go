@@ -107,9 +107,10 @@ type StorageGuard struct {
 	lastPartFreeMB   float64
 	partAlertLevel   string
 
-	stopCh  chan struct{}
-	stopped chan struct{}
-	started bool
+	stopCh   chan struct{}
+	stopped  chan struct{}
+	stopOnce sync.Once
+	started  bool
 }
 
 // NewStorageGuard 创建低唤醒目录空间防爆盘引擎（启动时仅加载持久化缓存，0 次全盘扫描）。
@@ -155,11 +156,9 @@ func (sg *StorageGuard) Stop() {
 		return
 	}
 	sg.mu.Unlock()
-	select {
-	case <-sg.stopCh:
-	default:
+	sg.stopOnce.Do(func() {
 		close(sg.stopCh)
-	}
+	})
 	<-sg.stopped
 }
 
@@ -627,10 +626,14 @@ func boundedScanDirWithBudget(root string, deadline time.Time, remainInodes *int
 		inodes++
 		if remainInodes != nil {
 			*remainInodes--
+			if *remainInodes <= 0 {
+				truncated = true
+				return errStop
+			}
 		}
 		if inodes%256 == 0 {
 			runtime.Gosched()
-			if (remainInodes != nil && *remainInodes <= 0) || time.Now().After(deadline) {
+			if time.Now().After(deadline) {
 				truncated = true
 				return errStop
 			}
@@ -804,11 +807,15 @@ func (sg *StorageGuard) saveCacheToDisk() {
 		slog.Warn("mkdir storage cache dir failed", "dir", filepath.Dir(p), "error", err)
 		return
 	}
-	tmp := p + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	// A-15-001 修复：使用 CreateTemp 唯一临时文件替代固定 .tmp，消除并发 RefreshService 写入冲突
+	f, err := os.CreateTemp(filepath.Dir(p), "."+filepath.Base(p)+".tmp-*")
 	if err != nil {
-		slog.Warn("open storage cache tmp failed", "path", tmp, "error", err)
+		slog.Warn("open storage cache tmp failed", "dir", filepath.Dir(p), "error", err)
 		return
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0644); err != nil {
+		slog.Warn("chmod storage cache tmp failed", "path", tmp, "error", err)
 	}
 	if _, err := f.Write(payload); err != nil {
 		_ = f.Close()

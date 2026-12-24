@@ -563,7 +563,8 @@ func (t *ActionTracker) Stop() {
 func (t *ActionTracker) HasRunning() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.runningRuns) > 0
+	// A-04-001 修复：同时检查排队中的 serialize 任务与待触发的 debounce 任务
+	return len(t.runningRuns) > 0 || len(t.pendingRuns) > 0 || t.debouncePending != nil
 }
 
 // trackerKey 唯一标识一个并发控制单元。

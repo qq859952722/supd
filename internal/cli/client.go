@@ -13,16 +13,18 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // APIClient HTTP API 客户端，用于 CLI 与运行中的 supd 通信。
 // REQ-F-039: CLI 命令通过 HTTP API 与 supd 通信
 type APIClient struct {
-	baseURL      string
-	token        string
-	httpClient   *http.Client
-	extraHeaders map[string]string
+	baseURL        string
+	token          string
+	httpClient     *http.Client
+	longPollClient *http.Client // F-07-001 修复：长轮询请求不设 30s 硬超时，由 ctx 控制取消
+	extraHeaders   map[string]string
 }
 
 // SetHeader 设置附加请求头（如 CLI 触发来源头 X-Supd-Trigger-Source）。
@@ -41,6 +43,9 @@ func NewAPIClient(baseURL, token string) *APIClient {
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
+		longPollClient: &http.Client{
+			Timeout: 0,
+		},
 	}
 }
 
@@ -56,6 +61,15 @@ func (c *APIClient) GetWithContext(ctx context.Context, path string) (*http.Resp
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	c.setAuth(req)
+	// F-07-001 / R-5 修复：通过 url.Parse 精确解析 wait 查询参数，避免 strings.Contains 子串误判
+	if c.longPollClient != nil {
+		if u, uerr := url.Parse(path); uerr == nil {
+			wv := strings.TrimSpace(strings.ToLower(u.Query().Get("wait")))
+			if wv == "true" || (wv != "" && wv != "0" && wv != "false") {
+				return c.longPollClient.Do(req)
+			}
+		}
+	}
 	return c.httpClient.Do(req)
 }
 
@@ -110,7 +124,11 @@ func (c *APIClient) GetJSON(path string, result any) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return fmt.Errorf("supd 未运行")
+		body, _ := io.ReadAll(resp.Body)
+		if len(bytes.TrimSpace(body)) > 0 {
+			return parseAPIError(resp.StatusCode, body)
+		}
+		return fmt.Errorf("supd 服务暂不可用（HTTP 503）")
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -135,7 +153,11 @@ func (c *APIClient) PostJSON(path string, body any, result any) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return fmt.Errorf("supd 未运行")
+		body, _ := io.ReadAll(resp.Body)
+		if len(bytes.TrimSpace(body)) > 0 {
+			return parseAPIError(resp.StatusCode, body)
+		}
+		return fmt.Errorf("supd 服务暂不可用（HTTP 503）")
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -160,7 +182,11 @@ func (c *APIClient) PutJSON(path string, body any, result any) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return fmt.Errorf("supd 未运行")
+		body, _ := io.ReadAll(resp.Body)
+		if len(bytes.TrimSpace(body)) > 0 {
+			return parseAPIError(resp.StatusCode, body)
+		}
+		return fmt.Errorf("supd 服务暂不可用（HTTP 503）")
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -279,7 +305,11 @@ func (c *APIClient) PostMultipartFile(path, fieldName, filePath string, extraFie
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return fmt.Errorf("supd 未运行")
+		body, _ := io.ReadAll(resp.Body)
+		if len(bytes.TrimSpace(body)) > 0 {
+			return parseAPIError(resp.StatusCode, body)
+		}
+		return fmt.Errorf("supd 服务暂不可用（HTTP 503）")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/supdorg/supd/internal/identity"
 )
@@ -147,6 +148,24 @@ func LoadExtension(path string) (*ExtensionMeta, error) {
 	}
 
 	return meta, nil
+}
+
+// IsEnabled 返回扩展是否启用：缺省（nil）为 true，显式 false 时禁用。
+func (m *ExtensionMeta) IsEnabled() bool {
+	return m != nil && (m.Enabled == nil || *m.Enabled)
+}
+
+// ResolveExtensionMetaPath 解析扩展目录内的 meta 文件路径（优先 meta.yaml，兼容 meta.yml）。
+func ResolveExtensionMetaPath(extDir string) (string, bool) {
+	yamlPath := filepath.Join(extDir, "meta.yaml")
+	if _, err := os.Stat(yamlPath); err == nil {
+		return yamlPath, true
+	}
+	ymlPath := filepath.Join(extDir, "meta.yml")
+	if _, err := os.Stat(ymlPath); err == nil {
+		return ymlPath, true
+	}
+	return yamlPath, false
 }
 
 // EffectiveInheritServiceEnv 返回服务私有扩展是否继承所属服务的虚拟系统与挂载视图。

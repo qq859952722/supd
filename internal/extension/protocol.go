@@ -159,25 +159,25 @@ func extractQuotedMessage(s string) (string, bool) {
 		return "", false
 	}
 
-	// 查找结束引号，同时处理 \" 转义
+	// A-03-002 修复：正确处理连续反斜杠转义（\\ 与 \"），并拒绝闭合引号后的非空白尾部垃圾
 	var sb strings.Builder
 	i := 1 // 跳过开头的 "
 	for i < len(s) {
-		if s[i] == '\\' {
-			// 转义字符
-			if i+1 < len(s) && s[i+1] == '"' {
-				// \" → "
-				sb.WriteByte('"')
+		if s[i] == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '"' || next == '\\' {
+				sb.WriteByte(next)
 				i += 2
 				continue
 			}
-			// 其他反斜杠保留原样
 			sb.WriteByte(s[i])
 			i++
 			continue
 		}
 		if s[i] == '"' {
-			// 结束引号
+			if strings.TrimSpace(s[i+1:]) != "" {
+				return "", false
+			}
 			return sb.String(), true
 		}
 		sb.WriteByte(s[i])
