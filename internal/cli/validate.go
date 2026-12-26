@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/watch"
 )
 
 // REQ-F-039: validate 命令 — 校验配置
@@ -65,6 +66,11 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	} else {
 		cfgPath = getConfigPath()
 	}
+	// 统一转为绝对路径：单文件模式下 filepath.Dir("system.yaml") == "." 会让目录名恒为 "."
+	// 而必然校验失败；同时相对 services/.../meta.yaml 也不含前导 "/" 导致 scope 判定失效。
+	if abs, aerr := filepath.Abs(cfgPath); aerr == nil {
+		cfgPath = abs
+	}
 
 	// WP7-010 / M-08 修复：支持 --type 显式指定类型，默认按文件名分流校验
 	var result ValidateResult
@@ -74,7 +80,7 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		switch strings.ToLower(filepath.Base(cfgPath)) {
 		case "service.yaml":
 			targetType = "service"
-		case "meta.yaml":
+		case "meta.yaml", "meta.yml":
 			targetType = "extension"
 		case "system.yaml":
 			targetType = "system"
@@ -85,9 +91,18 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	switch targetType {
 	case "service":
 		result = ValidateResult{File: cfgPath, Valid: true}
-		if _, loadErr := config.LoadService(cfgPath); loadErr != nil {
+		sc, loadErr := config.LoadService(cfgPath)
+		if loadErr != nil {
 			result.Valid = false
 			result.Errors = append(result.Errors, loadErr.Error())
+		} else {
+			dirName := filepath.Base(filepath.Dir(cfgPath))
+			if dirName != "." && dirName != string(filepath.Separator) && dirName != "services" {
+				if verr := config.ValidateServiceInDir(sc, dirName); verr != nil {
+					result.Valid = false
+					result.Errors = append(result.Errors, verr.Error())
+				}
+			}
 		}
 	case "extension":
 		result = ValidateResult{File: cfgPath, Valid: true}
@@ -96,7 +111,13 @@ func runValidate(cmd *cobra.Command, args []string) error {
 			result.Valid = false
 			result.Errors = append(result.Errors, loadErr.Error())
 		} else {
-			isSvcLevel := strings.Contains(filepath.ToSlash(filepath.Clean(cfgPath)), "/services/")
+			dirName := filepath.Base(filepath.Dir(cfgPath))
+			if dirName != "." && dirName != string(filepath.Separator) && dirName != "extensions" && meta.Name != dirName {
+				result.Valid = false
+				result.Errors = append(result.Errors, fmt.Sprintf("extension name %q does not match directory name %q", meta.Name, dirName))
+			}
+			// 路径段匹配（不再依赖前导 "/"）：兼容绝对路径与相对路径
+			isSvcLevel := isServiceScopedExtensionPath(cfgPath)
 			if scopeErr := config.ValidateExtensionForScope(meta, isSvcLevel); scopeErr != nil {
 				result.Valid = false
 				result.Errors = append(result.Errors, scopeErr.Error())
@@ -108,6 +129,9 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		if _, loadErr := config.LoadSystem(cfgPath, expectedName); loadErr != nil {
 			result.Valid = false
 			result.Errors = append(result.Errors, loadErr.Error())
+		} else if rerr := config.ValidateRootFSSymlink(filepath.Join(filepath.Dir(cfgPath), "rootfs")); rerr != nil {
+			result.Valid = false
+			result.Errors = append(result.Errors, rerr.Error())
 		}
 	case "config":
 		result = doValidate(cfgPath)
@@ -231,11 +255,21 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 	count := 0
 
 	// systems/*/system.yaml（虚拟系统）
+	// 与 discovery.go 对齐：使用 os.ReadDir + watch.ResolveEntryDir，跳过点前缀/`.bak`备份并拦截悬空/越界 symlink。
 	validSystems := make(map[string]string) // name -> rootfsPath
-	sysConfigs, _ := filepath.Glob(filepath.Join(workDir, "systems", "*", "system.yaml"))
-	for _, sysPath := range sysConfigs {
-		sysDir := filepath.Dir(sysPath)
-		sysName := filepath.Base(sysDir)
+	systemsRoot := filepath.Join(workDir, "systems")
+	sysEntries, _ := os.ReadDir(systemsRoot)
+	for _, entry := range sysEntries {
+		sysName := entry.Name()
+		if shouldSkipManagedEntry(workDir, systemsRoot, sysName, entry, result) {
+			continue
+		}
+		sysDir := filepath.Join(systemsRoot, sysName)
+		sysPath := filepath.Join(sysDir, "system.yaml")
+		if _, serr := os.Stat(sysPath); serr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing system.yaml", sysDir))
+			continue
+		}
 		rootfsPath := filepath.Join(sysDir, "rootfs")
 		sc, err := config.LoadSystem(sysPath, sysName)
 		if err != nil {
@@ -246,19 +280,45 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing rootfs directory at %s", sysPath, rootfsPath))
 			continue
 		}
+		if rerr := config.ValidateRootFSSymlink(rootfsPath); rerr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", sysPath, rerr))
+			continue
+		}
 		warnSingleFileRWMounts(sysPath, sysDir, sc.Mounts, result)
 		validSystems[sysName] = rootfsPath
 		count++
 	}
 
 	// services/*/service.yaml
-	serviceConfigs, _ := filepath.Glob(filepath.Join(workDir, "services", "*", "service.yaml"))
+	// 与 discovery.go 对齐：先解析目录项（拒绝悬空/越界 symlink），再跳过点前缀与 `.bak.<ts>` 备份目录。
+	servicesRoot := filepath.Join(workDir, "services")
+	serviceEntries, _ := os.ReadDir(servicesRoot)
 	serviceMap := make(map[string]*config.ServiceConfig)
-	for _, svcPath := range serviceConfigs {
-		svcDir := filepath.Dir(svcPath)
+	validServiceDirs := make([]string, 0, len(serviceEntries))
+	for _, entry := range serviceEntries {
+		dirName := entry.Name()
+		if shouldSkipManagedEntry(workDir, servicesRoot, dirName, entry, result) {
+			continue
+		}
+		validServiceDirs = append(validServiceDirs, dirName)
+		svcDir := filepath.Join(servicesRoot, dirName)
+		svcPath := filepath.Join(svcDir, "service.yaml")
+		// REQ-F-025 / N-04-001：缺失 service.yaml 视为错误；仅含 data/ 的删除残留目录静默跳过
+		// （直接复用 watch.IsPreservedDataOnlyDir，与 discovery.go 单一真相源）
+		if _, serr := os.Stat(svcPath); serr != nil {
+			if watch.IsPreservedDataOnlyDir(svcDir) {
+				continue
+			}
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing service.yaml", svcDir))
+			continue
+		}
 		sc, err := config.LoadService(svcPath)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", svcPath, err))
+			continue
+		}
+		if verr := config.ValidateServiceInDir(sc, dirName); verr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", svcPath, verr))
 			continue
 		}
 		serviceMap[sc.Name] = sc
@@ -283,15 +343,32 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 	}
 	seen := make(map[string]struct{})
 	for _, configuredDir := range extensionDirs {
-		extConfigs, _ := filepath.Glob(filepath.Join(config.ResolvePath(workDir, configuredDir), "*", "meta.yaml"))
-		for _, metaPath := range extConfigs {
-			if _, ok := seen[metaPath]; ok {
+		resolvedBase := config.ResolvePath(workDir, configuredDir)
+		entries, err := os.ReadDir(resolvedBase)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if shouldSkipManagedEntry(workDir, resolvedBase, entry.Name(), entry, result) {
+				continue
+			}
+			extDir := filepath.Join(resolvedBase, entry.Name())
+			metaPath, ok := config.ResolveExtensionMetaPath(extDir)
+			if !ok {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: missing meta.yaml", extDir))
+				continue
+			}
+			if _, dup := seen[metaPath]; dup {
 				continue
 			}
 			seen[metaPath] = struct{}{}
 			meta, err := config.LoadExtension(metaPath)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
+				continue
+			}
+			if meta.Name != entry.Name() {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: extension name %q does not match directory name %q", metaPath, meta.Name, entry.Name()))
 				continue
 			}
 			if err := config.ValidateExtensionForScope(meta, false); err != nil {
@@ -308,33 +385,88 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 		}
 	}
 
-	// services/*/extensions/*/meta.yaml（服务级扩展）
-	svcExtConfigs, _ := filepath.Glob(filepath.Join(workDir, "services", "*", "extensions", "*", "meta.yaml"))
-	for _, metaPath := range svcExtConfigs {
-		meta, err := config.LoadExtension(metaPath)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
+	// services/*/extensions/*/(meta.yaml|meta.yml)（服务级扩展）
+	// 直接基于已通过 shouldSkipManagedEntry 校验的 validServiceDirs 遍历，
+	// 杜绝父服务目录为 `.bak`/点前缀/越界 symlink 时被 Glob 绕过。
+	for _, svcName := range validServiceDirs {
+		extParent := filepath.Join(servicesRoot, svcName, "extensions")
+		entries, derr := os.ReadDir(extParent)
+		if derr != nil {
 			continue
 		}
-		if err := config.ValidateExtensionForScope(meta, true); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
-			continue
-		}
-		svcName := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(metaPath))))
-		effectiveSys := meta.System
-		if meta.EffectiveInheritServiceEnv() {
-			if svcCfg, ok := serviceMap[svcName]; ok {
-				effectiveSys = svcCfg.System
+		for _, entry := range entries {
+			extDir := filepath.Join(extParent, entry.Name())
+			if shouldSkipManagedEntry(workDir, extParent, entry.Name(), entry, result) {
+				continue
 			}
+			metaPath, ok := config.ResolveExtensionMetaPath(extDir)
+			if !ok {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: missing meta.yaml", extDir))
+				continue
+			}
+			meta, err := config.LoadExtension(metaPath)
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
+				continue
+			}
+			if extDirName := entry.Name(); meta.Name != extDirName {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: extension name %q does not match directory name %q", metaPath, meta.Name, extDirName))
+				continue
+			}
+			if err := config.ValidateExtensionForScope(meta, true); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", metaPath, err))
+				continue
+			}
+			svcName := filepath.Base(filepath.Dir(extParent))
+			effectiveSys := meta.System
+			if meta.EffectiveInheritServiceEnv() {
+				if svcCfg, ok := serviceMap[svcName]; ok {
+					effectiveSys = svcCfg.System
+				}
+			} else if meta.System != "" {
+				if _, ok := validSystems[meta.System]; !ok {
+					result.Errors = append(result.Errors, fmt.Sprintf("%s: referenced virtual system %q not found in systems/", metaPath, meta.System))
+				}
+			}
+			if effectiveSys != "" && meta.Runtime != "" {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: extension runs inside virtual system %q and cannot use outer runtime %q (set inherit_service_env: false if outer runtime is needed)", metaPath, effectiveSys, meta.Runtime))
+			}
+			warnSingleFileRWMounts(metaPath, filepath.Dir(metaPath), meta.Mounts, result)
+			count++
 		}
-		if effectiveSys != "" && meta.Runtime != "" {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: extension runs inside virtual system %q and cannot use outer runtime %q (set inherit_service_env: false if outer runtime is needed)", metaPath, effectiveSys, meta.Runtime))
-		}
-		warnSingleFileRWMounts(metaPath, filepath.Dir(metaPath), meta.Mounts, result)
-		count++
 	}
 
 	return count
+}
+
+// shouldSkipManagedEntry 直接委托 watch.ResolveEntryDir / watch.IsBackupDir，
+// 先校验 symlink（与 discovery.go 检查顺序一致，避免悬空/越界 symlink 因点前缀或 .bak 逃逸），
+// 再跳过点前缀与备份目录。
+func shouldSkipManagedEntry(workDir, parentDir, name string, entry os.DirEntry, result *ValidateResult) bool {
+	_, ok, err := watch.ResolveEntryDir(workDir, parentDir, entry)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", filepath.Join(parentDir, name), err))
+		return true
+	}
+	if !ok {
+		return true
+	}
+	if strings.HasPrefix(name, ".") || watch.IsBackupDir(name) {
+		return true
+	}
+	return false
+}
+
+// isServiceScopedExtensionPath 判断路径是否为服务级扩展（路径段含 services/<svc>/extensions/...）。
+// 与 file_provider.go 的路径段匹配方式一致，不依赖前导 "/"，绝对/相对路径均正确。
+func isServiceScopedExtensionPath(p string) bool {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(p)), "/")
+	for i := 0; i+2 < len(parts); i++ {
+		if parts[i] == "services" && parts[i+2] == "extensions" {
+			return true
+		}
+	}
+	return false
 }
 
 func warnSingleFileRWMounts(cfgPath, ownerDir string, rawMounts []string, result *ValidateResult) {

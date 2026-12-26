@@ -17,6 +17,7 @@ import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { useHTTPProbe, sortAndLimitPorts, type ProbedPortInfo } from '@/lib/http-probe'
 import { useServiceActions } from '@/hooks/useServiceActions'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
+import { getTaskStatusMeta } from '@/lib/task-status'
 
 export interface ServiceTableItem {
   name: string
@@ -35,6 +36,7 @@ export interface ServiceTableItem {
   dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
   config_errors?: string[]
+  pending_changes?: string[]
 }
 
 function formatDirMB(mb: number): string {
@@ -175,15 +177,19 @@ function ServiceHistoryDialog({ serviceName, onClose }: { serviceName: string; o
                       <TableCell className="font-medium text-xs">{run.extension_name}</TableCell>
                       <TableCell className="font-mono text-xs text-[var(--color-text-secondary)]">{run.action_id || '-'}</TableCell>
                       <TableCell>
-                        {/* F-04-002 修复：timeout/canceled → warning（与 ServiceCard 一致） */}
-                        <Badge variant={run.state === 'success' ? 'success' : run.state === 'failed' || run.state === 'killed' ? 'danger' : 'warning'}>
-                          {run.state === 'running' || run.state === 'pending' ? (
-                            <span className="flex items-center gap-1">
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                              {run.state}
-                            </span>
-                          ) : run.state}
-                        </Badge>
+                        {(() => {
+                          const meta = getTaskStatusMeta(run.state)
+                          return (
+                            <Badge variant={meta.variant}>
+                              {run.state === 'running' || run.state === 'pending' ? (
+                                <span className="flex items-center gap-1">
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                  {meta.label}
+                                </span>
+                              ) : meta.label}
+                            </Badge>
+                          )
+                        })()}
                       </TableCell>
                       <TableCell className="text-xs font-mono">
                         {run.state === 'running' || run.state === 'pending' ? `${run.progress ?? 0}%` : '-'}
@@ -303,6 +309,9 @@ function ServiceTableRow({ svc, onHistory, onNavigate }: { svc: ServiceTableItem
           </Link>
           {svc.config_errors && svc.config_errors.length > 0 && (
             <Badge variant="danger" title={svc.config_errors.join('\n')}>配置错误</Badge>
+          )}
+          {svc.pending_changes && svc.pending_changes.length > 0 && (
+            <Badge variant="warning" title={`待生效变更：\n${svc.pending_changes.join('\n')}`}>待重启</Badge>
           )}
         </div>
       </TableCell>

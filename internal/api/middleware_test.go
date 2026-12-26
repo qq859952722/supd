@@ -397,6 +397,30 @@ func TestLongPollLimiterGlobalLimit50(t *testing.T) {
 	}
 }
 
+// TestLongPollLimiterPerClientLimit5 验证单客户端并发上限锁定为 5（WP8GAP-09，规格 REQ-1.2）
+func TestLongPollLimiterPerClientLimit5(t *testing.T) {
+	limiter := NewLongPollLimiter(50, 5)
+	for i := 0; i < 5; i++ {
+		if !limiter.Acquire("client-a") {
+			t.Fatalf("第 %d 次单客户端 Acquire 应成功（上限 5）", i+1)
+		}
+	}
+	if limiter.Acquire("client-a") {
+		t.Fatal("第 6 次单客户端 Acquire 应被拒（上限 5）")
+	}
+	if !limiter.Acquire("client-b") {
+		t.Fatal("其他客户端不应受单客户端限流影响")
+	}
+	limiter.Release("client-b")
+	limiter.Release("client-a")
+	if !limiter.Acquire("client-a") {
+		t.Fatal("释放 1 个槽位后 client-a 应能再次 Acquire")
+	}
+	for i := 0; i < 5; i++ {
+		limiter.Release("client-a")
+	}
+}
+
 // TestAuthModeLocalSkipSpoofedHeaders 验证 local_skip 忽略伪造的代理头（D-02-EX1）
 func TestAuthModeLocalSkipSpoofedHeaders(t *testing.T) {
 	mw := AuthMiddleware("local_skip", "secret", []string{"127.0.0.0/8", "192.168.0.0/16"})

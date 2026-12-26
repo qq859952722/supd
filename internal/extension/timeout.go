@@ -138,11 +138,9 @@ func (g *TimeoutGuard) Start(ctx context.Context) {
 				if err := g.process.KillProcessGroup(); err != nil {
 					slog.Warn("failed to send SIGKILL for hard limit", "error", err)
 				}
-				// WP2-EX-04 兜底：若子进程 setsid 脱离进程组，按主 PID 补发 SIGKILL
-				if pid := g.process.PID(); pid > 0 {
-					if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-						slog.Warn("fallback PID SIGKILL for hard limit failed", "pid", pid, "error", err)
-					}
+				// WP2-EX-04 / H-07-01 兜底：验证 starttime 后按主 PID 补发 SIGKILL
+				if err := g.process.KillPIDVerified(syscall.SIGKILL); err != nil {
+					slog.Warn("fallback PID SIGKILL for hard limit failed", "pid", g.process.PID(), "error", err)
 				}
 				return
 
@@ -164,10 +162,8 @@ func (g *TimeoutGuard) Start(ctx context.Context) {
 					if err := g.process.KillProcessGroup(); err != nil {
 						slog.Warn("failed to send SIGKILL", "error", err)
 					}
-					if pid := g.process.PID(); pid > 0 {
-						if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-							slog.Warn("fallback PID SIGKILL failed", "pid", pid, "error", err)
-						}
+					if err := g.process.KillPIDVerified(syscall.SIGKILL); err != nil {
+						slog.Warn("fallback PID SIGKILL failed", "pid", g.process.PID(), "error", err)
 					}
 					return
 				}

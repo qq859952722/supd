@@ -44,6 +44,7 @@ type SettingsResponse struct {
 	EnvFiles                       []string                  `json:"env_files,omitempty"`
 	ExtensionDirs                  []string                  `json:"extension_dirs,omitempty"`
 	Defaults                       *config.DefaultRestart    `json:"defaults,omitempty"`
+	PendingRestartFields           []string                  `json:"pending_restart_fields,omitempty"`
 }
 
 // SettingsUpdateRequest PUT /api/settings 的请求体
@@ -94,6 +95,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	// defaults 始终返回（即使为零值）
 	d := s.settingsProvider.GetDefaults()
 	resp.Defaults = &d
+	if s.reloadManager != nil {
+		resp.PendingRestartFields = s.reloadManager.PendingSupdRestartFields()
+	}
 
 	respondJSON(w, http.StatusOK, resp)
 }
@@ -211,7 +215,7 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.settingsProvider.UpdateEnv(&envFile); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -246,7 +250,7 @@ func (s *Server) handleUpdateRuntimesConfig(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := s.settingsProvider.UpdateRuntimesConfig(runtimes); err != nil {
-		respondError(w, errors.ErrInternal, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 

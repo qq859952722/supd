@@ -21,12 +21,17 @@ type ExtensionLogConfig struct {
 	RunID string
 	// LogRootDir 日志根目录（如 /var/log/supd）
 	LogRootDir string
+	// ServiceLogHub 共享服务日志中心（服务级扩展通过其唯一句柄写入服务 current，nil 时绝不回退自建 writer）
+	ServiceLogHub *ServiceLogHub
 }
 
 // extensionLogMaxBytes 规格 §2.2.16 与 AGENTS §3.2 锁定：单次扩展运行日志硬上限 10MB
 const extensionLogMaxBytes int64 = 10 * 1024 * 1024
 
-const extensionLogTruncateMarker = "[日志超过 10MB，已截断]\n"
+// ExtensionLogTruncateMarker 单次扩展日志达到 10MB 硬上限时写入的尾部截断标记。
+const ExtensionLogTruncateMarker = "[日志超过 10MB，已截断]\n"
+
+const extensionLogTruncateMarker = ExtensionLogTruncateMarker
 
 // boundedTruncatingWriter 单次扩展运行日志有界截断 writer（A-03-01）：
 // 累计写入达到 maxBytes 时追加截断标记并停止落盘，后续 Write 返回 (len(p), nil) 避免刷 WARN。
@@ -84,17 +89,21 @@ func (b *boundedTruncatingWriter) Path() string {
 }
 
 // ExtensionLogger 扩展运行日志器
-// REQ-F-010: 服务级扩展输出写入对应服务日志目录，前缀 [ext:<ext-name>]
-// 全局扩展输出写入 /var/log/supd/extensions/<ext-name>/<run_id>.log
-// 服务级扩展额外写入独立扩展日志文件（extensions/<ext>/<run_id>.log），用于 GetRunLogs 读取
-// REQ-C-003: 文件写互斥为唯一允许的 mutex
-// A-03-01 修复：主 writer 改用 10MB 有界截断 writer，对齐规格 §2.2.16「截断 + 尾部标记」
+// G-01-EX-01 根治：服务级扩展不再自建裸 LogWriter 写服务 current，统一经 ServiceLogHub 持有引用句柄。
 type ExtensionLogger struct {
 	mu        sync.Mutex
 	writer    *boundedTruncatingWriter // 主日志 writer（10MB 硬上限截断）
-	svcWriter *LogWriter               // 服务级扩展的服务日志 writer（不受 run 截断影响）
+	svcHandle *ServiceLogHandle        // 服务级扩展的服务日志引用句柄（经 ServiceLogHub 获取）
 	extName   string
 	isSvcLvl  bool
+}
+
+// LogWriter 返回主扩展日志的底层 LogWriter，供 RunLogHub 注册 post-flush 长轮询唤醒。
+func (e *ExtensionLogger) LogWriter() *LogWriter {
+	if e == nil || e.writer == nil {
+		return nil
+	}
+	return e.writer.writer
 }
 
 // NewExtensionLogger 创建扩展日志器
@@ -121,15 +130,9 @@ func NewExtensionLogger(cfg ExtensionLogConfig) (*ExtensionLogger, error) {
 		isSvcLvl: cfg.IsServiceLevel,
 	}
 
-	// 服务级扩展：额外创建服务日志 writer，同时写入服务日志（带 [ext:xxx] 前缀）
-	if cfg.IsServiceLevel {
-		svcLogPath := filepath.Join(cfg.LogRootDir, "services", cfg.ServiceName, "current")
-		svcDir := filepath.Dir(svcLogPath)
-		if err := os.MkdirAll(svcDir, 0755); err == nil {
-			if svcWriter, err := NewLogWriter(svcLogPath); err == nil {
-				logger.svcWriter = svcWriter
-			}
-		}
+	// G-01-EX-01 修复：仅在注入 ServiceLogHub 时通过其引用句柄写入服务日志；Hub == nil 时绝不回退自建 NewLogWriter
+	if cfg.IsServiceLevel && cfg.ServiceLogHub != nil && cfg.ServiceName != "" {
+		logger.svcHandle = cfg.ServiceLogHub.Acquire(cfg.ServiceName)
 	}
 
 	return logger, nil
@@ -147,13 +150,13 @@ func (e *ExtensionLogger) Write(line []byte) (int, error) {
 	formatted := formatLine(string(line)) + "\n"
 	n, err := e.writer.Write([]byte(formatted))
 
-	// 服务级扩展：额外写入服务日志（带 [ext:xxx] 前缀）
-	if e.isSvcLvl && e.svcWriter != nil {
+	// 服务级扩展：经 ServiceLogHub 唯一句柄写入服务日志（带 [ext:xxx] 前缀）
+	if e.isSvcLvl && e.svcHandle != nil {
 		timestamp := time.Now().Format(time.RFC3339Nano)
 		level := detectLevel(string(line))
 		svcFormatted := fmt.Sprintf("[%s] [%s] [ext:%s] %s\n", timestamp, level, e.extName, string(line))
 		// C-01-001 修复：副 writer 写入失败不影响主流程，仅记录到 stderr fallback
-		if _, err := e.svcWriter.Write([]byte(svcFormatted)); err != nil {
+		if _, err := e.svcHandle.Write([]byte(svcFormatted)); err != nil {
 			stderrWarn("extension svc log write failed (ignored)", err)
 		}
 	}
@@ -165,11 +168,11 @@ func (e *ExtensionLogger) Write(line []byte) (int, error) {
 func (e *ExtensionLogger) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.svcWriter != nil {
-		// C-01-001 修复：副 writer Close 失败不阻塞主 writer 关闭，仅记录到 stderr
-		if err := e.svcWriter.Close(); err != nil {
-			stderrWarn("extension svc log close failed (ignored)", err)
+	if e.svcHandle != nil {
+		if err := e.svcHandle.Release(); err != nil {
+			stderrWarn("extension svc log handle release failed (ignored)", err)
 		}
+		e.svcHandle = nil
 	}
 	return e.writer.Close()
 }

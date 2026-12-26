@@ -56,6 +56,7 @@
 | `signals` 信号映射 | 热重载，即时生效 | 否 |
 | `user` / `group` 运行身份（User 模式） | 热重载，**标记为待重启** | 否 |
 | `uid` / `gid` / `groups` 运行身份（UID 模式） | 热重载，**标记为待重启** | 否 |
+| `services/<svc>/env.yaml` 服务环境变量 | 热重载，**标记为待重启**（`pending_changes`） | 否（重启服务后生效） |
 | `system` / `readonly_host_system` / `mounts` | 热重载，**标记为待重启** | 否（重启服务后生效） |
 | `max_dir_size_mb` / `on_disk_exceeded` / `orphan_policy` | 热重载，**即时生效** | 否 |
 

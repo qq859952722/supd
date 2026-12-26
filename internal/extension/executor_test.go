@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/logging"
 )
 
 // helper: 创建临时测试脚本
@@ -215,6 +216,9 @@ echo "SERVICE_PID=$SUPD_SERVICE_PID"
 	scriptPath := createTestScript(t, tmpDir, "lifecycle_test.sh", scriptContent)
 
 	executor := NewExecutor(logDir, tmpDir)
+	svcHub := logging.NewServiceLogHub(filepath.Join(logDir, "services"))
+	defer svcHub.CloseAll()
+	executor.SetLogHubs(svcHub, nil)
 	meta := testMeta("svc-ext", scriptPath)
 	tc := TriggerContext{
 		EventType:     "service_lifecycle",

@@ -11,10 +11,10 @@
 
 ```
 <ext-name>/
-├── meta.yaml          # 必需：扩展配置与触发器元数据
+├── meta.yaml          # 必需：扩展配置与触发器元数据（亦兼容 meta.yml，由 ResolveExtensionMetaPath 统一解析）
 ├── README.md          # 必需：中文开发维护手册
 ├── <entry>            # 必需：meta.yaml entry 指向的相对路径，如 run.sh/run.js
-├── env.yaml           # 可选：扩展专属环境变量（需包含 env: 包装层）
+├── env.yaml           # 可选：扩展专属环境变量（需包含 env: 包装层）；属受管 YAML，写入/上传/移动均严格校验
 ├── data/              # 可选：需随扩展分发的资源；扩展打包不会默认排除
 └── <辅助资源/代码>     # 可选：随扩展一同执行或打包
 ```
@@ -101,8 +101,8 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 triggers:
   on_demand: true
 
-# 2. on_schedule — cron 定时任务 (标准 5 段：分 时 日 月 周)
-#    cron 表达式由 robfig/cron ParseStandard 校验，配置阶段即拦截非法表达式
+# 2. on_schedule — cron 定时任务 (标准 5 段：分[0-59] 时[0-23] 日[1-31] 月[1-12/JAN-DEC] 周[0-6/SUN-SAT])
+#    cron 表达式由 robfig/cron/v3 ParseStandard 校验（支持 ?，周字段 0-6 拒绝 7），调度固定使用 Asia/Shanghai (UTC+8) 时区
 triggers:
   on_schedule:
     - cron: "0 */5 * * *"

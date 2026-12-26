@@ -22,7 +22,7 @@ var (
 var importCmd = &cobra.Command{
 	Use:   "import <path>",
 	Short: "导入服务或扩展",
-	Long:    "从 .tar.gz 归档文件导入服务或扩展的配置（通过 HTTP API 与运行中的 supd 通信）。支持自动识别归档类型或通过 --extension 显式指定。",
+	Long:    "从 .tar.gz 归档文件导入服务或扩展的配置（通过 HTTP API 与运行中的 supd 通信）。支持自动识别归档类型或通过 --extension 显式指定。\n副作用：目标同名存在时会覆盖本地配置文件（服务导入会保留 data/ 目录）；--yes 将跳过交互确认直接执行覆盖。",
 	Example: "  supd import nginx.tar.gz\n  supd import backup.tar.gz --extension --yes\n  supd import hook.tar.gz --extension --service nginx",
 	Args:  exactArgs(1),
 	RunE:  runImport,

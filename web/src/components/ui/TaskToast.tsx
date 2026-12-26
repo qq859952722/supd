@@ -10,7 +10,8 @@
 import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiGet, apiPost } from '@/lib/api-client'
-import { X, Loader2, CheckCircle2, XCircle, AlertTriangle } from 'lucide-react'
+import { X, Loader2, CheckCircle2, XCircle, AlertTriangle, Zap } from 'lucide-react'
+import { getTaskStatusMeta } from '@/lib/task-status'
 
 // 终态判断
 const TERMINAL_STATES = new Set(['success', 'failed', 'timeout', 'canceled', 'killed'])
@@ -169,7 +170,9 @@ export function TaskToastProvider({ children }: { children: ReactNode }) {
                 ? {
                     ...n,
                     status: 'done',
-                    resultState: 'error',
+                    // 使用七种任务状态中的 failed；'error' 不是合法任务状态，
+                    // 旧值会让 getTaskStatusMeta 走兜底分支返回英文 "error"。
+                    resultState: 'failed',
                     resultMsg: err?.message || '运行失败',
                     completedAt: Date.now(),
                   }
@@ -263,8 +266,11 @@ function TaskToastCard({
   const isDone = status === 'done'
   const isSuccess = resultState === 'success'
   const isCanceled = resultState === 'canceled'
-  const isFailed = resultState === 'failed' || resultState === 'error' || resultState === 'killed' || resultState === 'timeout'
-  const isWarning = resultLevel === 'warning' || resultState === 'warning'
+  const isKilled = resultState === 'killed'
+  const isTimeout = resultState === 'timeout'
+  const isFailed = resultState === 'failed' || resultState === 'error'
+  const isWarning = resultLevel === 'warning' || resultState === 'warning' || isKilled || isTimeout
+  const statusMeta = resultState ? getTaskStatusMeta(resultState) : null
 
   const progress = isRunning ? (runData?.progress ?? 0) : isDone ? 100 : 0
   const displayMsg = isDone
@@ -279,8 +285,9 @@ function TaskToastCard({
           {isRunning && <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-brand-primary)] shrink-0" />}
           {isDone && isSuccess && !isWarning && <CheckCircle2 className="h-3.5 w-3.5 text-[var(--color-text-success)] shrink-0" />}
           {isDone && isFailed && <XCircle className="h-3.5 w-3.5 text-[var(--color-text-error)] shrink-0" />}
+          {isDone && isKilled && <Zap className="h-3.5 w-3.5 text-[var(--color-text-warning)] shrink-0" />}
           {isDone && isCanceled && <AlertTriangle className="h-3.5 w-3.5 text-[var(--color-text-tertiary)] shrink-0" />}
-          {isDone && isWarning && !isCanceled && <AlertTriangle className="h-3.5 w-3.5 text-[var(--color-text-warning)] shrink-0" />}
+          {isDone && isWarning && !isFailed && !isCanceled && !isKilled && <AlertTriangle className="h-3.5 w-3.5 text-[var(--color-text-warning)] shrink-0" />}
           <span className="text-xs font-medium text-[var(--color-text-primary)] truncate">
             {dryRun && <span className="text-[var(--color-brand-primary)]">[试运行] </span>}
             {extensionName}
@@ -332,10 +339,20 @@ function TaskToastCard({
                     : 'text-[var(--color-text-warning)]'
             }`}
           >
-            {isSuccess && !isWarning ? '✓ 成功' : isFailed ? '✗ 失败' : isCanceled ? '⊘ 已取消' : '⚠ 告警'}
+            {isSuccess && !isWarning
+              ? '✓ 成功'
+              : isFailed
+                ? '✗ 失败'
+                : isKilled
+                  ? '⚡ 已强杀'
+                  : isTimeout
+                    ? '⚠ 已超时'
+                    : isCanceled
+                      ? '⊘ 已取消'
+                      : '⚠ 告警'}
           </span>
           <span className="text-[10px] text-[var(--color-text-tertiary)]">
-            {resultState}
+            {statusMeta?.label ?? '失败'}
           </span>
         </div>
       )}

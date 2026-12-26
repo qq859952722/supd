@@ -114,9 +114,10 @@ type StateMachine struct {
 	reqCh     chan smRequest // 请求channel
 	done      chan struct{}  // 关闭信号
 	closeOnce sync.Once      // B-EX-001 修复：防止重复 Close panic
-	metaMu    sync.RWMutex   // 保护 name 与 publisher 并发读写
-	name      string         // 服务名，用于事件发布
-	publisher EventPublisher // 事件发布器，可为nil
+	metaMu      sync.RWMutex   // 保护 name、publisher 与 pidProvider 并发读写
+	name        string         // 服务名，用于事件发布
+	publisher   EventPublisher // 事件发布器，可为nil
+	pidProvider func() int     // 可选 PID 读取器（§9 #9：service_state 携带 pid）
 }
 
 // NewStateMachine 创建状态机，初始状态为pending
@@ -145,10 +146,17 @@ func (sm *StateMachine) SetPublisher(publisher EventPublisher) {
 	sm.metaMu.Unlock()
 }
 
-func (sm *StateMachine) getMeta() (string, EventPublisher) {
+// SetPIDProvider 设置服务当前 PID 读取回调（供 service_state 事件携带 pid）。
+func (sm *StateMachine) SetPIDProvider(fn func() int) {
+	sm.metaMu.Lock()
+	sm.pidProvider = fn
+	sm.metaMu.Unlock()
+}
+
+func (sm *StateMachine) getMeta() (string, EventPublisher, func() int) {
 	sm.metaMu.RLock()
 	defer sm.metaMu.RUnlock()
-	return sm.name, sm.publisher
+	return sm.name, sm.publisher, sm.pidProvider
 }
 
 // Current 返回当前状态
@@ -238,12 +246,19 @@ func (sm *StateMachine) run() {
 					default:
 					}
 				}
-				name, pub := sm.getMeta()
+				name, pub, pidFn := sm.getMeta()
 				if pub != nil {
+					pid := 0
+					if pidFn != nil {
+						pid = pidFn()
+					}
 					pub.Publish("service_state", map[string]any{
 						"service":   name,
 						"old_state": string(old),
 						"new_state": string(req.resetState),
+						"from":      string(old),
+						"to":        string(req.resetState),
+						"pid":       pid,
 						"event":     "admin_reset",
 					})
 				}
@@ -265,12 +280,19 @@ func (sm *StateMachine) run() {
 						}
 					}
 					// REQ-2.9.7: 状态转移成功时发布service_state事件
-					name, pub := sm.getMeta()
+					name, pub, pidFn := sm.getMeta()
 					if pub != nil {
+						pid := 0
+						if pidFn != nil {
+							pid = pidFn()
+						}
 						pub.Publish("service_state", map[string]any{
 							"service":   name,
 							"old_state": string(current),
 							"new_state": string(newState),
+							"from":      string(current),
+							"to":        string(newState),
+							"pid":       pid,
 							"event":     string(req.event),
 						})
 						// P-03-001 修复：补充 service_ready/service_failed 事件

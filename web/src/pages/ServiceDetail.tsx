@@ -7,7 +7,7 @@ import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
 import { useParams, Link, useSearchParams, useNavigate } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
+import { apiGet, apiPost, apiPut, apiPutFile, apiDelete, apiFetchRaw } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import type { ServiceState } from '@/components/dashboard/ServiceOverview'
 import { Badge } from '@/components/ui/Badge'
@@ -28,9 +28,12 @@ import { DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/Dialog'
 import { SkeletonCard } from '@/components/ui/Skeleton'
 import { toast } from '@/components/ui/Toast'
 import { useTaskToast } from '@/components/ui/TaskToast'
+import { getTaskStatusMeta } from '@/lib/task-status'
 import { EnvParamsDrawer } from '@/components/EnvParamsDrawer'
 import { useHTTPProbe, type ProbedPortInfo } from '@/lib/http-probe'
 import { getErrorMessage } from '@/lib/error-utils'
+import { describeSaveFailure } from '@/lib/file-validation'
+import { validateIdentity, parseGroups, parseOptionalID } from '@/lib/identity-validation'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
 import {
   ArrowLeft,
@@ -367,8 +370,8 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
     retry: false,
   })
 
-  // 获取服务级扩展列表
-  const { data: serviceExtensions } = useQuery({
+  // 获取服务级扩展列表（E-EX-06：仅 404 降级为空，其余错误上抛 isError）
+  const { data: serviceExtensions, isError: serviceExtensionsError, error: serviceExtensionsErr } = useQuery({
     queryKey: ['service-extensions', serviceName],
     queryFn: async () => {
       try {
@@ -377,8 +380,13 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
           undefined,
           true,
         )
-      } catch {
-        return []
+      } catch (err: unknown) {
+        const status = (err as { status?: number })?.status
+        const msg = err instanceof Error ? err.message : String(err)
+        if (status === 404 || msg.includes('not found') || msg.includes('不存在')) {
+          return []
+        }
+        throw err
       }
     },
     enabled: !!serviceName,
@@ -398,27 +406,34 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   }, [configInitialized, yamlContent, service?.config, service?.config_path])
 
   // 操作mutations — E-02 修复：silent=true 避免重复 toast，提取后端错误消息
+  const invalidateServiceStateAndHistory = () => {
+    queryClient.invalidateQueries({ queryKey: ['services-list'] })
+    queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] })
+    queryClient.invalidateQueries({ queryKey: ['service-history', serviceName] })
+    queryClient.invalidateQueries({ queryKey: ['service-deaths', serviceName] })
+  }
+
   const startMutation = useMutation({
     mutationFn: () => apiPost(`/api/services/${encodeURIComponent(serviceName)}/start`, undefined, true),
-    onSuccess: () => { toast.success(`${serviceName} 启动指令已发送`); queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] }) },
+    onSuccess: () => { toast.success(`${serviceName} 启动指令已发送`); invalidateServiceStateAndHistory() },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '启动失败')) },
   })
 
   const stopMutation = useMutation({
     mutationFn: () => apiPost(`/api/services/${encodeURIComponent(serviceName)}/stop`, undefined, true),
-    onSuccess: () => { toast.success(`${serviceName} 停止指令已发送`); queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] }) },
+    onSuccess: () => { toast.success(`${serviceName} 停止指令已发送`); invalidateServiceStateAndHistory() },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '停止失败')) },
   })
 
   const restartMutation = useMutation({
     mutationFn: () => apiPost(`/api/services/${encodeURIComponent(serviceName)}/restart`, undefined, true),
-    onSuccess: () => { toast.success(`${serviceName} 重启指令已发送`); queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] }) },
+    onSuccess: () => { toast.success(`${serviceName} 重启指令已发送`); invalidateServiceStateAndHistory() },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '重启失败')) },
   })
 
   const forceStopMutation = useMutation({
     mutationFn: () => apiPost(`/api/services/${encodeURIComponent(serviceName)}/force-stop`, undefined, true),
-    onSuccess: () => { toast.success(`${serviceName} 强制停止指令已发送`); queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] }) },
+    onSuccess: () => { toast.success(`${serviceName} 强制停止指令已发送`); invalidateServiceStateAndHistory() },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '强制停止失败')) },
   })
 
@@ -430,7 +445,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
 
   const clearFailedMutation = useMutation({
     mutationFn: () => apiPost(`/api/services/${encodeURIComponent(serviceName)}/clear-failed`, undefined, true),
-    onSuccess: () => { toast.success('已清除失败状态'); queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] }) },
+    onSuccess: () => { toast.success('已清除失败状态'); invalidateServiceStateAndHistory() },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '清除失败')) },
   })
 
@@ -460,13 +475,20 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
 
   // E-09-001: 服务级扩展 CRUD mutations
   // 创建扩展：POST /api/services/{name}/extensions，body 为 ExtensionMeta JSON
+  const invalidateServiceExtensions = () => {
+    queryClient.invalidateQueries({ queryKey: ['service-extensions', serviceName] })
+    queryClient.invalidateQueries({ queryKey: ['extensions'] })
+    queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
+    queryClient.invalidateQueries({ queryKey: ['cron-extensions'] })
+    queryClient.invalidateQueries({ queryKey: ['extensions-for-cron'] })
+  }
   const createExtMutation = useMutation({
     mutationFn: (meta: Record<string, unknown>) =>
       apiPost(`/api/services/${encodeURIComponent(serviceName)}/extensions`, meta, true),
     onSuccess: () => {
       toast.success('扩展已创建')
       setShowExtFormDialog(false)
-      queryClient.invalidateQueries({ queryKey: ['service-extensions', serviceName] })
+      invalidateServiceExtensions()
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '创建扩展失败')) },
   })
@@ -477,7 +499,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
     onSuccess: () => {
       toast.success('扩展已更新')
       setShowExtFormDialog(false)
-      queryClient.invalidateQueries({ queryKey: ['service-extensions', serviceName] })
+      invalidateServiceExtensions()
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '更新扩展失败')) },
   })
@@ -488,7 +510,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
     onSuccess: () => {
       toast.success('扩展已删除')
       setShowExtDeleteDialog(null)
-      queryClient.invalidateQueries({ queryKey: ['service-extensions', serviceName] })
+      invalidateServiceExtensions()
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '删除扩展失败')) },
   })
@@ -551,6 +573,17 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   const handleSaveExtension = () => {
     if (!extForm) return
     if (!extForm.name.trim()) { toast.error('扩展名称不能为空'); return }
+    // 身份字段校验（与 ServiceForm / 其余扩展表单共用 @/lib/identity-validation）
+    if (extForm.identityMode === 'uid') {
+      const identityErrs = validateIdentity({
+        identityMode: extForm.identityMode,
+        run_as_uid: extForm.run_as_uid,
+        run_as_gid: extForm.run_as_gid,
+        run_as_groups: extForm.run_as_groups,
+      })
+      const firstErr = Object.values(identityErrs)[0]
+      if (firstErr) { toast.error(`身份参数无效：${firstErr}`); return }
+    }
     const base: Record<string, unknown> = editingExtName && extFormOriginal ? { ...extFormOriginal } : {}
     // 清理旧的互斥身份字段，避免切换模式后同时残留 run_as 与 run_as_uid
     delete base.run_as
@@ -570,11 +603,11 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
     }
     // §2.2.13: run_as（User 模式）与 run_as_uid（UID 模式）互斥，由 identityMode 决定
     if (extForm.identityMode === 'uid') {
-      const uid = parseInt(extForm.run_as_uid, 10)
-      if (!isNaN(uid) && uid > 0) meta.run_as_uid = uid
-      const gid = parseInt(extForm.run_as_gid, 10)
-      if (!isNaN(gid) && gid > 0) meta.run_as_gid = gid
-      const groupsNums = extForm.run_as_groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
+      const uid = parseOptionalID(extForm.run_as_uid, 1)
+      if (uid !== undefined) meta.run_as_uid = uid
+      const gid = parseOptionalID(extForm.run_as_gid, 0)
+      if (gid !== undefined) meta.run_as_gid = gid
+      const groupsNums = parseGroups(extForm.run_as_groups)
       if (groupsNums.length) meta.run_as_groups = groupsNums
     } else {
       if (extForm.run_as) meta.run_as = extForm.run_as
@@ -595,10 +628,15 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   const saveConfigMutation = useMutation({
     mutationFn: (content: string) => {
       const configPath = service?.config_path ?? `services/${serviceName}/service.yaml`
-      return apiPut('/api/files?path=' + encodeURIComponent(configPath), { content }, true)
+      return apiPutFile(configPath, content, true)
     },
-    onSuccess: () => { toast.success('配置已保存'); queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] }) },
-    onError: (err: unknown) => { toast.error(getErrorMessage(err, '保存配置失败')) },
+    onSuccess: () => {
+      toast.success('配置已保存')
+      queryClient.invalidateQueries({ queryKey: ['services-list'] })
+      queryClient.invalidateQueries({ queryKey: ['service-detail', serviceName] })
+      queryClient.invalidateQueries({ queryKey: ['service-config-yaml', serviceName, service?.config_path] })
+    },
+    onError: (err: unknown) => { toast.error(describeSaveFailure(err, '保存配置失败')) },
   })
 
   // 将配置内容解析为 ServiceConfig 对象，用于可视化编辑表单的初始值
@@ -1009,7 +1047,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                   </div>
                   {resources?.dir_quota_mb ? (
                     <Badge variant={resources.dir_quota_exceeded ? 'danger' : (!resources.dir_last_scanned_at ? 'warning' : 'secondary')}>
-                      配额 {formatMB(resources.dir_quota_mb)}{!resources.dir_last_scanned_at ? ' · 待扫描/未知' : ''}
+                      配额（含日志） {formatMB(resources.dir_quota_mb)}{!resources.dir_last_scanned_at ? ' · 待扫描/未知' : ''}
                     </Badge>
                   ) : null}
                 </div>
@@ -1103,8 +1141,8 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                     <div className="mt-3">
                       <span className="text-sm text-[var(--color-text-tertiary)]">{t.service.tags}：</span>
                       <div className="mt-1 flex flex-wrap gap-1">
-                        {service.config.tags.map((tag) => (
-                          <Badge key={tag} variant="secondary">{tag}</Badge>
+                        {service.config.tags.map((tag, idx) => (
+                          <Badge key={`${tag}-${idx}`} variant="secondary">{tag}</Badge>
                         ))}
                       </div>
                     </div>
@@ -1297,7 +1335,13 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
               添加扩展
             </Button>
           </div>
-          {extensions.length === 0 ? (
+          {serviceExtensionsError ? (
+            <Card>
+              <CardContent className="py-8 text-center text-sm text-[var(--color-text-error)]">
+                加载扩展列表失败：{getErrorMessage(serviceExtensionsErr, '未知错误')}
+              </CardContent>
+            </Card>
+          ) : extensions.length === 0 ? (
             <Card>
               <CardContent className="py-8 text-center text-sm text-[var(--color-text-tertiary)]">
                 {t.common.noData}
@@ -1984,30 +2028,53 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                       ? '直接指定数字 uid/gid，不依赖 /etc/passwd（适用于 NAS 固定 uid 服务）；留空则继承服务身份'
                       : '通过用户名查找（需存在于 /etc/passwd）；留空则继承服务身份'}
                   </p>
-                  {extForm?.identityMode === 'uid' ? (
+                  {extForm?.identityMode === 'uid' ? (() => {
+                    const extIdentityErrs = validateIdentity({
+                      identityMode: 'uid',
+                      run_as_uid: extForm.run_as_uid,
+                      run_as_gid: extForm.run_as_gid,
+                      run_as_groups: extForm.run_as_groups,
+                    })
+                    return (
                     <div className="mt-2 grid grid-cols-3 gap-3">
-                      <Input
-                        type="number"
-                        value={extForm?.run_as_uid ?? ''}
-                        onChange={(e) => setExtForm(f => f ? { ...f, run_as_uid: e.target.value } : f)}
-                        className="h-8 text-sm font-mono"
-                        placeholder="UID"
-                      />
-                      <Input
-                        type="number"
-                        value={extForm?.run_as_gid ?? ''}
-                        onChange={(e) => setExtForm(f => f ? { ...f, run_as_gid: e.target.value } : f)}
-                        className="h-8 text-sm font-mono"
-                        placeholder="GID（留空=UID）"
-                      />
-                      <Input
-                        value={extForm?.run_as_groups ?? ''}
-                        onChange={(e) => setExtForm(f => f ? { ...f, run_as_groups: e.target.value } : f)}
-                        className="h-8 text-sm font-mono"
-                        placeholder="补充组（逗号分隔）"
-                      />
+                      <div>
+                        <Input
+                          type="number"
+                          value={extForm.run_as_uid ?? ''}
+                          onChange={(e) => setExtForm(f => f ? { ...f, run_as_uid: e.target.value } : f)}
+                          className="h-8 text-sm font-mono"
+                          placeholder="UID"
+                        />
+                        {extIdentityErrs.run_as_uid && (
+                          <p className="mt-1 text-xs text-[var(--color-text-error)]">{extIdentityErrs.run_as_uid}</p>
+                        )}
+                      </div>
+                      <div>
+                        <Input
+                          type="number"
+                          value={extForm.run_as_gid ?? ''}
+                          onChange={(e) => setExtForm(f => f ? { ...f, run_as_gid: e.target.value } : f)}
+                          className="h-8 text-sm font-mono"
+                          placeholder="GID（留空=UID）"
+                        />
+                        {extIdentityErrs.run_as_gid && (
+                          <p className="mt-1 text-xs text-[var(--color-text-error)]">{extIdentityErrs.run_as_gid}</p>
+                        )}
+                      </div>
+                      <div>
+                        <Input
+                          value={extForm.run_as_groups ?? ''}
+                          onChange={(e) => setExtForm(f => f ? { ...f, run_as_groups: e.target.value } : f)}
+                          className="h-8 text-sm font-mono"
+                          placeholder="补充组（逗号分隔）"
+                        />
+                        {extIdentityErrs.run_as_groups && (
+                          <p className="mt-1 text-xs text-[var(--color-text-error)]">{extIdentityErrs.run_as_groups}</p>
+                        )}
+                      </div>
                     </div>
-                  ) : (
+                    )
+                  })() : (
                     <div className="mt-2">
                       <Input
                         value={extForm?.run_as ?? ''}
@@ -2101,7 +2168,6 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                     apiDelete(`/api/extensions/runs/${encodeURIComponent(extSelectedRunId)}/logs`)
                       .then(() => {
                         resetExtRunLogs()
-                        queryClient.invalidateQueries({ queryKey: ['ext-run-logs', extSelectedRunId] })
                       })
                       .catch((err) => {
                         toast.error(getErrorMessage(err, '清空日志失败'))
@@ -2173,15 +2239,14 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                                 <Loader2 className="h-2.5 w-2.5 animate-spin" />
                                 {run.progress ?? 0}%
                               </span>
-                            ) : (
-                              <span className={`text-[10px] font-medium ${
-                                run.state === 'success' ? 'text-[var(--color-text-success)]'
-                                  : run.state === 'failed' || run.state === 'killed' ? 'text-[var(--color-text-error)]'
-                                  : 'text-[var(--color-text-tertiary)]'
-                              }`}>
-                                {run.state}
-                              </span>
-                            )}
+                            ) : (() => {
+                              const meta = getTaskStatusMeta(run.state)
+                              return (
+                                <span className={`text-[10px] font-medium ${meta.textClass}`}>
+                                  {meta.label}
+                                </span>
+                              )
+                            })()}
                           </div>
                           <div className="text-[10px] text-[var(--color-text-tertiary)] mt-0.5 truncate" title={`${run.action_id ? run.action_id + ' · ' : ''}${run.started_at ? new Date(run.started_at).toLocaleString('zh-CN') : '-'}`}>
                             {run.action_id ? `${run.action_id} · ` : ''}
@@ -2203,21 +2268,19 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                 {/* 选中 run 的状态栏 */}
                 {extSelectedRun && (
                   <div className="flex items-center gap-2 px-4 py-2 border-b border-[var(--color-border-secondary)] bg-[var(--color-surface-primary)] shrink-0">
-                    <Badge
-                      variant={
-                        extSelectedRun.state === 'success' ? 'success'
-                          : extSelectedRun.state === 'failed' || extSelectedRun.state === 'killed' ? 'danger'
-                          : extSelectedRun.state === 'running' || extSelectedRun.state === 'pending' ? 'info'
-                          : 'secondary'
-                      }
-                    >
-                      {extSelectedRun.state === 'running' || extSelectedRun.state === 'pending' ? (
-                        <span className="flex items-center gap-1">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          {extSelectedRun.state} {extSelectedRun.progress ?? 0}%
-                        </span>
-                      ) : extSelectedRun.state}
-                    </Badge>
+                    {(() => {
+                      const meta = getTaskStatusMeta(extSelectedRun.state)
+                      return (
+                        <Badge variant={meta.variant}>
+                          {extSelectedRun.state === 'running' || extSelectedRun.state === 'pending' ? (
+                            <span className="flex items-center gap-1">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              {meta.label} {extSelectedRun.progress ?? 0}%
+                            </span>
+                          ) : meta.label}
+                        </Badge>
+                      )
+                    })()}
                     <span className="text-xs text-[var(--color-text-tertiary)] font-mono">
                       {extSelectedRun.action_id || 'default'}
                     </span>

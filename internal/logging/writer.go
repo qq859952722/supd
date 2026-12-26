@@ -23,8 +23,44 @@ type LogWriter struct {
 	noLoop        bool
 	stopCh        chan struct{}
 	flushDone     chan struct{}
+	flushReqCh    chan struct{}
+	hookMu        sync.RWMutex
+	onFlushed     func()
+	hasWaiters    func() bool
 	stopOnce      sync.Once
 	closeOnce     sync.Once
+}
+
+func (w *LogWriter) setFlushHooks(onFlushed func(), hasWaiters func() bool) {
+	w.hookMu.Lock()
+	w.onFlushed = onFlushed
+	w.hasWaiters = hasWaiters
+	w.hookMu.Unlock()
+}
+
+func (w *LogWriter) notifyFlushed() {
+	w.hookMu.RLock()
+	fn := w.onFlushed
+	w.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (w *LogWriter) requestFlushIfWaited() {
+	if w.flushReqCh == nil {
+		return
+	}
+	w.hookMu.RLock()
+	hw := w.hasWaiters
+	w.hookMu.RUnlock()
+	if hw == nil || !hw() {
+		return
+	}
+	select {
+	case w.flushReqCh <- struct{}{}:
+	default:
+	}
 }
 
 // stopFlushLoop 幂等停止后台 flushLoop goroutine（noLoop 模式为空操作）。
@@ -72,6 +108,7 @@ func newLogWriterWithInterval(path string, flushInterval time.Duration) (*LogWri
 	w.flushInterval = flushInterval
 	w.stopCh = make(chan struct{})
 	w.flushDone = make(chan struct{})
+	w.flushReqCh = make(chan struct{}, 1)
 	// G-01-001: 启动定期 Flush goroutine（默认每 5 秒）
 	go w.flushLoop()
 	return w, nil
@@ -112,6 +149,22 @@ func (w *LogWriter) flushLoop() {
 		case <-ticker.C:
 			if _, err := w.flushWithPending(); err != nil {
 				fmt.Fprintf(os.Stderr, "supd: log flush failed for %s: %v\n", w.path, err)
+			} else {
+				w.notifyFlushed()
+			}
+		case <-w.flushReqCh:
+			// 有长轮询等待者时 50ms 合并防抖刷盘（G-02-01）
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-w.stopCh:
+				timer.Stop()
+				return
+			}
+			if _, err := w.flushWithPending(); err != nil {
+				fmt.Fprintf(os.Stderr, "supd: log flush failed for %s: %v\n", w.path, err)
+			} else {
+				w.notifyFlushed()
 			}
 		case <-w.stopCh:
 			return
@@ -144,8 +197,10 @@ func (w *LogWriter) writeWithPending(line []byte) (int, []byte, error) {
 		return n, failed, err
 	}
 	buffered := w.buf.Buffered()
+	autoFlushed := false
 	if buffered == 0 {
 		w.pending = w.pending[:0]
+		autoFlushed = true
 	} else {
 		total := len(w.pending) + len(line)
 		if buffered >= total {
@@ -155,9 +210,15 @@ func (w *LogWriter) writeWithPending(line []byte) (int, []byte, error) {
 			copy(combined, w.pending)
 			copy(combined[len(w.pending):], line)
 			w.pending = append(w.pending[:0], combined[total-buffered:]...)
+			autoFlushed = true
 		}
 	}
 	w.mu.Unlock()
+	if autoFlushed {
+		w.notifyFlushed()
+	} else {
+		w.requestFlushIfWaited()
+	}
 	return n, nil, nil
 }
 
@@ -205,6 +266,7 @@ func (w *LogWriter) Close() error {
 		}
 		closeErr = w.file.Close()
 	})
+	w.notifyFlushed()
 	return closeErr
 }
 

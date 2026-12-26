@@ -62,7 +62,7 @@ export function validateSettingsBeforeSave(
 ): { level: 'warning' | 'error'; message: string } | null {
   if (formState.auth_mode === 'always_token' && !authTokenConfigured) {
     return {
-      level: 'warning',
+      level: 'error',
       message: '当前认证模式为 always_token 但尚未配置 Token，保存后将无法访问 API。请先在下方"Token 管理"生成 Token。',
     }
   }
@@ -170,10 +170,12 @@ export default function SettingsPage() {
     queryFn: () => apiGet<{ version: string; start_time: string; uptime_seconds: number; http_listen: string; auth_mode: string; work_dir: string }>('/api/system/status', undefined, true),
   })
 
-  if (data && !initialized) {
-    setFormState(data)
-    setInitialized(true)
-  }
+  useEffect(() => {
+    if (data && !initialized) {
+      setFormState(data)
+      setInitialized(true)
+    }
+  }, [data, initialized])
 
   const saveMutation = useMutation({
     mutationFn: (settings: Partial<SettingsData>) => apiPut('/api/settings', settings, true),
@@ -204,17 +206,24 @@ export default function SettingsPage() {
   // E-03-002 修复：保存按钮禁用状态（避免用户重复点击触发多次保存请求）
   const isSaving = saveMutation.isPending
 
-  // F-06-002 / F-06-01：保存前跨字段联动校验
+  // F-06-002 / F-06-01 / §9 #7：保存前跨字段联动校验（always_token 无 Token 时显示内联红字并滚向 #token）
+  const [inlineSaveError, setInlineSaveError] = useState<string | null>(null)
   const handleSave = () => {
     const validation = validateSettingsBeforeSave(formState, Boolean(data?.auth_token_configured))
     if (validation) {
       if (validation.level === 'warning') {
+        setInlineSaveError(null)
         toast.warning(validation.message)
       } else {
+        setInlineSaveError(validation.message)
         toast.error(validation.message)
+        if (formState.auth_mode === 'always_token' && !data?.auth_token_configured) {
+          scrollToSection('token')
+        }
       }
       return
     }
+    setInlineSaveError(null)
     saveMutation.mutate(formState)
   }
 
@@ -375,6 +384,11 @@ export default function SettingsPage() {
                 {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 {t.settings.save}
               </Button>
+              {inlineSaveError && (
+                <p className="text-xs font-medium text-[var(--color-text-error)]" role="alert">
+                  {inlineSaveError}
+                </p>
+              )}
             </CardContent>
           </Card>
         </div>
@@ -1039,7 +1053,7 @@ export default function SettingsPage() {
                   </div>
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">全局默认单服务配额 (MB，0 = 不限)</label>
+                  <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">全局默认单服务配额 (MB，含日志，0 = 不限)</label>
                   <Input
                     type="number"
                     min={0}
@@ -1167,6 +1181,7 @@ function RuntimeSettings() {
     onSuccess: () => {
       toast.success('运行时配置已保存')
       queryClient.invalidateQueries({ queryKey: ['settings-runtimes'] })
+      queryClient.invalidateQueries({ queryKey: ['runtimes'] })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '保存运行时配置失败')) },
   })
@@ -1183,6 +1198,7 @@ function RuntimeSettings() {
       setUploadFile(null)
       if (uploadFileInputRef.current) uploadFileInputRef.current.value = ''
       queryClient.invalidateQueries({ queryKey: ['settings-runtimes'] })
+      queryClient.invalidateQueries({ queryKey: ['runtimes'] })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '上传运行时失败')) },
   })
@@ -1193,6 +1209,7 @@ function RuntimeSettings() {
     onSuccess: () => {
       toast.success('运行时已删除')
       queryClient.invalidateQueries({ queryKey: ['settings-runtimes'] })
+      queryClient.invalidateQueries({ queryKey: ['runtimes'] })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '删除运行时失败')) },
   })

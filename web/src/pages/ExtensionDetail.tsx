@@ -5,7 +5,7 @@ import { useParams, useNavigate, useSearchParams } from 'react-router'
 import YAML from 'yaml'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
-import { apiGet, apiPut, apiDelete, apiFetchRaw } from '@/lib/api-client'
+import { apiGet, apiPut, apiPutFile, apiDelete, apiFetchRaw } from '@/lib/api-client'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -21,6 +21,10 @@ import { EnvParamsDrawer } from '@/components/EnvParamsDrawer'
 import { MonacoEditor } from '@/components/editor/MonacoEditor'
 import { t } from '@/lib/i18n'
 import { getErrorMessage } from '@/lib/error-utils'
+import { describeSaveFailure } from '@/lib/file-validation'
+import { validateIdentity, parseGroups, parseOptionalID } from '@/lib/identity-validation'
+import { getTaskStatusMeta } from '@/lib/task-status'
+import { isValidFiveFieldCron, previewCronSchedule } from '@/pages/Extensions'
 import {
   type EnvEntry,
   parseEnvYaml,
@@ -40,7 +44,8 @@ import {
   CheckCircle,
   XCircle,
   AlertTriangle,
-  AlertCircle,
+  Zap,
+  Clock,
   Ban,
   Loader2,
   Plus,
@@ -66,14 +71,15 @@ export interface TaskHistory {
 }
 
 const statusIcon: Record<string, React.ReactNode> = {
+  pending: <Clock className="h-4 w-4 text-[var(--color-text-tertiary)]" />,
   running: <Loader2 className="h-4 w-4 animate-spin text-[var(--color-brand-primary)]" />,
   success: <CheckCircle className="h-4 w-4 text-[var(--color-text-success)]" />,
   failed: <XCircle className="h-4 w-4 text-[var(--color-text-error)]" />,
   timeout: <AlertTriangle className="h-4 w-4 text-[var(--color-text-warning)]" />,
   // F-04-001: canceled = 用户主动取消，中性色（与 BottomDrawer/CronTasks 一致）
   canceled: <Ban className="h-4 w-4 text-[var(--color-text-tertiary)]" />,
-  // F-04-002: killed = 系统强杀，警告色与 failed 区分
-  killed: <AlertCircle className="h-4 w-4 text-[var(--color-accent-warning)]" />,
+  // F-04-002: killed = 系统强杀，Zap + 警告色与 failed 区分
+  killed: <Zap className="h-4 w-4 text-[var(--color-text-warning)]" />,
 }
 
 // REQ-2.9.5: Action 按钮样式映射（按 button_style 排序：primary→default→danger）
@@ -113,6 +119,13 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
     onSuccess: () => {
       toast.success('扩展状态已更新')
       queryClient.invalidateQueries({ queryKey: ['extension', name, service ?? ''] })
+      queryClient.invalidateQueries({ queryKey: ['extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
+      queryClient.invalidateQueries({ queryKey: ['cron-extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-for-cron'] })
+      if (service) {
+        queryClient.invalidateQueries({ queryKey: ['service-extensions', service] })
+      }
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '更新扩展状态失败')) },
   })
@@ -126,6 +139,13 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
       toast.success('扩展已删除')
       setShowDeleteDialog(false)
       queryClient.invalidateQueries({ queryKey: ['extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
+      queryClient.invalidateQueries({ queryKey: ['extension-runs'] })
+      queryClient.invalidateQueries({ queryKey: ['cron-extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-for-cron'] })
+      if (service) {
+        queryClient.invalidateQueries({ queryKey: ['service-extensions', service] })
+      }
       window.history.back()
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '删除扩展失败')) },
@@ -513,11 +533,9 @@ export function serializeExtConfig(form: ExtConfigForm, baseYaml?: string): stri
 
     if (form.identityMode === 'uid') {
       doc.delete('run_as')
-      const uid = parseInt(form.run_as_uid, 10)
-      setOrDel('run_as_uid', !isNaN(uid) && uid > 0 ? uid : undefined)
-      const gid = parseInt(form.run_as_gid, 10)
-      setOrDel('run_as_gid', !isNaN(gid) && gid > 0 ? gid : undefined)
-      const groups = form.run_as_groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
+      setOrDel('run_as_uid', parseOptionalID(form.run_as_uid, 1))
+      setOrDel('run_as_gid', parseOptionalID(form.run_as_gid, 0))
+      const groups = parseGroups(form.run_as_groups)
       setOrDel('run_as_groups', groups.length > 0 ? groups : undefined)
     } else {
       doc.delete('run_as_uid')
@@ -593,21 +611,28 @@ export function serializeExtConfig(form: ExtConfigForm, baseYaml?: string): stri
   }
 }
 
-function ConfigTab({
+export function ConfigTab({
   name,
   service,
   configPath,
   draftYaml,
   onDraftChange,
+  visualDraft,
+  onVisualDraftChange,
+  editMode,
+  onEditModeChange,
 }: {
   name: string
   service?: string
   configPath?: string
   draftYaml: string | null
-  onDraftChange: (v: string) => void
+  onDraftChange: (v: string | null) => void
+  visualDraft: ExtConfigForm | null
+  onVisualDraftChange: (v: ExtConfigForm | null) => void
+  editMode: 'visual' | 'yaml'
+  onEditModeChange: (m: 'visual' | 'yaml') => void
 }) {
   const queryClient = useQueryClient()
-  const [editMode, setEditMode] = useState<'visual' | 'yaml'>('visual')
 
   // REQ-I-006 / E-01-02: 读取 meta.yaml 并显式处理加载失败态
   const { data: fileContent, isLoading, isError, refetch } = useQuery({
@@ -625,8 +650,20 @@ function ConfigTab({
   const yamlContent = draftYaml ?? fileContent?.content ?? ''
   const setYamlContent = onDraftChange
 
-  // 解析 YAML 为表单状态
-  const form = useMemo(() => parseExtConfig(yamlContent), [yamlContent])
+  // 页面级提升的可视化草稿状态（由 ExtensionDetailPage 按 [name, serviceParam] 生命周期管理）：
+  // 1) 与 yamlContent 解耦，杜绝每次按键经 serializeExtConfig -> parseExtConfig 往返吞逗号/弹回 user；
+  // 2) 切换 Overview/Config/Env 标签导致 ConfigTab 卸载重挂时不丢失未保存修改（E-04-01）；
+  // 3) 切换不同扩展时由父组件一并重置，杜绝跨扩展旧草稿复活。
+  const parsedForm = useMemo(() => parseExtConfig(yamlContent), [yamlContent])
+  const form = visualDraft ?? parsedForm
+
+  const identityErrors = useMemo(() => validateIdentity({
+    identityMode: form.identityMode,
+    run_as: form.run_as,
+    run_as_uid: form.run_as_uid,
+    run_as_gid: form.run_as_gid,
+    run_as_groups: form.run_as_groups,
+  }), [form.identityMode, form.run_as, form.run_as_uid, form.run_as_gid, form.run_as_groups])
 
   // 运行时下拉选项（动态获取 + 兜底内置 + 当前值兜底）
   const runtimeOptions = useMemo(() => {
@@ -653,21 +690,53 @@ function ConfigTab({
     return opts
   }, [runtimesData, form.runtime])
 
-  // 更新表单字段（透传当前 yamlContent 保留注释与未建模键）
+  // 更新可视化表单草稿（不立即往返写回 YAML，保留用户输入中间态与待校验非法值）
   const updateForm = (patch: Partial<ExtConfigForm>) => {
-    const newForm = { ...form, ...patch }
-    setYamlContent(serializeExtConfig(newForm, yamlContent))
+    onVisualDraftChange({ ...form, ...patch })
+  }
+
+  // 模式切换时显式同步草稿；若可视化身份参数非法，阻止切到 YAML 防止静默丢弃非法字段
+  const handleSwitchMode = (mode: 'visual' | 'yaml') => {
+    if (mode === editMode) return
+    if (mode === 'yaml') {
+      if (visualDraft) {
+        const firstErr = Object.values(identityErrors)[0]
+        if (firstErr) {
+          toast.error(`请先修正身份参数再切换到 YAML 模式：${firstErr}`)
+          return
+        }
+        setYamlContent(serializeExtConfig(visualDraft, yamlContent))
+        onVisualDraftChange(null)
+      }
+    } else {
+      onVisualDraftChange(null)
+    }
+    onEditModeChange(mode)
   }
 
   // REQ-2.11.4: 统一通过 PUT /api/files 保存文件
   const saveMutation = useMutation({
-    mutationFn: (newContent: string) => apiPut('/api/files?path=' + encodeURIComponent(configPath!), { content: newContent }, true),
-    onSuccess: () => {
+    mutationFn: (newContent: string) => apiPutFile(configPath!, newContent, true),
+    onSuccess: (_data, savedContent) => {
+      // 先同步写入查询缓存再清空草稿，消除 invalidateQueries 重拉 RTT 期间回闪旧配置的闪烁
+      queryClient.setQueryData(['extension-config', name, configPath], {
+        path: configPath!,
+        content: savedContent,
+      })
+      onVisualDraftChange(null)
+      onDraftChange(null)
       toast.success('配置已保存')
       queryClient.invalidateQueries({ queryKey: ['extension', name, service ?? ''] })
       queryClient.invalidateQueries({ queryKey: ['extension-config', name, configPath] })
+      queryClient.invalidateQueries({ queryKey: ['extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
+      queryClient.invalidateQueries({ queryKey: ['cron-extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-for-cron'] })
+      if (service) {
+        queryClient.invalidateQueries({ queryKey: ['service-extensions', service] })
+      }
     },
-    onError: (err: unknown) => { toast.error(getErrorMessage(err, '保存配置失败')) },
+    onError: (err: unknown) => { toast.error(describeSaveFailure(err, '保存配置失败')) },
   })
 
   if (!configPath) {
@@ -713,7 +782,7 @@ function ConfigTab({
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1 rounded-md border border-[var(--color-border-secondary)] p-0.5">
           <button
-            onClick={() => setEditMode('visual')}
+            onClick={() => handleSwitchMode('visual')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors ${
               editMode === 'visual'
                 ? 'bg-[var(--color-surface-hover)] text-[var(--color-brand-primary)]'
@@ -723,7 +792,7 @@ function ConfigTab({
             <FormInput className="h-3.5 w-3.5" /> 可视化
           </button>
           <button
-            onClick={() => setEditMode('yaml')}
+            onClick={() => handleSwitchMode('yaml')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors ${
               editMode === 'yaml'
                 ? 'bg-[var(--color-surface-hover)] text-[var(--color-brand-primary)]'
@@ -736,7 +805,25 @@ function ConfigTab({
         <Button
           variant="primary"
           size="sm"
-          onClick={() => saveMutation.mutate(yamlContent)}
+          onClick={() => {
+            if (editMode === 'visual') {
+              const badCron = form.triggers_on_schedule.find((s) => !s.cron.trim() || !isValidFiveFieldCron(s.cron))
+              if (badCron) {
+                toast.error(`无效的 5 段 Cron 表达式：${badCron.cron || '（空）'}`)
+                return
+              }
+              const firstErr = Object.values(identityErrors)[0]
+              if (firstErr) {
+                toast.error(`身份参数无效：${firstErr}`)
+                return
+              }
+              const serialized = serializeExtConfig(form, yamlContent)
+              setYamlContent(serialized)
+              saveMutation.mutate(serialized)
+              return
+            }
+            saveMutation.mutate(yamlContent)
+          }}
           disabled={saveMutation.isPending}
         >
           {saveMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Save className="h-4 w-4 mr-1" />}
@@ -878,14 +965,23 @@ function ConfigTab({
                     <div>
                       <label className="text-xs text-[var(--color-text-tertiary)]">UID</label>
                       <Input type="number" value={form.run_as_uid} onChange={(e) => updateForm({ run_as_uid: e.target.value })} className="mt-1 h-8 text-sm font-mono" placeholder="1000" />
+                      {identityErrors.run_as_uid && (
+                        <p className="mt-1 text-xs text-[var(--color-text-error)]">{identityErrors.run_as_uid}</p>
+                      )}
                     </div>
                     <div>
                       <label className="text-xs text-[var(--color-text-tertiary)]">GID（留空=UID）</label>
                       <Input type="number" value={form.run_as_gid} onChange={(e) => updateForm({ run_as_gid: e.target.value })} className="mt-1 h-8 text-sm font-mono" placeholder="1000" />
+                      {identityErrors.run_as_gid && (
+                        <p className="mt-1 text-xs text-[var(--color-text-error)]">{identityErrors.run_as_gid}</p>
+                      )}
                     </div>
                     <div>
                       <label className="text-xs text-[var(--color-text-tertiary)]">补充组（逗号分隔）</label>
                       <Input value={form.run_as_groups} onChange={(e) => updateForm({ run_as_groups: e.target.value })} className="mt-1 h-8 text-sm font-mono" placeholder="27, 100" />
+                      {identityErrors.run_as_groups && (
+                        <p className="mt-1 text-xs text-[var(--color-text-error)]">{identityErrors.run_as_groups}</p>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1008,15 +1104,29 @@ function ConfigTab({
                       <Plus className="h-3 w-3" /> 添加
                     </Button>
                   </div>
-                  {form.triggers_on_schedule.map((s, idx) => (
-                    <div key={idx} className="flex gap-2 items-center mb-2">
-                      <Input value={s.cron} onChange={(e) => { const a = [...form.triggers_on_schedule]; a[idx] = { ...s, cron: e.target.value }; updateForm({ triggers_on_schedule: a }) }} placeholder="cron 表达式" className="h-7 text-xs font-mono flex-1" />
-                      <Input value={s.action} onChange={(e) => { const a = [...form.triggers_on_schedule]; a[idx] = { ...s, action: e.target.value }; updateForm({ triggers_on_schedule: a }) }} placeholder="action" className="h-7 text-xs font-mono w-32" />
-                      <Button variant="danger" size="sm" onClick={() => updateForm({ triggers_on_schedule: form.triggers_on_schedule.filter((_, i) => i !== idx) })}>
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
-                    </div>
-                  ))}
+                  {form.triggers_on_schedule.map((s, idx) => {
+                    const cronTrim = s.cron.trim()
+                    const cronValid = cronTrim !== '' && isValidFiveFieldCron(cronTrim)
+                    const cronPreview = cronValid ? previewCronSchedule(cronTrim) : null
+                    return (
+                      <div key={idx} className="mb-2 space-y-1">
+                        <div className="flex gap-2 items-center">
+                          <Input value={s.cron} onChange={(e) => { const a = [...form.triggers_on_schedule]; a[idx] = { ...s, cron: e.target.value }; updateForm({ triggers_on_schedule: a }) }} placeholder="cron 表达式（如 0 9 * * MON-FRI）" className="h-7 text-xs font-mono flex-1" />
+                          <Input value={s.action} onChange={(e) => { const a = [...form.triggers_on_schedule]; a[idx] = { ...s, action: e.target.value }; updateForm({ triggers_on_schedule: a }) }} placeholder="action" className="h-7 text-xs font-mono w-32" />
+                          <Button variant="danger" size="sm" onClick={() => updateForm({ triggers_on_schedule: form.triggers_on_schedule.filter((_, i) => i !== idx) })}>
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </div>
+                        {cronTrim === '' ? (
+                          <div className="text-[11px] text-[var(--color-text-error)]">请填写 5 段 Cron 表达式</div>
+                        ) : !cronValid ? (
+                          <div className="text-[11px] text-[var(--color-text-error)]">无效的 5 段 Cron 表达式（周字段为 0-6/SUN-SAT）</div>
+                        ) : cronPreview ? (
+                          <div className="text-[11px] text-[var(--color-text-tertiary)]">{cronPreview}（Asia/Shanghai）</div>
+                        ) : null}
+                      </div>
+                    )
+                  })}
                 </div>
 
                 {/* service_lifecycle */}
@@ -1142,12 +1252,12 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
   }
 
   const saveMutation = useMutation({
-    mutationFn: (newContent: string) => apiPut('/api/files?path=' + encodeURIComponent(effectivePath), { content: newContent }, true),
+    mutationFn: (newContent: string) => apiPutFile(effectivePath, newContent, true),
     onSuccess: () => {
       toast.success('环境变量已保存')
       queryClient.invalidateQueries({ queryKey: ['extension-env', name, effectivePath] })
     },
-    onError: (err: unknown) => { toast.error(getErrorMessage(err, '保存环境变量失败')) },
+    onError: (err: unknown) => { toast.error(describeSaveFailure(err, '保存环境变量失败')) },
   })
 
   // 切换模式时同步两个状态，避免跨模式数据丢失
@@ -1499,7 +1609,7 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
 // 运行历史 + 日志统一分栏视图（左：运行记录列表；右：日志内容）
 // 支持 refetchInterval 实时轮询运行中任务的日志进度
 function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
-  const queryClient = useQueryClient()
+  // 扩展日志视图使用 useExtensionRunLog 本地状态流，不依赖 React Query 缓存
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
 
   // 默认选中最新一条（useEffect 避免渲染中 setState）
@@ -1554,9 +1664,12 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
                     <span className="text-xs font-mono text-[var(--color-text-secondary)] truncate">
                       {task.run_id.slice(0, 8)}
                     </span>
-                    {taskRunning && (
-                      <Badge variant="info" className="text-[10px] px-1 py-0">运行中</Badge>
-                    )}
+                    {taskRunning && (() => {
+                      const meta = getTaskStatusMeta(task.state)
+                      return (
+                        <Badge variant={meta.variant} className="text-[10px] px-1 py-0">{meta.label}</Badge>
+                      )
+                    })()}
                   </div>
                   <div className="text-[10px] text-[var(--color-text-tertiary)] mb-0.5">
                     {task.started_at ? new Date(task.started_at).toLocaleString('zh-CN') : '-'}
@@ -1594,14 +1707,14 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
                 <span className="text-xs font-mono text-[var(--color-text-secondary)]">
                   {selectedRunId?.slice(0, 8)}
                 </span>
-                {selectedTask && (
-                  <Badge
-                    variant={selectedTask.state === 'success' ? 'success' : selectedTask.state === 'running' ? 'info' : (selectedTask.state === 'failed' || selectedTask.state === 'killed') ? 'danger' : 'warning'}
-                    className="text-[10px]"
-                  >
-                    {selectedTask.state}
-                  </Badge>
-                )}
+                {selectedTask && (() => {
+                  const meta = getTaskStatusMeta(selectedTask.state)
+                  return (
+                    <Badge variant={meta.variant} className="text-[10px]">
+                      {meta.label}
+                    </Badge>
+                  )
+                })()}
                 {isRunning && (
                   <span className="text-[10px] text-[var(--color-brand-primary)] flex items-center gap-1">
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -1621,7 +1734,6 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
                       apiDelete(`/api/extensions/runs/${encodeURIComponent(selectedRunId)}/logs`)
                         .then(() => {
                           resetRunLogs()
-                          queryClient.invalidateQueries({ queryKey: ['run-logs', selectedRunId] })
                         })
                         .catch((err) => {
                           toast.error(getErrorMessage(err, '清空日志失败'))
@@ -1678,10 +1790,14 @@ export default function ExtensionDetailPage() {
     }, { replace: true })
   }
   const navigate = useNavigate()
-  // E-04-01 修复：页面级保留 ConfigTab 草稿，切换标签不丢失未保存修改
+  // E-04-01 修复：页面级保留 ConfigTab 草稿（含 YAML、可视化草稿与编辑模式），切换标签不丢失未保存修改
   const [configDraft, setConfigDraft] = useState<string | null>(null)
+  const [configVisualDraft, setConfigVisualDraft] = useState<ExtConfigForm | null>(null)
+  const [configEditMode, setConfigEditMode] = useState<'visual' | 'yaml'>('visual')
   useEffect(() => {
     setConfigDraft(null)
+    setConfigVisualDraft(null)
+    setConfigEditMode('visual')
   }, [name, serviceParam])
 
   const { data: ext, isLoading: loadingExt, isError: errorExt } = useQuery({
@@ -1689,8 +1805,8 @@ export default function ExtensionDetailPage() {
     queryFn: () =>
       apiGet<Record<string, unknown>>(
         serviceParam
-          ? `/api/extensions/${name}?service=${encodeURIComponent(serviceParam)}`
-          : `/api/extensions/${name}`,
+          ? `/api/extensions/${encodeURIComponent(name ?? '')}?service=${encodeURIComponent(serviceParam)}`
+          : `/api/extensions/${encodeURIComponent(name ?? '')}`,
         undefined,
         true,
       ),
@@ -1791,6 +1907,10 @@ export default function ExtensionDetailPage() {
             configPath={ext?.config_path ? String(ext.config_path) : undefined}
             draftYaml={configDraft}
             onDraftChange={setConfigDraft}
+            visualDraft={configVisualDraft}
+            onVisualDraftChange={setConfigVisualDraft}
+            editMode={configEditMode}
+            onEditModeChange={setConfigEditMode}
           />
         </TabsContent>
 

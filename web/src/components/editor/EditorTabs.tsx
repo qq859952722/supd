@@ -7,9 +7,10 @@ import { useCallback, useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { X, FileText, History, RotateCcw, CheckSquare, Loader2 } from 'lucide-react'
 import { useEditorStore, type EditorTab } from '@/stores/editor'
-import { MonacoEditor } from './MonacoEditor'
+import { MonacoEditor, type EditorMarker } from './MonacoEditor'
 import { Button } from '@/components/ui/Button'
-import { apiGet, apiPut, apiPost } from '@/lib/api-client'
+import { ApiException, apiGet, apiPost, apiPutFile } from '@/lib/api-client'
+import { extractFileValidationErrors } from '@/lib/file-validation'
 import { toast } from '@/components/ui/Toast'
 import { t } from '@/lib/i18n'
 import { getErrorMessage } from '@/lib/error-utils'
@@ -21,14 +22,7 @@ interface FileVersion {
   size: number
 }
 
-// FileWriteResponse 对应后端 FileWriteResponse，保存后据此判断是否提示"配置正在重载"。
-interface FileWriteResponse {
-  saved: boolean
-  reload_state: 'queued' | 'skipped'
-  requires_restart: 'unknown' | 'yes' | 'no'
-  warnings: string[]
-  errors: Array<{ line?: number; column?: number; message: string }>
-}
+// FileWriteResponse 类型定义在 @/lib/api-client（PUT /api/files 契约单一真相源）
 
 interface TabContextMenuState {
   x: number
@@ -43,6 +37,7 @@ export function EditorTabs() {
   const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(null)
   const [loadingTabId, setLoadingTabId] = useState<string | null>(null)
   const [loadErrors, setLoadErrors] = useState<Record<string, string>>({})
+  const [validationMarkers, setValidationMarkers] = useState<Record<string, EditorMarker[]>>({})
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
   const isActiveTabLoaded = activeTab ? activeTab.loaded !== false : false
@@ -87,6 +82,20 @@ export function EditorTabs() {
     enabled: !!activeTab && showVersions,
   })
 
+  // 当标签被外部删除或重命名移除时，及时清理残留的 validationMarkers，防止重建同名文件复活旧报错
+  useEffect(() => {
+    const activeIds = new Set(tabs.map((t) => t.id))
+    setValidationMarkers((prev) => {
+      const keys = Object.keys(prev)
+      if (keys.every((k) => activeIds.has(k))) return prev
+      const next: Record<string, EditorMarker[]> = {}
+      for (const k of keys) {
+        if (activeIds.has(k) && prev[k]) next[k] = prev[k]
+      }
+      return next
+    })
+  }, [tabs])
+
   // E-04-003 修复：Ctrl+S 保存当前标签到后端 API
   const handleSave = useCallback(
     async (tabId: string, content: string) => {
@@ -101,10 +110,27 @@ export function EditorTabs() {
       updateTabContent(tabId, content)
       try {
         // silent=true 抑制全局 toast，由本地回调控制提示
-        const result = await apiPut<FileWriteResponse>('/api/files?path=' + encodeURIComponent(tab.path), { content }, true)
+        const result = await apiPutFile(tab.path, content, true)
         markTabSaved(tabId)
-        toast.success(result.reload_state === 'queued' ? `已保存，配置正在重新加载：${tab.name}` : `已保存：${tab.name}`)
+        const lineErrs: EditorMarker[] = (result.errors ?? [])
+          .filter((e) => e.line && e.line > 0)
+          .map((e) => ({ line: e.line!, column: e.column, message: e.message }))
+        setValidationMarkers((prev) => ({ ...prev, [tabId]: lineErrs }))
+        if (result.warnings && result.warnings.length > 0) {
+          toast.warning(`已保存（含告警）：${result.warnings.join('；')}`, { duration: 6000 })
+        } else {
+          toast.success(result.reload_state === 'queued' ? `已保存，配置正在重新加载：${tab.name}` : `已保存：${tab.name}`)
+        }
       } catch (err: unknown) {
+        // 422 校验失败：ApiException.details.errors 由 api-client 归一化，此处写入行内 marker
+        // 并给出含行号的具体提示（避免"保存失败"这种无信息的通用文案）。
+        const issues = extractFileValidationErrors(err)
+        if (issues.length > 0 || (err instanceof ApiException && err.code === 'FILE_VALIDATION_FAILED')) {
+          const lineErrs: EditorMarker[] = issues
+            .filter((e) => e.line && e.line > 0)
+            .map((e) => ({ line: e.line!, column: e.column, message: e.message }))
+          setValidationMarkers((prev) => ({ ...prev, [tabId]: lineErrs }))
+        }
         toast.error(getErrorMessage(err, `保存失败：${tab.name}`), { duration: 6000 })
       }
     },
@@ -135,6 +161,7 @@ export function EditorTabs() {
           if (tab) {
             updateTabContent(tab.id, res.content)
             markTabSaved(tab.id)
+            setValidationMarkers((prev) => ({ ...prev, [tab.id]: [] }))
           }
         })
         .catch((err: unknown) => {
@@ -153,12 +180,28 @@ export function EditorTabs() {
         { content },
         true,
       ),
-    onSuccess: (data) => {
+    onSuccess: (data, variables) => {
+      const tab = useEditorStore.getState().tabs.find((item) => item.path === variables.path)
       if (data.valid) {
+        if (tab) {
+          setValidationMarkers((prev) => ({ ...prev, [tab.id]: [] }))
+        }
         toast.success('配置语法校验通过')
       } else {
+        const lineErrs: EditorMarker[] = []
+        const globalErrs: string[] = []
+        for (const e of data.errors ?? []) {
+          if (e.line && e.line > 0) {
+            lineErrs.push({ line: e.line, column: e.column, message: e.message })
+          } else {
+            globalErrs.push(e.message)
+          }
+        }
+        if (tab) {
+          setValidationMarkers((prev) => ({ ...prev, [tab.id]: lineErrs }))
+        }
         const errDetails = data.errors?.map((e) => (e.line ? `第 ${e.line} 行: ${e.message}` : e.message)).join('；')
-        toast.error(`语法校验未通过：${errDetails || '格式错误'}`, { duration: 6000 })
+        toast.error(`语法校验未通过：${errDetails || globalErrs.join('；') || '格式错误'}`, { duration: 6000 })
       }
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '语法校验失败')) },
@@ -167,17 +210,26 @@ export function EditorTabs() {
   // E-03-002: 关闭 dirty 标签时弹出确认提示（非阻塞 toast 浮窗，不用全屏 modal）
   const handleCloseTab = useCallback(
     (tab: EditorTab) => {
+      const cleanupAndClose = () => {
+        setValidationMarkers((prev) => {
+          if (!(tab.id in prev)) return prev
+          const next = { ...prev }
+          delete next[tab.id]
+          return next
+        })
+        closeTab(tab.id)
+      }
       if (tab.isDirty) {
         toast.warning(`"${tab.name}" 有未保存的修改`, {
           action: {
             label: '仍要关闭',
-            onClick: () => closeTab(tab.id),
+            onClick: cleanupAndClose,
           },
           duration: 6000,
         })
         return
       }
-      closeTab(tab.id)
+      cleanupAndClose()
     },
     [closeTab],
   )
@@ -218,27 +270,36 @@ export function EditorTabs() {
           dirtyTabs = tabs.slice(idx + 1).filter((t) => t.isDirty)
           break
       }
+      const performBatchClose = () => {
+        const idx = tabs.findIndex((t) => t.id === tab.id)
+        const closingIds =
+          action === 'closeOthers'
+            ? tabs.filter((t) => t.id !== tab.id).map((t) => t.id)
+            : action === 'closeAll'
+              ? tabs.map((t) => t.id)
+              : tabs.slice(idx + 1).map((t) => t.id)
+        setValidationMarkers((prev) => {
+          const next = { ...prev }
+          for (const id of closingIds) delete next[id]
+          return next
+        })
+        switch (action) {
+          case 'closeOthers': closeOtherTabs(tab.id); break
+          case 'closeAll': closeAllTabs(); break
+          case 'closeRight': closeTabsToRight(tab.id); break
+        }
+      }
       if (dirtyTabs.length > 0) {
         toast.warning(`${dirtyTabs.length} 个标签有未保存的修改`, {
           action: {
             label: '仍要关闭',
-            onClick: () => {
-              switch (action) {
-                case 'closeOthers': closeOtherTabs(tab.id); break
-                case 'closeAll': closeAllTabs(); break
-                case 'closeRight': closeTabsToRight(tab.id); break
-              }
-            },
+            onClick: performBatchClose,
           },
           duration: 6000,
         })
         return
       }
-      switch (action) {
-        case 'closeOthers': closeOtherTabs(tab.id); break
-        case 'closeAll': closeAllTabs(); break
-        case 'closeRight': closeTabsToRight(tab.id); break
-      }
+      performBatchClose()
     },
     [tabs, closeOtherTabs, closeAllTabs, closeTabsToRight, handleCloseTab],
   )
@@ -376,9 +437,15 @@ export function EditorTabs() {
           ) : (
             <MonacoEditor
               value={activeTab.content}
-              onChange={(value) => updateTabContent(activeTab.id, value)}
+              onChange={(value) => {
+                updateTabContent(activeTab.id, value)
+                if (validationMarkers[activeTab.id]?.length) {
+                  setValidationMarkers((prev) => ({ ...prev, [activeTab.id]: [] }))
+                }
+              }}
               onSave={(value) => handleSave(activeTab.id, value)}
               filename={activeTab.path}
+              markers={validationMarkers[activeTab.id]}
             />
           )}
         </div>

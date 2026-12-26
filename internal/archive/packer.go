@@ -433,7 +433,7 @@ func ListEntries(r io.Reader) ([]string, error) {
 	defer gr.Close()
 
 	tr := tar.NewReader(gr)
-	var entries []string
+	entries := make([]string, 0)
 
 	const maxArchiveEntries = 10000
 	for {

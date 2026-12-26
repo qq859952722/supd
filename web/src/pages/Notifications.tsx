@@ -337,11 +337,11 @@ export default function NotificationsPage() {
                       <KindIcon kind={item.kind} />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
-                          <span className="truncate text-sm font-medium text-[var(--color-text-primary)]">{item.source_name}</span>
+                          <span className="truncate text-sm font-medium text-[var(--color-text-primary)]" title={item.source_name}>{item.source_name}</span>
                           <Badge variant="secondary">{kindLabel(item.kind)}</Badge>
                           {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--color-accent-danger)]" title={t.notifications.unreadDot} />}
                         </div>
-                        <div className="mt-0.5 truncate text-xs text-[var(--color-text-secondary)]">
+                        <div className="mt-0.5 truncate text-xs text-[var(--color-text-secondary)]" title={item.last_content || t.notifications.noDetail}>
                           {item.last_content || t.notifications.noDetail}
                         </div>
                       </div>

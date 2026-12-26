@@ -55,7 +55,7 @@ func openWithList(baseDir string, list []string) (*Store, error) {
 	}
 
 	dbPath := filepath.Join(dataDir, "supd.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=wal_autocheckpoint(1000)", dbPath)
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

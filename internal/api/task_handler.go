@@ -150,16 +150,33 @@ func (s *Server) handleGetRunLogs(w http.ResponseWriter, r *http.Request) {
 		defer s.longPollLimiter.Release(clientKey)
 
 		const longPollTimeout = 30 * time.Second // spec L1690
-		const pollInterval = 200 * time.Millisecond
+		const fallbackInterval = 200 * time.Millisecond
 		deadline := time.Now().Add(longPollTimeout)
 		for time.Now().Before(deadline) {
-			// 客户端断开时立即退出，避免 goroutine 泄漏
+			var notifyCh <-chan struct{}
+			var cancelSub func()
+			if s.runLogHub != nil {
+				notifyCh, cancelSub = s.runLogHub.SubscribeRun(runID)
+			}
+			waitDur := time.Until(deadline)
+			if waitDur > fallbackInterval {
+				waitDur = fallbackInterval
+			}
+			timer := time.NewTimer(waitDur)
 			select {
 			case <-r.Context().Done():
+				timer.Stop()
+				if cancelSub != nil {
+					cancelSub()
+				}
 				return
-			default:
+			case <-notifyCh:
+				timer.Stop()
+			case <-timer.C:
 			}
-			time.Sleep(pollInterval)
+			if cancelSub != nil {
+				cancelSub()
+			}
 			lines, newPos, err = s.taskProvider.GetRunLogs(runID, sincePos)
 			if err != nil {
 				respondError(w, errors.ErrInternal, err.Error())
@@ -181,10 +198,15 @@ func (s *Server) handleGetRunLogs(w http.ResponseWriter, r *http.Request) {
 	// 前端依赖 has_more 决定是否继续轮询（TanStack Query refetchInterval）
 	// F-02-005: pending 也属于活跃态，前端应继续轮询直至进入终态
 	hasMore := isActive
+	var truncated bool
+	if tp, ok := s.taskProvider.(interface{ IsRunLogTruncated(string) bool }); ok {
+		truncated = tp.IsRunLogTruncated(runID)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"lines":     lines,
 		"next_pos":  newPos,
 		"has_more":  hasMore,
+		"truncated": truncated,
 	})
 }
 

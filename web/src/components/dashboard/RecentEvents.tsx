@@ -112,7 +112,7 @@ export function RecentEvents() {
                         [{service}]
                       </span>
                     )}
-                    <span className="text-sm text-[var(--color-text-secondary)] truncate">
+                    <span className="inline-block max-w-full text-sm text-[var(--color-text-secondary)] truncate" title={message}>
                       {message}
                     </span>
                   </div>

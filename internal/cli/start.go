@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/spf13/cobra"
 )
@@ -48,7 +49,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 func startService(client *APIClient, name string) error {
 	var result map[string]any
-	if err := client.PostJSON("/api/services/"+name+"/start", nil, &result); err != nil {
+	if err := client.PostJSON("/api/services/"+url.PathEscape(name)+"/start", nil, &result); err != nil {
 		return fmt.Errorf("启动服务 %s 失败: %w", name, err)
 	}
 	infof("服务 %s 已启动", name)

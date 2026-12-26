@@ -418,6 +418,7 @@ func (p *CoreExtensionProvider) SaveExtensionEnv(name string, envData *config.En
 	return atomicWriteFile(envPath, data, 0644)
 }
 
+// RunExtension 校验扩展启用状态、作用域与并发策略后触发执行（支持 dry_run 与附加 env 注入）。
 func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, actionID string, service string, dryRun bool, env map[string]string) (*extension.RunResult, error) {
 	if p.Executor == nil {
 		return nil, fmt.Errorf("extension executor not configured")

@@ -254,93 +254,6 @@ func TestDependencyGraph_ReverseOrder(t *testing.T) {
 	}
 }
 
-// OnDependencyReady回调
-func TestDependencyGraph_OnDependencyReady(t *testing.T) {
-	g := NewDependencyGraph()
-	// A depends on B and C
-	// D depends on C
-	g.AddService("A", []string{"B", "C"})
-	g.AddService("D", []string{"C"})
-	g.AddService("B", nil)
-	g.AddService("C", nil)
-
-	ready := map[string]bool{
-		"B": true,
-		"C": false,
-	}
-
-	// B becomes ready, but A still needs C
-	result := g.OnDependencyReady("B", func(name string) bool {
-		return ready[name]
-	})
-	if len(result) != 0 {
-		t.Errorf("no service should be ready to start, got %v", result)
-	}
-
-	// C becomes ready, now A and D should both be ready
-	ready["C"] = true
-	result = g.OnDependencyReady("C", func(name string) bool {
-		return ready[name]
-	})
-	sorted := sortStrings(result)
-	if len(sorted) != 2 || sorted[0] != "A" || sorted[1] != "D" {
-		t.Errorf("A and D should be ready to start, got %v", sorted)
-	}
-}
-
-// OnDependencyReady: 服务没有依赖时不被触发
-func TestDependencyGraph_OnDependencyReady_NoDeps(t *testing.T) {
-	g := NewDependencyGraph()
-	g.AddService("A", nil)
-	g.AddService("B", []string{"A"})
-
-	result := g.OnDependencyReady("A", func(name string) bool {
-		return true
-	})
-	// B depends on A and A is ready, so B should be returned
-	if len(result) != 1 || result[0] != "B" {
-		t.Errorf("B should be ready to start, got %v", result)
-	}
-}
-
-// OnDependencyReady: 依赖未全部就绪
-func TestDependencyGraph_OnDependencyReady_PartialDeps(t *testing.T) {
-	g := NewDependencyGraph()
-	// A depends on B, C, D
-	g.AddService("A", []string{"B", "C", "D"})
-	g.AddService("B", nil)
-	g.AddService("C", nil)
-	g.AddService("D", nil)
-
-	ready := map[string]bool{"B": true, "C": false, "D": false}
-
-	// B becomes ready, A still needs C and D
-	result := g.OnDependencyReady("B", func(name string) bool {
-		return ready[name]
-	})
-	if len(result) != 0 {
-		t.Errorf("A should not be ready (still needs C and D), got %v", result)
-	}
-
-	// D becomes ready, A still needs C
-	ready["D"] = true
-	result = g.OnDependencyReady("D", func(name string) bool {
-		return ready[name]
-	})
-	if len(result) != 0 {
-		t.Errorf("A should not be ready (still needs C), got %v", result)
-	}
-
-	// C becomes ready, now all deps ready
-	ready["C"] = true
-	result = g.OnDependencyReady("C", func(name string) bool {
-		return ready[name]
-	})
-	if len(result) != 1 || result[0] != "A" {
-		t.Errorf("A should be ready to start, got %v", result)
-	}
-}
-
 // MissingDependencies
 func TestDependencyGraph_MissingDependencies(t *testing.T) {
 	g := NewDependencyGraph()
@@ -538,21 +451,6 @@ func TestDependencyGraph_EmptyDeps(t *testing.T) {
 	}
 }
 
-// OnDependencyReady: readyService本身不在图中
-func TestDependencyGraph_OnDependencyReady_UnknownService(t *testing.T) {
-	g := NewDependencyGraph()
-	g.AddService("A", []string{"B"})
-	g.AddService("B", nil)
-
-	// Unknown X becomes ready
-	result := g.OnDependencyReady("X", func(name string) bool {
-		return name == "B" || name == "X"
-	})
-	if len(result) != 0 {
-		t.Errorf("no service should be triggered by unknown X, got %v", result)
-	}
-}
-
 // 循环中有自引用
 func TestDependencyGraph_CycleWithSelfReference(t *testing.T) {
 	g := NewDependencyGraph()
@@ -567,33 +465,6 @@ func TestDependencyGraph_CycleWithSelfReference(t *testing.T) {
 	cycle := g.DetectCycle()
 	if len(cycle) == 0 {
 		t.Error("should detect cycle")
-	}
-}
-
-// OnDependencyReady: 多层依赖逐级传播
-func TestDependencyGraph_OnDependencyReady_Chained(t *testing.T) {
-	g := NewDependencyGraph()
-	// A depends on B, B depends on C
-	g.AddService("A", []string{"B"})
-	g.AddService("B", []string{"C"})
-	g.AddService("C", nil)
-
-	// C becomes ready → B can start
-	ready := map[string]bool{"C": true, "B": false}
-	result := g.OnDependencyReady("C", func(name string) bool {
-		return ready[name]
-	})
-	if len(result) != 1 || result[0] != "B" {
-		t.Errorf("B should be ready after C, got %v", result)
-	}
-
-	// B becomes ready → A can start
-	ready["B"] = true
-	result = g.OnDependencyReady("B", func(name string) bool {
-		return ready[name]
-	})
-	if len(result) != 1 || result[0] != "A" {
-		t.Errorf("A should be ready after B, got %v", result)
 	}
 }
 

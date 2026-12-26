@@ -154,7 +154,7 @@ export function Services() {
   const createServiceMutation = useMutation({
     mutationFn: (config: ServiceConfig) => {
       // E-09-002/F-01-001 修复：传递 ServiceForm 收集的完整配置
-      return apiPost('/api/services', {
+      return apiPost<{ warnings?: string[] }>('/api/services', {
         name: config.name,
         command: config.command,
         version: config.version || undefined,
@@ -183,8 +183,11 @@ export function Services() {
         signals: config.signals,
       }, true)
     },
-    onSuccess: () => {
+    onSuccess: (res: { warnings?: string[] } | undefined) => {
       toast.success('服务创建成功，重新扫描配置后生效')
+      if (res?.warnings && res.warnings.length > 0) {
+        toast.warning(res.warnings.join('；'), { duration: 8000 })
+      }
       queryClient.invalidateQueries({ queryKey: ['services-list'] })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '服务创建失败')) },
@@ -485,7 +488,7 @@ export function Services() {
 
               {/* 文件列表摘要 */}
               <div className="text-xs text-[var(--color-text-tertiary)]">
-                共 {importPreview.entries.length} 个文件，文件名：{importFile.name}
+                共 {(importPreview.entries ?? []).length} 个文件，文件名：{importFile.name}
               </div>
             </div>
             <DialogFooter>

@@ -48,10 +48,17 @@ func NewCatchAllLoggerWithRotation(path string, maxSizeMB, maxFiles int) (*Catch
 // REQ-F-010: supd 自身日志写入文件同时写 stderr（systemd journal 可见）
 // REQ-C-003: 文件写互斥
 func (c *CatchAllLogger) Write(line []byte) (int, error) {
+	// 如果写失败，先写 stderr 并返回 len(line), nil 避免 io.Writer 短写违约
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	if c.writer == nil {
+		c.mu.Unlock()
+		if _, err := c.stderr.Write(line); err != nil {
+			stderrWarn("stderr write failed after close (ignored)", err)
+		}
+		return len(line), nil
+	}
 	n, err := c.writer.Write(line)
+	c.mu.Unlock()
 	if err != nil {
 		return n, err
 	}
@@ -62,27 +69,62 @@ func (c *CatchAllLogger) Write(line []byte) (int, error) {
 		stderrWarn("stderr write failed (ignored)", err)
 	}
 
+	if n < len(line) {
+		return len(line), nil
+	}
 	return n, nil
 }
 
 // Close 关闭日志文件
 func (c *CatchAllLogger) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.writer.Close()
+	w := c.writer
+	c.writer = nil
+	c.mu.Unlock()
+	if w == nil {
+		return nil
+	}
+	return w.Close()
+}
+
+// CloseSupdLogger 在优雅关机最末尾关闭全局 supdLogger 并排空最后 64KB 缓冲（A-07-EX-01）。
+func CloseSupdLogger() error {
+	supdLoggerMu.Lock()
+	logger := supdLogger
+	supdLogger = nil
+	supdLoggerMu.Unlock()
+	if logger == nil {
+		return nil
+	}
+	return logger.Close()
 }
 
 // SetRotation 并发安全更新日志文件轮转参数（K-04-1 热重载立即生效）。
 func (c *CatchAllLogger) SetRotation(maxSizeMB, maxFiles int) {
-	if c == nil || c.writer == nil {
+	if c == nil {
 		return
 	}
-	c.writer.SetRotation(maxSizeMB, maxFiles)
+	c.mu.Lock()
+	w := c.writer
+	c.mu.Unlock()
+	if w == nil {
+		return
+	}
+	w.SetRotation(maxSizeMB, maxFiles)
 }
 
 // Path 返回日志文件路径
 func (c *CatchAllLogger) Path() string {
-	return c.writer.Path()
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	w := c.writer
+	c.mu.Unlock()
+	if w == nil {
+		return ""
+	}
+	return w.Path()
 }
 
 // supdLogger 全局 supd 自身日志器与动态日志级别变量（K-04-1 热重载立即生效）

@@ -60,10 +60,10 @@ func TestFileTree(t *testing.T) {
 		t.Fatalf("GET /api/files/tree?path=services/test/conf.d: expected 200, got %d (body: %s)", resp.Code, resp.Body.String())
 	}
 
-	// 无效路径（含 ..）→ 403
+	// 无效路径（含 ..）→ 400（C-02-01）
 	resp = doAPICall(t, server, http.MethodGet, "/api/files/tree?path=..%2F..%2Fetc", nil)
-	if resp.Code != http.StatusForbidden {
-		t.Errorf("GET /api/files/tree?path=..: expected 403, got %d (body: %s)", resp.Code, resp.Body.String())
+	if resp.Code != http.StatusBadRequest {
+		t.Errorf("GET /api/files/tree?path=..: expected 400, got %d (body: %s)", resp.Code, resp.Body.String())
 	}
 }
 

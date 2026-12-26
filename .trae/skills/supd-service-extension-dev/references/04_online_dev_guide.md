@@ -28,7 +28,7 @@
 | `supd run --log-level debug` | 以 debug 日志级别启动 |
 | `supd run --no-pid1` | 禁用 PID 1 子进程回收（**Docker 容器内禁用**，仅用于调试） |
 | `supd run --workdir <path>` | 指定工作目录 |
-| `supd validate [path] [-o json]` | 校验 `config.yaml` 以及工作区下的服务、扩展、虚拟系统（`systems/`）与挂载冲突/单文件 `rw` 警告 |
+| `supd validate [path] [-o json]` | 校验 `config.yaml` 以及工作区下的服务、扩展（支持 `meta.yaml`/`meta.yml` 与软链扩展目录，校验 `name` 与目录名一致）、虚拟系统（`systems/`，拒绝危险 `rootfs` 软链逃逸）与挂载冲突/单文件 `rw` 警告 |
 | `supd sys list/import/clone/rm/shell` | 管理虚拟系统 RootFS：列举、导入 tar 归档（支持 `--description`）、克隆、删除（`-f`）或进入交互维护 Shell |
 | `supd orphans [list\|kill <pid>\|clean]` | 容器孤儿进程治理：查看环境与孤儿进程树（`--refresh`）、终止指定进程树（`-f`）、批量清理（`--all` / `-f`） |
 | `supd token generate/show/verify` | Token 管理；`token show` 默认掩码，`--reveal` 显示明文 |
@@ -250,11 +250,11 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 |---|---|---|
 | GET | `/api/files/tree?path=<rel>` | 浏览目录树 |
 | GET | `/api/files?path=<rel>` | 读取文件内容 |
-| PUT | `/api/files` | 写入文件（body: `{path, content}`，自动保留 50 版本历史） |
+| PUT | `/api/files?path=<rel>` | 写入文件（query: `path=<rel>`，body: `{content}`，自动保留 50 版本历史；受管 YAML 执行实体存在性、状态守卫与严格 schema 校验） |
 | POST | `/api/files` | 创建文件 |
-| DELETE | `/api/files?path=<rel>` | 删除文件 |
-| POST | `/api/files/move` | 移动/重命名文件 |
-| POST | `/api/files/upload?path=<rel>` | 上传文件/二进制（multipart） |
+| DELETE | `/api/files?path=<rel>` | 删除文件（允许删除 `services/` 下普通文件，受管服务目录须走服务生命周期门禁） |
+| POST | `/api/files/move` | 移动/重命名文件（覆盖受管配置时执行严格校验并限制最大读取 10MB） |
+| POST | `/api/files/upload?path=<rel>` | 上传文件/二进制（multipart，受管配置校验限制最大 10MB） |
 | GET | `/api/files/history?path=<rel>` | 文件历史版本列表 |
 | POST | `/api/files/rollback` | 回滚文件到指定历史版本 |
 | POST | `/api/files/validate` | 校验 YAML 语法 |
@@ -289,6 +289,15 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 | GET | `/api/services/{name}/deaths` | 服务死亡记录 |
 | GET | `/api/services/{name}/export?profile=<name>` | 导出服务包（可选 profile） |
 | GET | `/api/services/{name}/export-profiles` | 列出可用 profile |
+
+> **v0.3.7 契约同步**：
+> - `POST /api/services` 在依赖缺失或 `runtime` 不可解析时返回 `201 Created` 并附可选 `warnings: string[]`（不再静默忽略或返回 200）。
+> - `PUT /api/services/{name}` 按顶层字段存在性执行 YAML AST 合并（省略字段保留原值与注释，传入嵌套块整块替换，并执行省略守卫的互斥字段清理）；如需全文覆盖原始 YAML 请使用 `PUT /api/files?path=services/<name>/service.yaml`。
+> - `DELETE /api/services/{name}` 持服务生命周期锁检查无运行中/排队扩展（忽略历史终态记录）后删除目录并保留 `data/`。
+> - 虚拟系统 `rootfs` 软链禁止解析到 `/`、`/etc`（精确匹配）或 `/proc`、`/sys`、`/dev` 及其子树（导入在 `os.Rename` 前校验，克隆同样校验）。
+> - 服务列表与详情响应均包含 `pending_changes` 字段，供 WebUI 展示“待重启生效”提示。
+> - `GET /api/settings` 与 `POST /api/reload` 响应包含只读 `pending_restart_fields: string[]`（需重启生效的 supd 自身配置项）。
+> - `GET /api/extensions/runs/{run_id}/logs` 响应包含只读 `truncated: bool`（标识 10MB 日志截断）。
 
 ### 4.4 服务级扩展 API（`/api/services/{name}/extensions`）
 
@@ -393,8 +402,8 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 |---|---|---|
 | GET | `/api/system/orphans` | 获取容器环境探测、自适应巡检状态、孤儿进程树列表、`Deleted-but-Open` 泄露与审计日志（支持 `?refresh=true`） |
 | POST | `/api/system/orphans/kill` | 终止指定孤儿进程树（`targets`）或按范围清理（`scope: "residual" \| "all"`，可选 `force: true`） |
-| POST | `/api/system/orphans/ignore` | 添加临时忽略（`pid` + `start_time_ticks`）或持久化命令白名单（`command`） |
-| DELETE | `/api/system/orphans/ignore` | 移除临时忽略或持久化白名单规则 |
+| POST | `/api/system/orphans/ignore` | 添加临时忽略（`pid` + `start_time_ticks`）或持久化命令白名单（`command`）；豁免优先级统一为 `temp > command_whitelist > service_policy` |
+| DELETE | `/api/system/orphans/ignore` | 移除临时忽略或持久化白名单规则（并按 `temp > command_whitelist > service_policy` 重算剩余豁免） |
 | GET | `/api/system/storage` | 获取分区零 I/O 水位与各服务目录物理块占用、Top 3 子目录、配额状态 |
 | POST | `/api/system/storage/refresh` | 立即刷新指定服务或全部服务的目录空间快照 |
 

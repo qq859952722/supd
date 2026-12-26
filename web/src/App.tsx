@@ -18,7 +18,8 @@ import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { TaskToastProvider } from '@/components/ui/TaskToast'
 import { toast } from '@/components/ui/Toast'
-import { apiGet, apiPost } from '@/lib/api-client'
+import { apiGet, apiPost, apiFetchRaw } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import {
   LayoutDashboard,
   Server,
@@ -84,6 +85,88 @@ function ThemeToggle() {
     >
       {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
     </button>
+  )
+}
+
+// E-EX-04 / §9 #8: 状态感知用户菜单 Popover（认证模式 + 设置入口 + 条件登出）
+function UserMenu() {
+  const navigate = useNavigate()
+  const [open, setOpen] = useState(false)
+  const { token, logout, setShowLoginDialog } = useAuthStore()
+  const { data: settings, isError: settingsError } = useQuery({
+    queryKey: QUERY_KEYS.SETTINGS,
+    queryFn: () => apiGet<{ auth_mode?: string; auth_token_configured?: boolean }>('/api/settings', undefined, true),
+    enabled: open,
+    retry: false,
+  })
+  const authModeLabel =
+    settings?.auth_mode === 'always_token'
+      ? '始终需要 Token'
+      : settings?.auth_mode === 'local_skip'
+        ? '本地网络免认证'
+        : settings?.auth_mode === 'none'
+          ? '无认证'
+          : token
+            ? '已使用 Token 登录'
+            : '当前会话'
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open])
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        aria-label="用户菜单"
+        title="认证状态与设置"
+        onClick={() => setOpen((v) => !v)}
+        className="rounded-md p-2 text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)] transition-colors"
+      >
+        <User className="h-4 w-4" />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1.5 w-56 rounded-md border border-[var(--color-border-primary)] bg-[var(--color-surface-elevated)] p-2 shadow-lg">
+            <div className="px-2 py-1.5 text-xs text-[var(--color-text-tertiary)]">
+              认证模式：<span className="font-medium text-[var(--color-text-primary)]">{authModeLabel}</span>
+            </div>
+            <div className="my-1 border-t border-[var(--color-border-secondary)]" />
+            <button
+              type="button"
+              onClick={() => { setOpen(false); navigate('/settings') }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              前往设置
+            </button>
+            {token ? (
+              <button
+                type="button"
+                onClick={() => { setOpen(false); logout() }}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-[var(--color-text-error)] hover:bg-[var(--color-surface-error)]"
+              >
+                <User className="h-3.5 w-3.5" />
+                退出登录
+              </button>
+            ) : settings?.auth_mode === 'always_token' || settingsError ? (
+              <button
+                type="button"
+                onClick={() => { setOpen(false); setShowLoginDialog(true) }}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-[var(--color-brand-primary)] hover:bg-[var(--color-surface-hover)]"
+              >
+                <User className="h-3.5 w-3.5" />
+                输入 Token 登录
+              </button>
+            ) : null}
+          </div>
+        </>
+      )}
+    </div>
   )
 }
 
@@ -187,10 +270,20 @@ function AppLayout() {
     },
   })
 
-  // P-03-01: 全局网络状态检测 — 定期 ping /api/health，断开时在顶部显示 banner
+  // P-03-01 / E-EX-05: 全局网络状态检测 — 5s 超时防挂起
   const { isError: isNetworkDown } = useQuery({
     queryKey: ['network-health'],
-    queryFn: () => apiGet<{ status: string }>('/api/health', undefined, true),
+    queryFn: async () => {
+      const ctrl = new AbortController()
+      const timer = window.setTimeout(() => ctrl.abort(), 5_000)
+      try {
+        const res = await apiFetchRaw('/api/health', { signal: ctrl.signal })
+        if (!res.ok) throw new Error(`health check failed: ${res.status}`)
+        return (await res.json()) as { status: string }
+      } finally {
+        window.clearTimeout(timer)
+      }
+    },
     refetchInterval: 10_000,
     retry: 1,
   })
@@ -376,9 +469,7 @@ function AppLayout() {
           <ThemeToggle />
 
           {/* 用户菜单 */}
-          <button className="rounded-md p-2 text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)] transition-colors">
-            <User className="h-4 w-4" />
-          </button>
+          <UserMenu />
         </div>
       </header>
 

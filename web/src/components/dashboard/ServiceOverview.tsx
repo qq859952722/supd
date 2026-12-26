@@ -12,6 +12,7 @@ import { useHTTPProbe, sortAndLimitPorts, type ProbedPortInfo } from '@/lib/http
 import { AlertTriangle } from 'lucide-react'
 import type { ServiceItem, ServicesResponse, ServiceState } from '@/types/service'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
+import { QUERY_KEYS, REFETCH_INTERVAL } from '@/lib/query-keys'
 
 // I-03-001 修复：ServiceState / ServiceItem / ServicesResponse 抽取到 @/types/service
 // 保留 re-export 以兼容现有 import { ServiceState } from '@/components/dashboard/ServiceOverview'
@@ -20,9 +21,9 @@ export type { ServiceState } from '@/types/service'
 export function ServiceOverview() {
   // E-01-001: silent=true 避免轮询错误时弹出 toast，由内联错误横幅提示
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['services-list'],
+    queryKey: QUERY_KEYS.SERVICES_LIST,
     queryFn: () => apiGet<ServicesResponse>('/api/services', undefined, true),
-    refetchInterval: 5_000, // G-03: 服务列表短轮询 5s（降低高频请求压力）
+    refetchInterval: REFETCH_INTERVAL.SERVICES_LIST,
   })
 
   const services = data?.services ?? []

@@ -21,6 +21,7 @@ import (
 
 	"github.com/supdorg/supd/internal/archive"
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/core"
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/watch"
 )
@@ -85,6 +86,44 @@ type CoreVirtualSystemProvider struct {
 	// v0.3.0 孤儿治理联动：删除虚拟系统前清扫残留孤儿 + 卡片透出关联孤儿数
 	OnBeforeSystemDelete func(systemName string)
 	GetOrphanCounts      func() map[string]int
+
+	// Phase 1B（M-b）：统一经 ServiceRuntime 读写 Systems 快照并与 applyReload 串行化
+	Runtime           *core.ServiceRuntime
+	ReloadMu          *sync.Mutex
+	OnUpdateDiscovery func(d *watch.DiscoveryResult)
+}
+
+func (p *CoreVirtualSystemProvider) currentDiscoveryLocked() *watch.DiscoveryResult {
+	if p.Runtime != nil {
+		if snap := p.Runtime.Snapshot(); snap != nil && snap.Discovery != nil {
+			return snap.Discovery
+		}
+	}
+	return p.Discovery
+}
+
+func (p *CoreVirtualSystemProvider) mutateSystems(fn func(cur map[string]*watch.SystemEntry) map[string]*watch.SystemEntry) {
+	if p.Runtime != nil {
+		if p.ReloadMu != nil {
+			p.ReloadMu.Lock()
+			defer p.ReloadMu.Unlock()
+		}
+		newDisc := p.Runtime.MutateSystems(fn)
+		if newDisc != nil {
+			p.mu.Lock()
+			p.Discovery = newDisc
+			p.mu.Unlock()
+			if p.OnUpdateDiscovery != nil {
+				p.OnUpdateDiscovery(newDisc)
+			}
+		}
+		return
+	}
+	p.mu.Lock()
+	if p.Discovery != nil {
+		p.Discovery.SetSystems(fn(p.Discovery.SystemsSnapshot()))
+	}
+	p.mu.Unlock()
 }
 
 type cachedDirSize struct {
@@ -127,10 +166,11 @@ func (p *CoreVirtualSystemProvider) SetDiscovery(d *watch.DiscoveryResult) {
 
 func (p *CoreVirtualSystemProvider) boundServicesMapLocked() map[string][]string {
 	bound := make(map[string][]string)
-	if p.Discovery == nil {
+	disc := p.currentDiscoveryLocked()
+	if disc == nil {
 		return bound
 	}
-	for svcName, svc := range p.Discovery.Services {
+	for svcName, svc := range disc.Services {
 		if svc.Config != nil && svc.Config.System != "" {
 			bound[svc.Config.System] = append(bound[svc.Config.System], svcName)
 		}
@@ -178,7 +218,8 @@ func (p *CoreVirtualSystemProvider) buildItem(se *watch.SystemEntry, boundServic
 
 func (p *CoreVirtualSystemProvider) ListSystems() []VirtualSystemItem {
 	p.mu.RLock()
-	systems := p.Discovery.SystemsSnapshot()
+	disc := p.currentDiscoveryLocked()
+	systems := disc.SystemsSnapshot()
 	if len(systems) == 0 {
 		p.mu.RUnlock()
 		return []VirtualSystemItem{}
@@ -202,7 +243,8 @@ func (p *CoreVirtualSystemProvider) ListSystems() []VirtualSystemItem {
 
 func (p *CoreVirtualSystemProvider) GetSystem(name string) (*VirtualSystemItem, error) {
 	p.mu.RLock()
-	systems := p.Discovery.SystemsSnapshot()
+	disc := p.currentDiscoveryLocked()
+	systems := disc.SystemsSnapshot()
 	if systems == nil {
 		p.mu.RUnlock()
 		return nil, errors.NewServiceError(errors.ErrSystemNotFound, fmt.Sprintf("virtual system %q not found", name))
@@ -240,6 +282,9 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 	if err := config.ValidateSystem(sc, name); err != nil {
 		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
 	}
+	if err := config.ValidateRootFSSymlink(filepath.Join(sysDir, "rootfs")); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+	}
 
 	data, err := yaml.Marshal(sc)
 	if err != nil {
@@ -250,11 +295,8 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 	if err := atomicWriteFile(cfgPath, data, 0644); err != nil {
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write system.yaml: %v", err))
 	}
-
-	// 并发安全：复制 Systems map（copy-on-write）而不是原地修改共享 map，避免与 CoreServiceOperator 并发读写竞争
-	p.mu.Lock()
-	if p.Discovery != nil {
-		curSystems := p.Discovery.SystemsSnapshot()
+	// 并发安全：经 mutateSystems（COW + 与 applyReload 串行）更新快照
+	p.mutateSystems(func(curSystems map[string]*watch.SystemEntry) map[string]*watch.SystemEntry {
 		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems)+1)
 		for k, v := range curSystems {
 			nextSystems[k] = v
@@ -265,8 +307,9 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 			RootFSPath: filepath.Join(sysDir, "rootfs"),
 			Config:     sc,
 		}
-		p.Discovery.SetSystems(nextSystems)
-	}
+		return nextSystems
+	})
+	p.mu.RLock()
 	bound := p.boundServicesMapLocked()
 	item := p.buildItem(&watch.SystemEntry{
 		Name:       name,
@@ -274,7 +317,7 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 		RootFSPath: filepath.Join(sysDir, "rootfs"),
 		Config:     sc,
 	}, bound[name])
-	p.mu.Unlock()
+	p.mu.RUnlock()
 
 	return &item, nil
 }
@@ -302,9 +345,28 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("source system config invalid: %v", err))
 	}
 
-	if err := CopySystemDir(srcDir, dstDir); err != nil {
-		_ = os.RemoveAll(dstDir)
+	// A-11-01：克隆前先校验源 rootfs 软链安全性，再拷贝至 staging 目录并原子重命名，消除 fsnotify 暴露窗与无效 I/O
+	if err := config.ValidateRootFSSymlink(filepath.Join(srcDir, "rootfs")); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+	}
+
+	systemsRoot := filepath.Join(p.BaseDir, "systems")
+	stagingDir, err := os.MkdirTemp(systemsRoot, ".staging-clone-*")
+	if err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("create clone staging dir failed: %v", err))
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	if err := CopySystemDir(srcDir, stagingDir); err != nil {
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("clone system failed: %v", err))
+	}
+	if err := config.ValidateRootFSSymlink(filepath.Join(stagingDir, "rootfs")); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
 	}
 
 	dstCfg := *srcCfg
@@ -314,14 +376,38 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 	}
 	data, err := yaml.Marshal(&dstCfg)
 	if err != nil {
-		_ = os.RemoveAll(dstDir)
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("marshal cloned system.yaml: %v", err))
 	}
-	cfgPath := filepath.Join(dstDir, "system.yaml")
-	if err := atomicWriteFile(cfgPath, data, 0644); err != nil {
-		_ = os.RemoveAll(dstDir)
+	stagingCfgPath := filepath.Join(stagingDir, "system.yaml")
+	if err := atomicWriteFile(stagingCfgPath, data, 0644); err != nil {
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write cloned system.yaml: %v", err))
 	}
+	// os.MkdirTemp 默认 0700，提交前显式改为 0755 以免非 root 服务/扩展无法遍历克隆目录
+	if err := os.Chmod(stagingDir, 0755); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("chmod cloned system dir failed: %v", err))
+	}
+	if err := os.Rename(stagingDir, dstDir); err != nil {
+		if os.IsExist(err) {
+			return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("system %q already exists", dstName))
+		}
+		// 悬空软链（目标不存在）os.Stat 会失败但目录项确实占用目标名，必须用 os.Lstat 判定冲突，
+		// 否则误报 500 且错误信息回显服务端绝对路径。
+		if _, statErr := os.Lstat(dstDir); statErr == nil {
+			return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("system %q already exists", dstName))
+		}
+		errMsg := err.Error()
+		errMsg = strings.ReplaceAll(errMsg, stagingDir, "<staging>")
+		errMsg = strings.ReplaceAll(errMsg, dstDir, "<target>")
+		if p.BaseDir != "" {
+			errMsg = strings.ReplaceAll(errMsg, strings.TrimSuffix(p.BaseDir, "/")+"/", "")
+			if p.BaseDir != "/" {
+				errMsg = strings.ReplaceAll(errMsg, p.BaseDir, "<workdir>")
+			}
+		}
+		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("commit cloned system failed: %s", errMsg))
+	}
+	committed = true
+	cfgPath := filepath.Join(dstDir, "system.yaml")
 
 	se := &watch.SystemEntry{
 		Name:       dstName,
@@ -329,17 +415,14 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 		RootFSPath: filepath.Join(dstDir, "rootfs"),
 		Config:     &dstCfg,
 	}
-	p.mu.Lock()
-	if p.Discovery != nil {
-		curSystems := p.Discovery.SystemsSnapshot()
+	p.mutateSystems(func(curSystems map[string]*watch.SystemEntry) map[string]*watch.SystemEntry {
 		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems)+1)
 		for k, v := range curSystems {
 			nextSystems[k] = v
 		}
 		nextSystems[dstName] = se
-		p.Discovery.SetSystems(nextSystems)
-	}
-	p.mu.Unlock()
+		return nextSystems
+	})
 	p.invalidateDirSize(dstName)
 
 	item := p.buildItem(se, []string{})
@@ -443,6 +526,11 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 		_ = os.RemoveAll(stagingDir)
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("write system.yaml: %v", err))
 	}
+	// A-11-01：在原子 rename 进入 systems/ 之前先校验 staging rootfs 软链安全性
+	if err := config.ValidateRootFSSymlink(filepath.Join(stagingDir, "rootfs")); err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+	}
 	if err := os.Rename(stagingDir, sysDir); err != nil {
 		_ = os.RemoveAll(stagingDir)
 		if os.IsExist(err) {
@@ -462,17 +550,14 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 		RootFSPath: rootfsDir,
 		Config:     sc,
 	}
-	p.mu.Lock()
-	if p.Discovery != nil {
-		curSystems := p.Discovery.SystemsSnapshot()
+	p.mutateSystems(func(curSystems map[string]*watch.SystemEntry) map[string]*watch.SystemEntry {
 		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems)+1)
 		for k, v := range curSystems {
 			nextSystems[k] = v
 		}
 		nextSystems[name] = se
-		p.Discovery.SetSystems(nextSystems)
-	}
-	p.mu.Unlock()
+		return nextSystems
+	})
 	p.invalidateDirSize(name)
 
 	item := p.buildItem(se, []string{})
@@ -504,17 +589,18 @@ func (p *CoreVirtualSystemProvider) DeleteSystem(name string, force bool) error 
 		return errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("remove virtual system %q: %v", name, err))
 	}
 
-	p.mu.Lock()
-	if curSystems := p.Discovery.SystemsSnapshot(); curSystems != nil {
+	p.mutateSystems(func(curSystems map[string]*watch.SystemEntry) map[string]*watch.SystemEntry {
+		if curSystems == nil {
+			return nil
+		}
 		nextSystems := make(map[string]*watch.SystemEntry, len(curSystems))
 		for k, v := range curSystems {
 			if k != name {
 				nextSystems[k] = v
 			}
 		}
-		p.Discovery.SetSystems(nextSystems)
-	}
-	p.mu.Unlock()
+		return nextSystems
+	})
 	p.invalidateDirSize(name)
 	return nil
 }

@@ -48,14 +48,153 @@ type CoreServiceOperator struct {
 	// 重启引擎 map（与 CoreStateProvider 共享同一实例，由 smMu() 统一保护）
 	RestartEngines map[string]*core.RestartEngine
 	// 服务 supervisor 的 cancel context（用于停止退避等待中的服务）
-	cancelFuncs           map[string]context.CancelFunc
-	cancelFuncsMu         sync.Mutex
-	LifecycleLocks        *core.LifecycleLocks
-	DependencyCoordinator *core.DependencyCoordinator
+	cancelFuncs             map[string]context.CancelFunc
+	cancelFuncsMu           sync.Mutex
+	LifecycleLocks          *core.LifecycleLocks
+	DependencyCoordinator   *core.DependencyCoordinator
 	OnAfterServiceStop      func(serviceName string)
 	OnServiceCrashRestart   func(serviceName string)
 	OnUpdateExternalLoggers func(*watch.DiscoveryResult) // NEW-02：同步更新 Bootstrap 启动的 autostart 服务日志器
 	ReloadManager           *watch.ReloadManager
+	// M-d / 五轮 #3 可选依赖：供 DeleteServiceDirPreservingData 校验服务级扩展活跃态（不改 SetProviders 签名）
+	ConcurrencyMgr *extension.ConcurrencyManager
+	TaskProvider   TaskProvider
+	// G-01-EX-01 / M3：共享服务日志中心与运行态中心（nil 时回退兼容独立单测）
+	LogHub  *logging.ServiceLogHub
+	Runtime *core.ServiceRuntime
+
+	// ForceStopService 按 *core.Process 实例去重 Wait() 与超时异步回收协程，
+	// 防止对永久 D 状态进程重复调用 force-stop 导致 2*N 协程泄漏。
+	forceStopWaiters  sync.Map // map[*core.Process]struct{}
+	forceStopWatchers sync.Map // map[*core.Process]struct{}
+}
+
+func (o *CoreServiceOperator) setCancelFunc(name string, cancel context.CancelFunc) {
+	if o.Runtime != nil {
+		o.Runtime.SetCancelFunc(name, cancel)
+		return
+	}
+	o.cancelFuncsMu.Lock()
+	if o.cancelFuncs == nil {
+		o.cancelFuncs = make(map[string]context.CancelFunc)
+	}
+	o.cancelFuncs[name] = cancel
+	o.cancelFuncsMu.Unlock()
+}
+
+func (o *CoreServiceOperator) cancelAndDelete(name string) {
+	if o.Runtime != nil {
+		o.Runtime.CancelAndDelete(name)
+		return
+	}
+	o.cancelFuncsMu.Lock()
+	if cancel, exists := o.cancelFuncs[name]; exists {
+		cancel()
+		delete(o.cancelFuncs, name)
+	}
+	o.cancelFuncsMu.Unlock()
+}
+
+func (o *CoreServiceOperator) deleteCancelFuncOnly(name string) {
+	if o.Runtime != nil {
+		o.Runtime.SetCancelFunc(name, nil)
+		return
+	}
+	o.cancelFuncsMu.Lock()
+	delete(o.cancelFuncs, name)
+	o.cancelFuncsMu.Unlock()
+}
+
+// LockService 实现包内可选接口 serviceLifecycleLocker，供 file_handler 受管实体门禁复用。
+func (o *CoreServiceOperator) LockService(name string) func() {
+	if o == nil || o.LifecycleLocks == nil {
+		return func() {}
+	}
+	return o.LifecycleLocks.Lock(name)
+}
+
+// HasRunningServiceExtensions 检查指定服务下是否有活跃（running/pending）的服务级扩展。
+func (o *CoreServiceOperator) HasRunningServiceExtensions(name string) bool {
+	if o == nil {
+		return false
+	}
+	if o.ConcurrencyMgr != nil && o.ConcurrencyMgr.HasRunningExtensionForService(name) {
+		return true
+	}
+	if o.TaskProvider != nil {
+		runs := o.TaskProvider.ListRuns(extension.RunFilter{ServiceName: name})
+		for _, run := range runs {
+			if run != nil && (run.State == extension.TaskRunning || run.State == extension.TaskPending) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// DeleteServiceDirPreservingData 持 LifecycleLocks 复核服务与服务级扩展运行态后删除服务目录并保留 data/（D-04-01 / N5）。
+func (o *CoreServiceOperator) DeleteServiceDirPreservingData(name string) error {
+	if !isValidServiceName(name) {
+		return errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid service name: %s", name))
+	}
+	unlock := o.LockService(name)
+	defer unlock()
+
+	// 1. 复核服务运行状态（已停 / 损坏 service.yaml / 无 service.yaml 孤立目录均允许删除）
+	var sm *core.StateMachine
+	o.smMu().RLock()
+	if o.StateMachines != nil {
+		sm = o.StateMachines[name]
+	}
+	o.smMu().RUnlock()
+	if sm != nil {
+		st := sm.Current()
+		if st == core.StateStarting || st == core.StateUp || st == core.StateReady || st == core.StateStopping {
+			return errors.NewServiceError(errors.ErrServiceRunning, fmt.Sprintf("service %s is running (status: %s), stop it first", name, st))
+		}
+	}
+
+	// 2. 复核该服务下是否有 running/pending 的服务级扩展（五轮 #2：严格过滤终态，防 7 天历史误判 409）
+	if o.ConcurrencyMgr != nil && o.ConcurrencyMgr.HasRunningExtensionForService(name) {
+		return errors.NewServiceError(errors.ErrServiceRunning, fmt.Sprintf("service %s has running extensions, stop them first", name))
+	}
+	if o.TaskProvider != nil {
+		runs := o.TaskProvider.ListRuns(extension.RunFilter{ServiceName: name})
+		for _, run := range runs {
+			if run != nil && (run.State == extension.TaskRunning || run.State == extension.TaskPending) {
+				return errors.NewServiceError(errors.ErrServiceRunning, fmt.Sprintf("service %s has running extension %s, stop it first", name, run.ExtensionName))
+			}
+		}
+	}
+
+	baseDir := o.BaseDir
+	if baseDir == "" {
+		baseDir = "/etc/supd"
+	}
+	svcDir := filepath.Join(baseDir, "services", name)
+	entries, rerr := os.ReadDir(svcDir)
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			return nil
+		}
+		return fmt.Errorf("failed to read service directory: %w", rerr)
+	}
+	hasData := false
+	for _, entry := range entries {
+		if entry.Name() == "data" && entry.IsDir() {
+			hasData = true
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(svcDir, entry.Name())); err != nil {
+			return fmt.Errorf("failed to remove service entry %s: %w", entry.Name(), err)
+		}
+	}
+	if !hasData {
+		if err := os.RemoveAll(svcDir); err != nil {
+			return fmt.Errorf("failed to remove service directory: %w", err)
+		}
+	}
+	return nil
 }
 
 // SetNotifySink 注入服务 stdout ::notify:: 接收点。在服务启动/重启创建
@@ -74,6 +213,12 @@ func (o *CoreServiceOperator) smMu() *sync.RWMutex {
 // SetCancelFuncs 设置从 Bootstrap 传递的 cancel context map
 // 用于 bootstrap 启动的服务，在 API 层需要能停止退避等待中的服务
 func (o *CoreServiceOperator) SetCancelFuncs(cancelFuncs map[string]context.CancelFunc) {
+	if o.Runtime != nil {
+		for k, v := range cancelFuncs {
+			o.Runtime.SetCancelFunc(k, v)
+		}
+		return
+	}
 	o.cancelFuncsMu.Lock()
 	defer o.cancelFuncsMu.Unlock()
 	if o.cancelFuncs == nil {
@@ -145,8 +290,8 @@ func (o *CoreServiceOperator) UpdateRestartEngines(cfg *config.Config, discovery
 	defer o.smMu().Unlock()
 	for name, engine := range o.RestartEngines {
 		svcEntry, ok := discovery.Services[name]
-		if !ok {
-			continue // 服务已被删除，跳过（其 engine 会在服务清理时移除）
+		if !ok || svcEntry == nil || svcEntry.Config == nil {
+			continue // 服务已删除或配置损坏，跳过（绝不降级运行中策略，R-01-01）
 		}
 		// 用最新配置构建临时 engine，再原地将配置同步到现有 engine
 		freshEngine := core.BuildRestartEngine(cfg, svcEntry.Config)
@@ -215,10 +360,13 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 		return fmt.Errorf("state machine for %s not found", name)
 	}
 
-	// 防止重复启动：服务已在运行（up/ready/starting）时直接返回错误
-	// 避免重复 fork 进程导致端口冲突 + 旧进程孤儿 + supervisor 竞争
+	// 防止重复启动：服务已在运行（up/ready/starting）或正在停止（stopping）时直接返回错误。
+	// 放行 stopping 会与 stopServiceLocked/ForceStopService 的退出路径竞争：进程被 fork 并覆盖
+	// ProcessMgr.Register，造成状态机与真实进程分裂（旧进程变孤儿、新进程无人监管）。
 	if st := sm.Current(); st == core.StateUp || st == core.StateReady || st == core.StateStarting {
 		return fmt.Errorf("service %s is already running (state: %s)", name, st)
+	} else if st == core.StateStopping {
+		return errors.NewServiceError(errors.ErrServiceBusy, fmt.Sprintf("service %s is stopping, please wait", name))
 	}
 
 	svcConfig := svcEntry.Config
@@ -231,11 +379,17 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	// 状态转移:
 	// - pending → starting: 通过 depends_ready（简化原则：依赖管理只做提示，手动启动时直接触发）
 	// - down/failed → starting: 通过 manual_start
+	// 转移失败（状态机已被并发改变或已 Close）时必须立即返回，绝不能在状态机未进入 starting
+	// 的情况下 fork 进程——否则进程真实运行而状态机停在旧状态，后续 start/stop 全部错乱。
 	currentState := sm.Current()
+	var startEvent core.StateEvent
 	if currentState == core.StatePending {
-		sm.Transition(core.EventDependsReady)
+		startEvent = core.EventDependsReady
 	} else {
-		sm.Transition(core.EventManualStart)
+		startEvent = core.EventManualStart
+	}
+	if _, ok := sm.Transition(startEvent); !ok {
+		return errors.NewServiceError(errors.ErrServiceBusy, fmt.Sprintf("service %s start rejected: illegal transition from state %s (event %s)", name, currentState, startEvent))
 	}
 
 	// fd_notify readiness 需在 StartProcess 前创建 checker，
@@ -299,10 +453,30 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 		}
 	}
 
-	// 状态转移: starting → up
-	sm.Transition(core.EventProcessStarted)
-
+	// 先注册新进程再触发 starting → up，确保 service_state 事件携带准确 PID
 	o.ProcessMgr.Register(name, proc)
+
+	// 状态转移: starting → up
+	// 转移失败说明状态机已被并发改变（如已被 stop/force-stop 打断或已 Close）。
+	// 此时必须按 doRestartProcess 相同路径回滚：注销刚注册的进程、关闭 checker、
+	// 杀掉进程组、排空管道并异步回收，否则留下无人监管的孤儿进程与 managedPID 残留。
+	if _, ok := sm.Transition(core.EventProcessStarted); !ok {
+		slog.Warn("service state transition rejected after start, killing process",
+			"service", name, "state", sm.Current())
+		o.ProcessMgr.Unregister(name)
+		// cancelFunc 尚未在本函数中注册（setCancelFunc 在更下方），但守卫性调用可防未来重排时泄漏
+		o.deleteCancelFuncOnly(name)
+		if preChecker != nil {
+			preChecker.Close()
+		}
+		if kerr := proc.KillProcessGroup(); kerr != nil {
+			slog.Warn("KillProcessGroup failed after rejected start transition", "service", name, "error", kerr)
+		}
+		core.DrainProcessPipes(proc)
+		go func() { _, _, _ = proc.Wait() }()
+		o.writeServiceLog(name, "error", "start aborted: state transition rejected")
+		return fmt.Errorf("service %s start aborted: state transition rejected (state: %s)", name, sm.Current())
+	}
 
 	// REQ-F-010: 创建并启动服务日志器，捕获进程 stdout/stderr
 	// K-01-3 / K-04-2 修复：始终尽量挂载可热切换的 ServiceLogger，logging.enabled: false 时仅排水解析 notify 不落盘
@@ -312,23 +486,39 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	if lcfg := svcConfig.Logging; lcfg != nil {
 		maxSizeMB, maxFiles = lcfg.MaxSizeMB, lcfg.MaxFiles
 	}
-	svcLogger, loggerErr := logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
+	var svcLogger *logging.ServiceLogger
+	var loggerErr error
+	if o.LogHub != nil {
+		svcLogger, loggerErr = logging.NewServiceLoggerWithHub(o.LogHub, name, maxSizeMB, maxFiles, logEnabled)
+	} else {
+		svcLogger, loggerErr = logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
+	}
 	if loggerErr != nil {
 		slog.Error("create service logger failed", "service", name, "error", loggerErr)
 		core.DrainProcessPipes(proc)
 	} else {
 		svcLogger.SetNotifySink(o.notifySink)
 		svcLogger.Start(proc.StdoutPipe(), proc.StderrPipe())
-		o.loggersMu.Lock()
-		// 关闭旧 logger（重启场景）
-		if old, ok := o.loggers[name]; ok {
-			old.Close()
+		if o.Runtime != nil {
+			o.Runtime.SetLogger(name, svcLogger)
+		} else {
+			o.loggersMu.Lock()
+			// 锁内摘出旧 logger，锁外 Close 防止锁内 I/O 阻塞并记录错误（C-01-01 / M3）
+			var old *logging.ServiceLogger
+			if prev, ok := o.loggers[name]; ok {
+				old = prev
+			}
+			if o.loggers == nil {
+				o.loggers = make(map[string]*logging.ServiceLogger)
+			}
+			o.loggers[name] = svcLogger
+			o.loggersMu.Unlock()
+			if old != nil {
+				if cerr := old.Close(); cerr != nil {
+					slog.Warn("close replaced service logger failed", "service", name, "error", cerr)
+				}
+			}
 		}
-		if o.loggers == nil {
-			o.loggers = make(map[string]*logging.ServiceLogger)
-		}
-		o.loggers[name] = svcLogger
-		o.loggersMu.Unlock()
 	}
 
 	engine := core.BuildRestartEngine(cfg, svcConfig)
@@ -344,12 +534,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 
 	// A-EX-001 修复：提前创建并注册 svcCtx，确保 readiness 检查与 supervisor 共享取消上下文，停止服务时可及时中止就绪探测
 	svcCtx, svcCancel := context.WithCancel(context.Background())
-	o.cancelFuncsMu.Lock()
-	if o.cancelFuncs == nil {
-		o.cancelFuncs = make(map[string]context.CancelFunc)
-	}
-	o.cancelFuncs[name] = svcCancel
-	o.cancelFuncsMu.Unlock()
+	o.setCancelFunc(name, svcCancel)
 
 	// REQ-F-009: readiness 检查（异步执行，不阻塞 API 响应）
 	if svcConfig.Readiness != nil {
@@ -361,9 +546,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 			if cerr != nil {
 				slog.Error("create readiness checker failed", "service", name, "error", cerr)
 				// C-04-2 修复：readiness 创建失败时取消 svcCancel、杀进程组、注销、关日志并提前返回，不启动 supervisor
-				o.cancelFuncsMu.Lock()
-				delete(o.cancelFuncs, name)
-				o.cancelFuncsMu.Unlock()
+				o.deleteCancelFuncOnly(name)
 				svcCancel()
 				sm.Transition(core.EventReadinessTimeout)
 				if kerr := proc.KillProcessGroup(); kerr != nil {
@@ -472,9 +655,7 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 		if replaced {
 			return
 		}
-		o.cancelFuncsMu.Lock()
-		delete(o.cancelFuncs, name)
-		o.cancelFuncsMu.Unlock()
+		o.deleteCancelFuncOnly(name)
 	}()
 
 	// B-06-002 修复：入口处持读锁快照 Config 与 Discovery，避免与热重载并发读写竞态
@@ -497,13 +678,36 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 		AcquireLifecycleLock: o.LifecycleLocks.Lock,
 		WriteServiceLog:      o.writeServiceLog,
 		PublishEvent:         o.EventPublisher,
-		OnFailure: func(fCtx context.Context, n string, exitCode, signal, restartCount, pid int) {
+		OnFailure: func(_ context.Context, n string, exitCode, signal, restartCount, pid int) {
 			if o.ServiceLifecycleTrigger != nil {
-				// 原行为：传 supervisor ctx（OnFailure 受 StopService cancel 控制）
-				o.ServiceLifecycleTrigger.OnFailure(fCtx, n, exitCode, signal, restartCount, pid)
+				// 统一使用 context.Background()，避免 StopService cancel 截断在途 on_failure 扩展
+				o.ServiceLifecycleTrigger.OnFailure(context.Background(), n, exitCode, signal, restartCount, pid)
 			}
 		},
 		RuntimeRegistry: registry,
+		GetLaunchContext: func() ([]string, *config.RuntimeRegistry, map[string]*watch.SystemEntry) {
+			latestCfg, latestDisc := o.snapshotConfigAndDiscovery()
+			var ef []string
+			var cfgRT map[string]string
+			if latestCfg != nil {
+				ef = latestCfg.EnvFiles
+				cfgRT = latestCfg.Runtimes
+			}
+			var discRT map[string]string
+			var sys map[string]*watch.SystemEntry
+			if latestDisc != nil {
+				discRT = latestDisc.Runtimes
+				sys = latestDisc.SystemsSnapshot()
+			}
+			return ef, config.BuildRegistryAt(o.BaseDir, cfgRT, discRT), sys
+		},
+		GetServiceEntry: func(n string) *watch.ServiceEntry {
+			_, latestDisc := o.snapshotConfigAndDiscovery()
+			if latestDisc != nil {
+				return latestDisc.Services[n]
+			}
+			return nil
+		},
 		BuildEnv: func(n string) []string {
 			latestCfg, _ := o.snapshotConfigAndDiscovery()
 			var envFiles []string
@@ -515,19 +719,34 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 		RegisterProcess: func(n string, p *core.Process) {
 			o.ProcessMgr.Register(n, p)
 		},
+		GetProcess: func(n string) (*core.Process, bool) {
+			if o.ProcessMgr == nil {
+				return nil, false
+			}
+			return o.ProcessMgr.Get(n)
+		},
+		UnregisterProcess: func(n string) {
+			if o.ProcessMgr != nil {
+				o.ProcessMgr.Unregister(n)
+			}
+		},
+		CloseLogger:   o.closeLogger,
 		RebuildLogger: o.rebuildLogger,
 		RecordRestartHistory: func(n string, pid int) {
 			if o.HistoryStore != nil {
 				o.HistoryStore.RecordStart(n, pid)
 			}
 		},
+		RecordDeathHistory: func(n string, pid int, exitCode int, duration int64) {
+			if o.HistoryStore != nil {
+				o.HistoryStore.RecordDeath(n, pid, exitCode, duration)
+			}
+		},
 		SpawnNextSupervisor: func(n string, entry *watch.ServiceEntry, s *core.StateMachine,
 			p *core.Process, e *core.RestartEngine) context.Context {
 			replaced = true
 			newCtx, newCancel := context.WithCancel(context.Background())
-			o.cancelFuncsMu.Lock()
-			o.cancelFuncs[n] = newCancel
-			o.cancelFuncsMu.Unlock()
+			o.setCancelFunc(n, newCancel)
 			go o.superviseService(newCtx, n, entry, s, p, e)
 			// 返回 newCtx：service_operator 的 readiness 受 StopService cancelFuncs 控制（与原行为一致）
 			return newCtx
@@ -574,12 +793,7 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 					if err != nil {
 						// H-06-001 修复：严禁吞错降级宿主机执行 script readiness（fail-closed）
 						slog.Error("build service isolation spec failed on restart readiness, aborting", "service", n, "error", err)
-						o.cancelFuncsMu.Lock()
-						if cancel, exists := o.cancelFuncs[n]; exists {
-							cancel()
-							delete(o.cancelFuncs, n)
-						}
-						o.cancelFuncsMu.Unlock()
+						o.cancelAndDelete(n)
 						s.Transition(core.EventReadinessTimeout)
 						if kerr := p.KillProcessGroup(); kerr != nil {
 							slog.Warn("KillProcessGroup failed after isolation spec error on restart", "service", n, "error", kerr)
@@ -600,12 +814,7 @@ func (o *CoreServiceOperator) superviseService(ctx context.Context, name string,
 				if cerr != nil {
 					slog.Error("create readiness checker failed on restart", "service", n, "error", cerr)
 					// C-04-2 修复：重启路径同样取消新 supervisor、杀进程组并注销清理
-					o.cancelFuncsMu.Lock()
-					if cancel, exists := o.cancelFuncs[n]; exists {
-						cancel()
-						delete(o.cancelFuncs, n)
-					}
-					o.cancelFuncsMu.Unlock()
+					o.cancelAndDelete(n)
 					s.Transition(core.EventReadinessTimeout)
 					if kerr := p.KillProcessGroup(); kerr != nil {
 						slog.Warn("KillProcessGroup failed after readiness checker creation error on restart", "service", n, "error", kerr)
@@ -647,6 +856,9 @@ func (o *CoreServiceOperator) UpdateServiceLoggers(discovery *watch.DiscoveryRes
 	if o == nil || discovery == nil {
 		return
 	}
+	if o.Runtime != nil {
+		o.Runtime.UpdateServiceLoggers(discovery)
+	}
 	o.loggersMu.Lock()
 	loggers := make(map[string]*logging.ServiceLogger, len(o.loggers))
 	for name, l := range o.loggers {
@@ -679,25 +891,50 @@ func (o *CoreServiceOperator) UpdateServiceLoggers(discovery *watch.DiscoveryRes
 // M-04-001 修复：从 superviseService 中提取为独立方法
 func (o *CoreServiceOperator) rebuildLogger(name string, newProc *core.Process, maxSizeMB, maxFiles int) {
 	logBaseDir := filepath.Join(o.LogDir, "services")
-	o.loggersMu.Lock()
-	defer o.loggersMu.Unlock()
 	logEnabled := true
-	if oldLogger, ok := o.loggers[name]; ok && oldLogger != nil {
+	if o.Runtime != nil {
+		if rtLogger := o.Runtime.GetLogger(name); rtLogger != nil {
+			logEnabled = rtLogger.IsEnabled()
+		}
+		o.Runtime.CloseLogger(name)
+	}
+	o.loggersMu.Lock()
+	oldLogger := o.loggers[name]
+	if oldLogger != nil {
 		logEnabled = oldLogger.IsEnabled()
+		delete(o.loggers, name)
+	}
+	o.loggersMu.Unlock()
+	if oldLogger != nil {
 		if closeErr := oldLogger.Close(); closeErr != nil {
 			slog.Warn("close old service logger failed on restart",
 				"service", name, "error", closeErr)
 		}
 	}
-	newLogger, loggerErr := logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
+	var newLogger *logging.ServiceLogger
+	var loggerErr error
+	if o.LogHub != nil {
+		newLogger, loggerErr = logging.NewServiceLoggerWithHub(o.LogHub, name, maxSizeMB, maxFiles, logEnabled)
+	} else {
+		newLogger, loggerErr = logging.NewServiceLoggerWithEnabled(name, logBaseDir, maxSizeMB, maxFiles, logEnabled)
+	}
 	if loggerErr != nil {
 		slog.Error("create service logger failed on restart", "service", name, "error", loggerErr)
 		core.DrainProcessPipes(newProc)
-	} else {
-		newLogger.SetNotifySink(o.notifySink)
-		newLogger.Start(newProc.StdoutPipe(), newProc.StderrPipe())
-		o.loggers[name] = newLogger
+		return
 	}
+	newLogger.SetNotifySink(o.notifySink)
+	newLogger.Start(newProc.StdoutPipe(), newProc.StderrPipe())
+	if o.Runtime != nil {
+		o.Runtime.SetLogger(name, newLogger)
+		return
+	}
+	o.loggersMu.Lock()
+	if o.loggers == nil {
+		o.loggers = make(map[string]*logging.ServiceLogger)
+	}
+	o.loggers[name] = newLogger
+	o.loggersMu.Unlock()
 }
 
 // StopService 停止服务。先获取生命周期锁再委托 stopServiceLocked。
@@ -713,12 +950,7 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 	if !ok {
 		// 进程不存在：服务可能处于退避等待（starting 状态，无活跃进程）
 		// 调用 cancel 中断退避等待，状态转换由 superviseService 的 ctx.Done() 分支处理
-		o.cancelFuncsMu.Lock()
-		if cancel, exists := o.cancelFuncs[name]; exists {
-			cancel()
-			delete(o.cancelFuncs, name)
-		}
-		o.cancelFuncsMu.Unlock()
+		o.cancelAndDelete(name)
 
 		// 如果服务仍在 starting 状态（supervisor 还没来得及处理 ctx.Done），
 		// 直接执行状态转换
@@ -734,18 +966,10 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 
 	// 取消 superviseService 的 context，避免 OLD goroutine 在 RestartService 时
 	// 与新启动的 supervisor 竞争（旧 goroutine 检测到 proc.Wait() 返回后可能误触发重启）
-	o.cancelFuncsMu.Lock()
-	if cancel, exists := o.cancelFuncs[name]; exists {
-		cancel()
-		delete(o.cancelFuncs, name)
-	}
-	o.cancelFuncsMu.Unlock()
+	o.cancelAndDelete(name)
 
 	o.smMu().RLock()
 	sm, hasSM := o.StateMachines[name]
-	if hasSM {
-		sm.Transition(core.EventStopRequested)
-	}
 
 	stopCfg := core.DefaultStopConfig()
 	if svcEntry, ok := o.Discovery.Services[name]; ok && svcEntry.Config != nil && svcEntry.Config.Stop != nil {
@@ -757,6 +981,11 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 		}
 	}
 	o.smMu().RUnlock()
+
+	// 严禁持 rt.stateMu.RLock() 触发事件 I/O，释放读锁后再转移状态
+	if hasSM {
+		sm.Transition(core.EventStopRequested)
+	}
 
 	// REQ-D-004: service_lifecycle:pre_stop — 服务停止前触发
 	var runPreStop func(context.Context) error
@@ -797,37 +1026,40 @@ func (o *CoreServiceOperator) stopServiceLocked(name string) error {
 // closeLogger 关闭并清理服务日志器（进程退出后调用）
 // A-14-1 修复：复刻 executor.drainPipesWithTimeout 范式，先给予 250ms 缓冲排水期，
 // 若脱管孤儿继承了管道写端导致永远无 EOF，则主动关闭管道读端并有界等待，防止持生命周期锁永久挂起。
+// CloseLogger 导出供卸载清理关闭并移除 API 侧服务日志器句柄。
+func (o *CoreServiceOperator) CloseLogger(name string) {
+	o.closeLogger(name)
+}
+
 func (o *CoreServiceOperator) closeLogger(name string) {
+	if o.Runtime != nil {
+		o.Runtime.CloseLogger(name)
+	}
 	o.loggersMu.Lock()
-	if logger, ok := o.loggers[name]; ok {
+	logger, ok := o.loggers[name]
+	if ok {
 		delete(o.loggers, name)
-		o.loggersMu.Unlock()
-		select {
-		case <-logger.Done():
-		case <-time.After(250 * time.Millisecond):
-			slog.Warn("service logger drain timed out, forcing pipe close", "service", name)
-			if err := logger.Close(); err != nil {
-				slog.Warn("close service logger failed", "service", name, "error", err)
-			}
-			select {
-			case <-logger.Done():
-			case <-time.After(500 * time.Millisecond):
-				slog.Warn("service logger goroutine did not exit after pipe close", "service", name)
-			}
-			return
-		}
-		// C-01-001 修复：记录 Close 错误（如磁盘满导致 Flush 失败，便于运维感知日志丢失）
-		if err := logger.Close(); err != nil {
-			slog.Warn("close service logger failed", "service", name, "error", err)
-		}
-		return
 	}
 	o.loggersMu.Unlock()
+	if !ok || logger == nil {
+		return
+	}
+	// ServiceLogger.Close() 内部已自带 started 判定与 250ms+500ms 有界排空/强关逻辑，
+	// 此处锁外直接调用即可（再包一层 select 会叠加成 1.5s 双重等待）。
+	if err := logger.Close(); err != nil {
+		slog.Warn("close service logger failed", "service", name, "error", err)
+	}
 }
 
 // writeServiceLog 向服务日志文件写入自定义消息（如启动失败原因）
 // 即使没有 ServiceLogger 实例，也直接写入日志文件
 func (o *CoreServiceOperator) writeServiceLog(name string, level, message string) {
+	if o.Runtime != nil {
+		if rtLogger := o.Runtime.GetLogger(name); rtLogger != nil {
+			rtLogger.WriteLine(level, message)
+			return
+		}
+	}
 	o.loggersMu.Lock()
 	if logger, ok := o.loggers[name]; ok {
 		logger.WriteLine(level, message)
@@ -845,6 +1077,13 @@ func (o *CoreServiceOperator) writeServiceLog(name string, level, message string
 		}
 	}
 	if !enabled {
+		return
+	}
+	if o.LogHub != nil {
+		formatted := fmt.Sprintf("[%s] [%s] %s\n", time.Now().Format(time.RFC3339Nano), level, message)
+		if werr := o.LogHub.WriteServiceLine(name, []byte(formatted)); werr != nil {
+			slog.Error("write service log line via hub failed", "service", name, "error", werr)
+		}
 		return
 	}
 	logBaseDir := filepath.Join(o.LogDir, "services")
@@ -883,12 +1122,7 @@ func (o *CoreServiceOperator) ForceStopService(name string) error {
 	proc, ok := o.ProcessMgr.Get(name)
 	if !ok {
 		// 进程不存在：服务可能处于退避等待，与 StopService 同样处理
-		o.cancelFuncsMu.Lock()
-		if cancel, exists := o.cancelFuncs[name]; exists {
-			cancel()
-			delete(o.cancelFuncs, name)
-		}
-		o.cancelFuncsMu.Unlock()
+		o.cancelAndDelete(name)
 
 		o.smMu().RLock()
 		sm, hasSM := o.StateMachines[name]
@@ -901,23 +1135,28 @@ func (o *CoreServiceOperator) ForceStopService(name string) error {
 	}
 
 	// 取消 superviseService 的 context，避免 OLD goroutine 在重启时与新 supervisor 竞争
-	o.cancelFuncsMu.Lock()
-	if cancel, exists := o.cancelFuncs[name]; exists {
-		cancel()
-		delete(o.cancelFuncs, name)
-	}
-	o.cancelFuncsMu.Unlock()
+	o.cancelAndDelete(name)
 
 	o.smMu().RLock()
 	sm, hasSM := o.StateMachines[name]
+	o.smMu().RUnlock()
+
+	// 严禁持 rt.stateMu.RLock() 触发事件发布与 events.log I/O（与 stopServiceLocked 同一锁序不变量）
 	if hasSM {
 		sm.Transition(core.EventStopRequested)
 	}
-	o.smMu().RUnlock()
 
 	// 向进程组发送 SIGKILL（A-07-1：记录非 ESRCH 错误并对等待加有界超时，防 D 状态挂死生命周期锁）
 	if err := proc.KillProcessGroup(); err != nil && !stderrors.Is(err, syscall.ESRCH) {
 		slog.Warn("ForceStopService KillProcessGroup failed", "service", name, "pid", proc.PID(), "error", err)
+	}
+
+	// 确保幂等 proc.Wait() 正在运行以关闭 proc.Done()（按 proc 实例去重，避免重复调用泄漏协程）
+	if _, loaded := o.forceStopWaiters.LoadOrStore(proc, struct{}{}); !loaded {
+		go func(p *core.Process) {
+			defer o.forceStopWaiters.Delete(p)
+			_, _, _ = p.Wait()
+		}(proc)
 	}
 
 	waitTimeout := 10 * time.Second
@@ -925,6 +1164,36 @@ func (o *CoreServiceOperator) ForceStopService(name string) error {
 	case <-proc.Done():
 	case <-time.After(waitTimeout):
 		slog.Error("ForceStopService timed out waiting for process exit", "service", name, "pid", proc.PID(), "timeout", waitTimeout)
+		// 超时后若进程最终退出（如脱离 D 状态），按 proc 实例去重异步回收；
+		// 仅当 ProcessMgr 当前仍指向同一个 targetProc 时才执行注销与 stopping -> down，
+		// 杜绝旧进程延迟退出误把新启动进程的 StateStopping 推进为 StateDown。
+		if _, loaded := o.forceStopWatchers.LoadOrStore(proc, struct{}{}); !loaded {
+			go func(targetProc *core.Process) {
+				defer o.forceStopWatchers.Delete(targetProc)
+				<-targetProc.Done()
+				relock := o.LifecycleLocks.Lock(name)
+				defer relock()
+				cur, exists := o.ProcessMgr.Get(name)
+				if !exists || cur != targetProc {
+					return
+				}
+				o.ProcessMgr.Unregister(name)
+				o.closeLogger(name)
+				if o.HistoryStore != nil {
+					duration := int64(time.Since(targetProc.StartTime()).Seconds())
+					o.HistoryStore.RecordStop(name, targetProc.PID(), -1, duration, "force_stop_delayed")
+				}
+				o.smMu().RLock()
+				curSM, okSM := o.StateMachines[name]
+				o.smMu().RUnlock()
+				if okSM && curSM.Current() == core.StateStopping {
+					curSM.Transition(core.EventProcessExited)
+				}
+				if o.OnAfterServiceStop != nil {
+					o.OnAfterServiceStop(name)
+				}
+			}(proc)
+		}
 		return fmt.Errorf("force stop service %s timed out after %v (process pid %d still alive)", name, waitTimeout, proc.PID())
 	}
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -175,16 +176,22 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// REQ-2.9.7: 事件环形缓冲200条（在Bootstrap之前创建，以便注入EventPublisher）
 	eventRing := api.NewEventRingBuffer(api.DefaultEventRingCapacity)
 	// P-03-01 修复：events.log 落盘（HD-10 格式 {time,type,payload}），打开失败仅告警降级内存环
-	if evWriter, err := logging.NewRotatingLogWriter(filepath.Join(logDir, "events.log"), cfg.Settings.LogMaxSizeMB, cfg.Settings.LogMaxFiles); err == nil {
+	// 五轮 #7 修复：用 sync.OnceFunc 控制关闭时机——顶部 defer 仅兜底启动早退，正常关机显式按 LogHub → evWriter → CloseSupdLogger 顺序关闭
+	var evWriter *logging.RotatingLogWriter
+	if w, err := logging.NewRotatingLogWriter(filepath.Join(logDir, "events.log"), cfg.Settings.LogMaxSizeMB, cfg.Settings.LogMaxFiles); err == nil {
+		evWriter = w
 		eventRing.SetEventLogger(evWriter)
-		defer func() {
-			if cerr := evWriter.Close(); cerr != nil {
-				slog.Warn("关闭 events.log 失败", "error", cerr)
-			}
-		}()
 	} else {
 		slog.Warn("初始化 events.log 失败，降级为仅内存缓冲", "error", err)
 	}
+	closeEvWriter := sync.OnceFunc(func() {
+		if evWriter != nil {
+			if cerr := evWriter.Close(); cerr != nil {
+				slog.Warn("关闭 events.log 失败", "error", cerr)
+			}
+		}
+	})
+	defer closeEvWriter()
 	// R-02-001 修复：启动期清理残留虚拟系统 staging 目录
 	if sysEntries, rerr := os.ReadDir(filepath.Join(dir, "systems")); rerr == nil {
 		for _, e := range sysEntries {
@@ -212,7 +219,17 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 	// K-04-3：启动加载确认采用主配置后，显式注入进程级扩展硬上限
 	config.SetExtensionHardLimit(hardLimit)
+	// G-01-EX-01 / G-02-01 修复：将 ServiceLogHub 与 RunLogHub 前置至 NewExecutor 之前并注入
+	svcLogHub := logging.NewServiceLogHub(filepath.Join(logDir, "services"))
+	runLogHub := logging.NewRunLogHub()
+	closeLogHub := sync.OnceFunc(func() {
+		if cerr := svcLogHub.CloseAll(); cerr != nil {
+			slog.Warn("关闭 ServiceLogHub 失败", "error", cerr)
+		}
+	})
+	defer closeLogHub()
 	executor := extension.NewExecutor(logDir, dir)
+	executor.SetLogHubs(svcLogHub, runLogHub)
 	if cfg.Settings.ExtensionDefaultTimeoutSeconds > 0 {
 		executor.SetDefaultTimeoutSeconds(cfg.Settings.ExtensionDefaultTimeoutSeconds)
 	}
@@ -252,6 +269,20 @@ func runRun(cmd *cobra.Command, args []string) error {
 	serviceLifecycleTrigger.SetTaskManager(taskMgr)
 	supdLifecycleTrigger.SetTaskManager(taskMgr)
 
+	// A-06-EX-01 修复：将 dbStore、notifyRouter、historyStore 与 ServiceRuntime 前置到 bootstrap.Run 之前，
+	// 确保启动期 autostart 服务天然享有 NotifySink、HistoryRecorder 与统一日志中心。
+	dbStore, err := store.Open(dir)
+	if err != nil {
+		return fmt.Errorf("打开存储失败 (%s): %w", filepath.Join(dir, "data", "supd.db"), err)
+	}
+	notifyRouter := notification.NewRouter(dbStore)
+	executor.SetNotifySink(notifyRouter)
+	historyStore := api.NewServiceHistoryStore()
+	rt := core.NewServiceRuntime(dir, logDir, lifecycleLocks, nil, svcLogHub, core.RuntimeHooks{
+		OnPublishEvent: eventRing,
+	})
+	rt.History = historyStore
+
 	bsCfg := core.BootstrapConfig{
 		ConfigPath:     cfgPath,
 		BaseDir:        dir,
@@ -261,6 +292,9 @@ func runRun(cmd *cobra.Command, args []string) error {
 		LogLevel:       runLogLevel,
 		EventPublisher: eventRing, // BUG-02: 将 EventRingBuffer 注入 Bootstrap
 		LifecycleLocks: lifecycleLocks,
+		LogHub:         svcLogHub,
+		Runtime:        rt,
+		NotifySink:     notifyRouter,
 		Runtimes:       cfg.Runtimes, // REQ-F-028: 运行时配置来源
 		// REQ-D-004: 生命周期回调
 		OnServicePreStart: func(ctx context.Context, serviceName string) {
@@ -276,10 +310,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 			supdLifecycleTrigger.OnPreStart(ctx)
 		},
 	}
-	var orphanGuardRef *guard.OrphanGuard
+	var orphanGuardRef atomic.Pointer[guard.OrphanGuard]
 	bsCfg.OnServiceCrashRestart = func(serviceName string) {
-		if orphanGuardRef != nil {
-			go orphanGuardRef.CleanupForService(context.Background(), serviceName)
+		if og := orphanGuardRef.Load(); og != nil {
+			go og.CleanupForService(context.Background(), serviceName)
 		}
 	}
 	// R-03-001 修复：Docker bind mount 挂载宿主机 ./etc:/etc/supd 会遮盖镜像预置的 /etc/supd/runtimes/tjs 符号链接，
@@ -301,10 +335,17 @@ func runRun(cmd *cobra.Command, args []string) error {
 	result, err := bootstrap.Run(ctx)
 	if err != nil {
 		// Bootstrap 失败：调用 Cleanup 取消 supervisor goroutine、杀死已拉起的子进程、
-		// 停止 watcher 并关闭日志器，避免 goroutine 与孤儿进程泄漏。
+		// 停止 watcher 并关闭日志器与前置 dbStore，避免 goroutine、fd 与孤儿进程泄漏。
 		bootstrap.Cleanup()
+		_ = dbStore.Close(2 * time.Second)
 		return fmt.Errorf("启动失败: %w", err)
 	}
+	rt.ProcessMgr = result.ProcessMgr
+	rt.SeedFromBootstrap(&core.RuntimeSnapshot{
+		Config:          result.Config,
+		Discovery:       result.Discovery,
+		RuntimeRegistry: result.RuntimeRegistry,
+	}, result.StateMachines, result.RestartEngines, result.CancelFuncs)
 
 	// 记录非致命错误
 	for _, e := range result.Errors {
@@ -316,17 +357,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	infof("%s", formatStartupSummary(summary))
 	logStartupSummary(summary)
 
-	// 打开 SQLite 存储层（失败阻止启动，错误含路径与迁移版本）。
-	// A-EXP-001 修复：失败时清理已启动服务与 watcher，避免孤儿进程残留
-	dbStore, err := store.Open(dir)
-	if err != nil {
-		bootstrap.Cleanup()
-		return fmt.Errorf("打开存储失败 (%s): %w", filepath.Join(dir, "data", "supd.db"), err)
-	}
-	// 创建通知路由器（NotificationSink）。
-	notifyRouter := notification.NewRouter(dbStore)
-	executor.SetNotifySink(notifyRouter)
-	// 操作注册表 + RunGateway + 两阶段 OperationRunner。
+	// 操作注册表 + RunGateway + 两阶段 OperationRunner（dbStore/notifyRouter 已前置至 bootstrap.Run 之前）。
 	opRegistry := extension.NewOperationRegistry()
 	opRegistry.Rebuild(result.Discovery)
 	opGateway := extension.NewRunGateway(dispatcher, taskMgr, result.Discovery)
@@ -347,14 +378,18 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// Step 5: 创建并启动 HTTP API 服务器
 	// REQ-F-033 Step 8: 启动 HTTP 服务器
 	apiServer := api.NewServer(cfg)
+	apiServer.SetLogHubs(svcLogHub, runLogHub)
 	// 注入操作中心 Provider（registry/runner/store 最小面）。
 	apiServer.SetOperationProvider(api.NewCoreOperationProvider(opRegistry, opRunner, dbStore))
 	// 注入通知中心 Provider（store 最小面，含 changes epoch/seq）。
 	apiServer.SetNotificationProvider(api.NewCoreNotificationProvider(dbStore))
-	// 虚拟系统管理 Provider（仅元数据与生命周期，不暴露命令执行接口）
+	// 虚拟系统管理 Provider（仅元数据与生命周期，不暴露命令执行接口；读写统一经 ServiceRuntime）
 	vsysProvider := &api.CoreVirtualSystemProvider{
-		BaseDir:   dir,
-		Discovery: result.Discovery,
+		BaseDir:           dir,
+		Discovery:         result.Discovery,
+		Runtime:           rt,
+		ReloadMu:          &applyReloadMu,
+		OnUpdateDiscovery: apiServer.UpdateDiscovery,
 	}
 	apiServer.SetVirtualSystemProvider(vsysProvider)
 
@@ -377,7 +412,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// REQ-D-004: type: on_schedule — 定时触发
 	registerCronJobs(cronScheduler, result.Discovery)
 
-	svcOperator := injectProviders(apiServer, result, cfg, dir, logDir, eventRing, executor, cronScheduler, serviceLifecycleTrigger, supdLifecycleTrigger, dispatcher, taskMgr, ctx, lifecycleLocks)
+	svcOperator := injectProviders(apiServer, result, cfg, dir, logDir, eventRing, executor, cronScheduler, serviceLifecycleTrigger, supdLifecycleTrigger, dispatcher, taskMgr, ctx, lifecycleLocks, rt, historyStore)
 	// NEW-02：打通 Bootstrap 启动的 autostart 服务日志器热更新
 	svcOperator.OnUpdateExternalLoggers = bootstrap.UpdateServiceLoggers
 	// 服务侧通知接入落库路由（API 启动/重启的服务 stdout ::notify:: 入 store）。
@@ -498,7 +533,24 @@ func runRun(cmd *cobra.Command, args []string) error {
 	})
 
 	apiServer.SetGuardEngines(snapEngine, orphanGuard, storageGuard)
-	orphanGuardRef = orphanGuard
+	orphanGuardRef.Store(orphanGuard)
+	rt.Hooks.OnPreStop = func(pCtx context.Context, svcName string) error {
+		pid := 0
+		if p, ok := rt.ProcessMgr.Get(svcName); ok && p != nil {
+			pid = p.PID()
+		}
+		serviceLifecycleTrigger.OnPreStop(pCtx, svcName, pid)
+		return nil
+	}
+	rt.Hooks.OnAfterStop = func(pCtx context.Context, svcName string) {
+		orphanGuard.CleanupForService(pCtx, svcName)
+		orphanGuard.NotifyLifecycleEvent("service_stop:" + svcName)
+	}
+	rt.Hooks.OnServiceUnloaded = func(svcName string) {
+		svcOperator.CloseLogger(svcName)
+		bootstrap.CloseServiceLogger(svcName)
+		storageGuard.ForgetService(svcName)
+	}
 	vsysProvider.GetOrphanCounts = orphanGuard.OrphansByVirtualSystem
 	vsysProvider.OnBeforeSystemDelete = func(sysName string) {
 		orphanGuard.CleanupForSystem(context.Background(), sysName)
@@ -621,6 +673,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 	})
 	shutdownCoord.SetLifecycleLockAcquirer(lifecycleLocks.Lock)
+	shutdownCoord.SetRuntime(rt)
 	shutdownCoord.SetOrphanSweeper(func(sCtx context.Context) {
 		orphanGuard.ShutdownSweep(sCtx)
 	})
@@ -637,6 +690,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if newCfg == nil {
 			return
 		}
+		rt.UpdateConfig(newCfg)
 		var discRuntimes map[string]string
 		if curDisc := svcOperator.GetDiscovery(); curDisc != nil {
 			discRuntimes = curDisc.Runtimes
@@ -654,14 +708,20 @@ func runRun(cmd *cobra.Command, args []string) error {
 		if taskMgr != nil && newCfg.Settings.RunHistoryRetentionSeconds > 0 {
 			taskMgr.SetRetentionDuration(time.Duration(newCfg.Settings.RunHistoryRetentionSeconds) * time.Second)
 		}
+		if evWriter != nil {
+			evWriter.SetRotation(newCfg.Settings.LogMaxSizeMB, newCfg.Settings.LogMaxFiles)
+		}
+		if storageGuard != nil {
+			storageGuard.NotifyPolicyChanged()
+		}
 	})
 	apiServer.SetReloadCallback(func(source string) *api.ReloadCallbackResult {
 		return applyReload(result, dir, logDir, reloadMgr,
 			serviceLifecycleTrigger, supdLifecycleTrigger,
-			cronScheduler, eventRing, source, apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+			cronScheduler, eventRing, source, apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper, rt, storageGuard, evWriter)
 	})
 	go handleWatcherEvents(result.Watcher, reloadMgr, result, dir, logDir,
-		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+		serviceLifecycleTrigger, supdLifecycleTrigger, cronScheduler, eventRing, apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper, rt, storageGuard, evWriter)
 
 	infof("supd 运行中 (按 Ctrl+C 停止)")
 
@@ -674,7 +734,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			// N-04-001: 同时更新 API Server providers 的 Discovery 引用
 			applyReload(result, dir, logDir, reloadMgr,
 				serviceLifecycleTrigger, supdLifecycleTrigger,
-				cronScheduler, eventRing, "sighup", apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+				cronScheduler, eventRing, "sighup", apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper, rt, storageGuard, evWriter)
 		case <-ctx.Done():
 			infof("收到退出信号或服务器停止，开始退出...")
 			goto shutdown
@@ -703,9 +763,11 @@ shutdown:
 	defer graceCancel()
 
 	// ShutdownCoordinator 统一执行：pre_shutdown → draining/cron → 服务 → 扩展 → HTTP → watcher。
+	rt.BeginShutdown(graceCtx)
 	if err := shutdownCoord.GracefulShutdown(graceCtx); err != nil {
 		slog.Error("优雅退出出错", "error", err)
 	}
+	rt.WaitUnloads(graceCtx)
 
 	// R-02-001 修复：先停止护卫协程（Stop 幂等），确保收尾通知不再写入已关闭的 dbStore
 	orphanGuard.Stop()
@@ -728,31 +790,30 @@ shutdown:
 	}
 
 	infof("supd 已退出")
+	// 五轮 #7 / A-07-EX-01：显式按序关闭 ServiceLogHub → events.log → supd.log，确保最后 64KB 落盘
+	closeLogHub()
+	closeEvWriter()
+	if cerr := logging.CloseSupdLogger(); cerr != nil {
+		slog.Warn("关闭 supd.log 失败", "error", cerr)
+	}
 	return nil
 }
 
 // injectProviders 将 BootstrapResult 中的组件注入到 API Server
 // REQ-F-033 Step 8: HTTP 服务器依赖注入
 // taskMgr 在调用本函数前已创建并注入给 LifecycleTrigger（确保 Bootstrap 阶段触发的回调能记录历史）
-func injectProviders(server *api.Server, result *core.BootstrapResult, cfg *config.Config, baseDir string, logDir string, eventRing *api.EventRingBuffer, executor *extension.Executor, cronScheduler *extension.CronScheduler, serviceLifecycleTrigger *extension.ServiceLifecycleTrigger, supdLifecycleTrigger *extension.SupdLifecycleTrigger, dispatcher *extension.Dispatcher, taskMgr *extension.TaskManager, appCtx context.Context, lifecycleLocks *core.LifecycleLocks) *api.CoreServiceOperator {
+func injectProviders(server *api.Server, result *core.BootstrapResult, cfg *config.Config, baseDir string, logDir string, eventRing *api.EventRingBuffer, executor *extension.Executor, cronScheduler *extension.CronScheduler, serviceLifecycleTrigger *extension.ServiceLifecycleTrigger, supdLifecycleTrigger *extension.SupdLifecycleTrigger, dispatcher *extension.Dispatcher, taskMgr *extension.TaskManager, appCtx context.Context, lifecycleLocks *core.LifecycleLocks, rt *core.ServiceRuntime, historyStore *api.ServiceHistoryStore) *api.CoreServiceOperator {
 	startTime := time.Now()
 
 	pathValidator := api.NewPathValidator(baseDir)
-	// 将日志目录加入白名单（只读），允许文件浏览器查看日志
-	if logDir != "" {
-		pathValidator.AddAllowedPath(logDir)
-	}
 
 	// 将 TaskManager 注入 CronScheduler，使 cron 触发的执行能记录到历史
 	// LifecycleTrigger 的注入已在 Bootstrap 之前完成（见上方 runRun 函数）
 	cronScheduler.SetTaskManager(taskMgr)
 
-	// 创建服务历史记录存储
-	historyStore := api.NewServiceHistoryStore()
-
 	// 创建 CoreServiceOperator，持有引用以设置 cancelFuncs
 	// EX-2 修复：StateProvider、ServiceOperator 与热重载共享同一把 RWMutex 保护 StateMachines/RestartEngines
-	sharedStateMu := &sync.RWMutex{}
+	sharedStateMu := rt.StateMu()
 	svcOperator := &api.CoreServiceOperator{
 		ProcessMgr:              result.ProcessMgr,
 		StateMachines:           result.StateMachines,
@@ -766,6 +827,10 @@ func injectProviders(server *api.Server, result *core.BootstrapResult, cfg *conf
 		EventPublisher:          eventRing,             // 修复：API 启动的服务需要发布 service_died/exited 事件
 		RestartEngines:          result.RestartEngines, // 修复：共享重启引擎 map
 		LifecycleLocks:          lifecycleLocks,
+		ConcurrencyMgr:          dispatcher.GetConcurrencyManager(),
+		TaskProvider:            &api.CoreTaskProvider{TaskMgr: taskMgr, LogDir: logDir},
+		LogHub:                  rt.LogHub,
+		Runtime:                 rt,
 	}
 	// 从 Bootstrap 传递 cancel context（用于停止退避等待中的服务）
 	svcOperator.SetCancelFuncs(result.CancelFuncs)
@@ -802,6 +867,7 @@ func injectProviders(server *api.Server, result *core.BootstrapResult, cfg *conf
 			Config:         cfg,
 			StartTime:      startTime,
 			RestartEngines: result.RestartEngines, // D-05-001 修复：传入重启引擎以获取实际重启次数
+			Runtime:        rt,
 		},
 		svcOperator,
 		&api.CoreExtensionProvider{
@@ -836,10 +902,25 @@ func injectProviders(server *api.Server, result *core.BootstrapResult, cfg *conf
 			Version:   Version,
 		},
 		&api.OsFileProvider{
-			BaseDir:       baseDir,
-			PathValidator: pathValidator,
-			HistoryDir:    filepath.Join(baseDir, "history"),
-			MaxVersions:   cfg.Settings.FileHistoryVersions,
+			BaseDir: func() string {
+				if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+					return resolved
+				}
+				return filepath.Clean(baseDir)
+			}(),
+			PathValidator:  pathValidator,
+			HistoryDir:     filepath.Join(baseDir, "history"),
+			MaxVersions:    cfg.Settings.FileHistoryVersions,
+			EnvFilesGetter: func() []string {
+				if rt == nil {
+					return nil
+				}
+				snap := rt.Snapshot()
+				if snap == nil || snap.Config == nil {
+					return nil
+				}
+				return snap.Config.EnvFiles
+			},
 		},
 		&api.ConfigAuthProvider{
 			AuthToken: cfg.Settings.AuthToken,

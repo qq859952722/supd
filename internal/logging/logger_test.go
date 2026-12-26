@@ -500,9 +500,13 @@ func TestServiceLogger_DisabledLazyOpen(t *testing.T) {
 	logger.SetEnabled(true)
 	logger.WriteLine("info", "after enable")
 
-	logger.writerMu.RLock()
-	w := logger.writer
-	logger.writerMu.RUnlock()
+	slot := logger.hub.getSlot(logger.name)
+	if slot == nil {
+		t.Fatal("expected service log slot to exist")
+	}
+	slot.mu.Lock()
+	w := slot.writer
+	slot.mu.Unlock()
 	if w == nil {
 		t.Fatal("expected lazy writer to be initialized after enable + write")
 	}

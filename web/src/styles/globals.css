@@ -114,10 +114,10 @@
   --color-text-secondary: #475569;
   --color-text-tertiary: #64748b; /* E-06-01 修复：提升浅色模式对比度至 WCAG AA (>= 4.5:1) */
   --color-text-inverse: #f8fafc;
-  --color-text-error: #dc2626;
-  --color-text-success: #15803d;
-  --color-text-warning: #b45309;
-  --color-text-info: #0e7490;
+  --color-text-error: #b91c1c;
+  --color-text-success: #166534;
+  --color-text-warning: #92400e;
+  --color-text-info: #155e75;
 
   --color-border-primary: #e2e8f0;
   --color-border-secondary: #cbd5e1;

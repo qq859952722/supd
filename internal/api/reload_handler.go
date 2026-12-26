@@ -85,12 +85,18 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 		status = "partial"
 	}
 
-	respondJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"status":            status,
 		"message":           "configuration reloaded",
 		"services":          len(newDiscovery.Services),
 		"global_extensions": len(newDiscovery.GlobalExts),
 		"scan_errors":       errCount,
 		"error_details":     errDetails,
-	})
+	}
+	if s.reloadManager != nil {
+		if pendingRestart := s.reloadManager.PendingSupdRestartFields(); len(pendingRestart) > 0 {
+			resp["pending_restart_fields"] = pendingRestart
+		}
+	}
+	respondJSON(w, http.StatusOK, resp)
 }

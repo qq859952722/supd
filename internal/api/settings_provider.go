@@ -172,6 +172,9 @@ func (p *ConfigSettingsProvider) UpdateEnv(envFile *config.EnvFile) error {
 	if envFile == nil {
 		return nil
 	}
+	if err := config.ValidateEnv(envFile); err != nil {
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, err.Error())
+	}
 	envPath := filepath.Join(p.BaseDir, "env", "00-base.yaml")
 	data, err := yaml.Marshal(envFile)
 	if err != nil {
@@ -203,6 +206,9 @@ func (p *ConfigSettingsProvider) GetRuntimesConfig() map[string]string {
 }
 
 func (p *ConfigSettingsProvider) UpdateRuntimesConfig(runtimes map[string]string) error {
+	if err := config.ValidateRuntimes(runtimes); err != nil {
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, err.Error())
+	}
 	p.mu.Lock()
 	candidate := cloneConfig(p.Config)
 	candidate.Runtimes = runtimes
@@ -228,6 +234,9 @@ func (p *ConfigSettingsProvider) GetEnvFiles() []string {
 // UpdateEnvFiles 更新全局环境变量文件加载顺序
 // REQ-D-006: env_files 不影响已运行服务；新启动的服务用新 env
 func (p *ConfigSettingsProvider) UpdateEnvFiles(files []string) error {
+	if err := config.ValidatePathList("env_files", files); err != nil {
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, err.Error())
+	}
 	p.mu.Lock()
 	candidate := cloneConfig(p.Config)
 	candidate.EnvFiles = files
@@ -253,6 +262,9 @@ func (p *ConfigSettingsProvider) GetExtensionDirs() []string {
 // UpdateExtensionDirs 更新全局扩展目录
 // 注意：更改后需要重新扫描扩展，扩展列表会变化
 func (p *ConfigSettingsProvider) UpdateExtensionDirs(dirs []string) error {
+	if err := config.ValidatePathList("extension_dirs", dirs); err != nil {
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, err.Error())
+	}
 	p.mu.Lock()
 	candidate := cloneConfig(p.Config)
 	candidate.ExtensionDirs = dirs
@@ -278,6 +290,9 @@ func (p *ConfigSettingsProvider) GetDefaults() config.DefaultRestart {
 // UpdateDefaults 更新全局默认重启策略
 // REQ-2.4.6: defaults.restart 立即生效
 func (p *ConfigSettingsProvider) UpdateDefaults(defaults config.DefaultRestart) error {
+	if err := config.ValidateRestartDefaults(&defaults.Restart); err != nil {
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, err.Error())
+	}
 	p.mu.Lock()
 	candidate := cloneConfig(p.Config)
 	candidate.Defaults = defaults

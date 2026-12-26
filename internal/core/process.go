@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -54,14 +55,16 @@ func IsManagedPID(pid int) bool {
 	return ok
 }
 
-// ListManagedPIDs 返回当前受管子进程 PID 快照，供孤儿巡检器排除受管树。
+// ListManagedPIDs 返回当前受管子进程 PID 快照，供孤儿巡检器排除受管树（B-04 补 managedSpawnMu 屏障）。
 func ListManagedPIDs() map[int]struct{} {
+	managedSpawnMu.Lock()
 	managedPIDMu.RLock()
-	defer managedPIDMu.RUnlock()
 	out := make(map[int]struct{}, len(managedPIDSet))
 	for pid := range managedPIDSet {
 		out[pid] = struct{}{}
 	}
+	managedPIDMu.RUnlock()
+	managedSpawnMu.Unlock()
 	return out
 }
 
@@ -132,6 +135,8 @@ type Process struct {
 	pgid           int
 	mountNSInode   uint64        // 进程所属 Mount Namespace inode（隔离服务血缘溯源）
 	startTime      time.Time     // 进程启动时间
+	startTimeTicks int64         // 启动时刻 /proc/<pid>/stat starttime（防 PID 复用误杀，H-07-01）
+	exited         atomic.Bool   // Wait() 已回收后置 true，避免向复用 PID 补发信号（H-07-01）
 	done           chan struct{} // 进程退出信号
 	stdout         io.ReadCloser
 	stderr         io.ReadCloser
@@ -206,16 +211,18 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 
+	ticks, _ := readProcStartTimeTicks(cmd.Process.Pid)
 	p := &Process{
-		name:         name,
-		cmd:          cmd,
-		pid:          cmd.Process.Pid,
-		pgid:         cmd.Process.Pid, // Setpgid=true 时 PGID == PID
-		mountNSInode: readMountNSInode(cmd.Process.Pid),
-		startTime:    time.Now(),
-		done:         make(chan struct{}),
-		stdout:       stdoutR,
-		stderr:       stderrR,
+		name:           name,
+		cmd:            cmd,
+		pid:            cmd.Process.Pid,
+		pgid:           cmd.Process.Pid, // Setpgid=true 时 PGID == PID
+		mountNSInode:   readMountNSInode(cmd.Process.Pid),
+		startTime:      time.Now(),
+		startTimeTicks: ticks,
+		done:           make(chan struct{}),
+		stdout:         stdoutR,
+		stderr:         stderrR,
 	}
 
 	return p, nil
@@ -226,6 +233,7 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 // 安全：多次调用不会 panic，后续调用返回首次结果
 func (p *Process) Wait() (exitCode int, signaled bool, sig syscall.Signal) {
 	p.waitOnce.Do(func() {
+		defer p.exited.Store(true)
 		defer close(p.done)
 		defer UnregisterManagedPID(p.pid)
 		err := p.cmd.Wait()
@@ -265,6 +273,9 @@ func (p *Process) Wait() (exitCode int, signaled bool, sig syscall.Signal) {
 // SendSignal 向进程组发送信号
 // REQ-F-006: 使用 syscall.Kill(-pgid, sig) 发到整个进程组
 func (p *Process) SendSignal(sig syscall.Signal) error {
+	if p == nil || p.pgid <= 0 {
+		return fmt.Errorf("process: invalid pgid")
+	}
 	// B-01-002 修复：发送信号前检查进程是否已退出，缩小 PID/PGID 复用误杀窗口
 	select {
 	case <-p.done:
@@ -278,9 +289,34 @@ func (p *Process) SendSignal(sig syscall.Signal) error {
 	return nil
 }
 
+// KillPIDVerified 校验进程尚未退出且 /proc/<pid>/stat starttime 一致后向主 PID 发信号（H-07-01 防 PID 复用误杀）。
+func (p *Process) KillPIDVerified(sig syscall.Signal) error {
+	if p == nil || p.pid <= 0 || p.exited.Load() {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return nil
+	default:
+	}
+	if p.startTimeTicks > 0 {
+		curTicks, ok := readProcStartTimeTicks(p.pid)
+		if !ok || curTicks != p.startTimeTicks {
+			return nil
+		}
+	}
+	if err := syscall.Kill(p.pid, sig); err != nil && err != syscall.ESRCH {
+		return err
+	}
+	return nil
+}
+
 // KillProcessGroup 强制杀死进程组（SIGKILL）
 // REQ-F-006: 使用 syscall.Kill(-pgid, SIGKILL) 强制杀死整个进程组
 func (p *Process) KillProcessGroup() error {
+	if p == nil || p.pgid <= 0 {
+		return fmt.Errorf("process: invalid pgid")
+	}
 	select {
 	case <-p.done:
 		return fmt.Errorf("process %s: already exited (pgid %d)", p.name, p.pgid)

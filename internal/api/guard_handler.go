@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	stderrors "errors"
 	"io"
@@ -54,16 +55,33 @@ func (s *Server) handleGetOrphans(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, resp)
 }
 
+// decodeGuardBody 统一解码 guard 端点请求体：MaxBytesReader 超限映射 413，其余解码失败映射 400。
+// allowEmptyBody=true 时把 io.EOF（chunked 空体 ContentLength=-1）视为合法空请求。
+func decodeGuardBody(w http.ResponseWriter, r *http.Request, dst any, allowEmptyBody bool) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, guardMaxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		if allowEmptyBody && stderrors.Is(err, io.EOF) {
+			return true
+		}
+		var maxErr *http.MaxBytesError
+		if stderrors.As(err, &maxErr) {
+			respondError(w, errors.ErrFileTooLarge, "request body too large")
+			return false
+		}
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return false
+	}
+	return true
+}
+
 // handleKillOrphans POST /api/system/orphans/kill
 func (s *Server) handleKillOrphans(w http.ResponseWriter, r *http.Request) {
 	if s.orphanGuard == nil {
 		respondError(w, errors.ErrInternal, "orphan guard not configured")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, guardMaxBodyBytes)
 	var req OrphanKillRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	if !decodeGuardBody(w, r, &req, false) {
 		return
 	}
 	if len(req.Targets) == 0 && req.Scope != "residual" && req.Scope != "all" {
@@ -80,10 +98,8 @@ func (s *Server) handleIgnoreOrphan(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInternal, "orphan guard not configured")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, guardMaxBodyBytes)
 	var req OrphanIgnoreRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	if !decodeGuardBody(w, r, &req, false) {
 		return
 	}
 	if req.Temporary && req.PID <= 0 {
@@ -147,20 +163,21 @@ func (s *Server) handleRefreshStorage(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInternal, "storage guard not configured")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, guardMaxBodyBytes)
 	var req StorageRefreshRequest
-	// D-03-001 修复：使用 json.Decoder 识别 io.EOF 空体，兼容 chunked 传输空请求体（ContentLength=-1）
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !stderrors.Is(err, io.EOF) {
-		var maxErr *http.MaxBytesError
-		if stderrors.As(err, &maxErr) {
-			respondError(w, errors.ErrFileTooLarge, "request body too large")
-			return
-		}
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	// D-03-001 修复：识别 io.EOF 空体，兼容 chunked 传输空请求体（ContentLength=-1）
+	if !decodeGuardBody(w, r, &req, true) {
 		return
 	}
-	entries, err := s.storageGuard.RefreshService(strings.TrimSpace(req.Service))
+	entries, err := s.storageGuard.RefreshServiceCtx(r.Context(), strings.TrimSpace(req.Service))
 	if err != nil {
+		if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
+			respondError(w, errors.ErrServiceBusy, err.Error())
+			return
+		}
+		if strings.Contains(err.Error(), "unavailable") {
+			respondError(w, errors.ErrInternal, err.Error())
+			return
+		}
 		respondError(w, errors.ErrServiceNotFound, err.Error())
 		return
 	}

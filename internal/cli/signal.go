@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/spf13/cobra"
 )
@@ -29,7 +30,7 @@ func runSignal(cmd *cobra.Command, args []string) error {
 
 	body := map[string]string{"signal": sig}
 	var result map[string]any
-	if err := client.PostJSON("/api/services/"+name+"/signal", body, &result); err != nil {
+	if err := client.PostJSON("/api/services/"+url.PathEscape(name)+"/signal", body, &result); err != nil {
 		return fmt.Errorf("发送信号 %s 到服务 %s 失败: %w", sig, name, err)
 	}
 	infof("已发送信号 %s 到服务 %s", sig, name)

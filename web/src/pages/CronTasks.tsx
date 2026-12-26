@@ -9,11 +9,12 @@ import { Button } from '@/components/ui/Button'
 import { SkeletonTable } from '@/components/ui/Skeleton'
 import { toast } from '@/components/ui/Toast'
 import { t } from '@/lib/i18n'
-import { RefreshCw, Play, X, Loader2, CheckCircle, XCircle, AlertTriangle, AlertCircle, Ban, FileText, ChevronRight, ChevronDown, Settings, Clock } from 'lucide-react'
+import { RefreshCw, Play, X, Loader2, CheckCircle, XCircle, AlertTriangle, Zap, Ban, FileText, ChevronRight, ChevronDown, Settings, Clock } from 'lucide-react'
 import { useState, useRef, useEffect, useCallback, Fragment } from 'react'
 import { useNavigate } from 'react-router'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { getErrorMessage } from '@/lib/error-utils'
+import { getTaskStatusMeta } from '@/lib/task-status'
 import type { ExtSummary, RunResult } from '@/types/extension'
 
 // CronEntryInfo — GET /api/cron 返回结构
@@ -79,8 +80,8 @@ function statusIcon(state: string) {
     case 'failed':
       return <XCircle className="h-4 w-4 text-[var(--color-text-error)]" />
     case 'killed':
-      // F-04-002: killed = 系统强制杀死（达到 max_retries 或 SIGKILL），用 AlertCircle + 警告色与 failed 区分
-      return <AlertCircle className="h-4 w-4 text-[var(--color-accent-warning)]" />
+      // F-04-002: killed = 系统强制杀死（达到 max_retries 或 SIGKILL），用 Zap + 警告色与 failed 区分
+      return <Zap className="h-4 w-4 text-[var(--color-text-warning)]" />
     case 'timeout':
       // timeout = 系统超时，警告色
       return <AlertTriangle className="h-4 w-4 text-[var(--color-text-warning)]" />
@@ -174,25 +175,20 @@ function RunFeedbackDrawer({
                 <Loader2 className="h-5 w-5 animate-spin text-[var(--color-brand-primary)]" />
                 <span className="text-sm font-medium text-[var(--color-text-primary)]">执行中...</span>
               </>
-            ) : feedback.result ? (
-              <>
-                {statusIcon(feedback.result.state)}
-                <span className="text-sm font-medium text-[var(--color-text-primary)]">
-                  {feedback.result.state}
-                </span>
-                <Badge
-                  variant={
-                    feedback.result.state === 'success'
-                      ? 'success'
-                      : feedback.result.state === 'failed' || feedback.result.state === 'killed'
-                        ? 'danger'
-                        : 'warning'
-                  }
-                >
-                  {feedback.result.state}
-                </Badge>
-              </>
-            ) : (
+            ) : feedback.result ? (() => {
+              const meta = getTaskStatusMeta(feedback.result.state)
+              return (
+                <>
+                  {statusIcon(feedback.result.state)}
+                  <span className="text-sm font-medium text-[var(--color-text-primary)]">
+                    {meta.label}
+                  </span>
+                  <Badge variant={meta.variant}>
+                    {meta.label}
+                  </Badge>
+                </>
+              )
+            })() : (
               <>
                 <XCircle className="h-5 w-5 text-[var(--color-text-error)]" />
                 <span className="text-sm font-medium text-[var(--color-text-error)]">执行失败</span>
@@ -639,21 +635,10 @@ export default function CronTasksPage() {
                         {lastRunAt ? new Date(lastRunAt).toLocaleString('zh-CN') : '-'}
                       </TableCell>
                       <TableCell>
-                        {lastStatus ? (
-                          <Badge
-                            variant={
-                              lastStatus === 'success'
-                                ? 'success'
-                                : lastStatus === 'failed' || lastStatus === 'killed'
-                                  ? 'danger'
-                                  : lastStatus === 'timeout' || lastStatus === 'canceled'
-                                    ? 'warning'
-                                    : 'default'
-                            }
-                          >
-                            {lastStatus}
-                          </Badge>
-                        ) : (
+                        {lastStatus ? (() => {
+                          const meta = getTaskStatusMeta(lastStatus)
+                          return <Badge variant={meta.variant}>{meta.label}</Badge>
+                        })() : (
                           <span className="text-xs text-[var(--color-text-tertiary)]">-</span>
                         )}
                       </TableCell>
@@ -738,20 +723,15 @@ export default function CronTasksPage() {
                                     {taskHistory.slice(0, 20).map((run) => (
                                       <TableRow key={run.run_id}>
                                         <TableCell>
-                                          <Badge
-                                            variant={
-                                              run.state === 'success'
-                                                ? 'success'
-                                                : run.state === 'failed' || run.state === 'killed'
-                                                  ? 'danger'
-                                                  : run.state === 'running'
-                                                    ? 'info'
-                                                    : 'warning'
-                                            }
-                                          >
-                                            {statusIcon(run.state)}
-                                            {run.state}
-                                          </Badge>
+                                          {(() => {
+                                            const meta = getTaskStatusMeta(run.state)
+                                            return (
+                                              <Badge variant={meta.variant}>
+                                                {statusIcon(run.state)}
+                                                {meta.label}
+                                              </Badge>
+                                            )
+                                          })()}
                                         </TableCell>
                                         <TableCell className="text-xs whitespace-nowrap font-mono" title={run.started_at ? `${run.started_at} (RFC3339 原始值，显示转换为本地时区)` : ''}>{run.started_at ? new Date(run.started_at).toLocaleString('zh-CN') : '-'}</TableCell>
                                         <TableCell className="text-xs whitespace-nowrap font-mono" title={run.finished_at ? `${run.finished_at} (RFC3339 原始值，显示转换为本地时区)` : ''}>{run.finished_at ? new Date(run.finished_at).toLocaleString('zh-CN') : '-'}</TableCell>

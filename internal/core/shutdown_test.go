@@ -305,20 +305,30 @@ func TestShutdown_SignalDuringStartup(t *testing.T) {
 
 	sc := NewShutdownCoordinator(pm, dg, sms, stopCfgs, 30)
 
-	// 先请求关机
+	// 先请求关机（使用 channel 同步替代固定 Sleep，WP8GAP-11）
+	started := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		time.Sleep(100 * time.Millisecond)
+		close(started)
 		sc.GracefulShutdown(context.Background())
+		close(done)
 	}()
 
-	// 模拟启动流程检查ShutdownRequested
-	time.Sleep(200 * time.Millisecond)
+	<-started
+	deadline := time.Now().Add(2 * time.Second)
+	for !sc.ShutdownRequested() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !sc.ShutdownRequested() {
 		t.Error("ShutdownRequested() should return true after GracefulShutdown is called")
 	}
 
 	// 等待关机完成
-	time.Sleep(2 * time.Second)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("GracefulShutdown timed out")
+	}
 }
 
 // TestShutdown_ShutdownRequestedFlag ShutdownRequested标志测试

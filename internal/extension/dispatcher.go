@@ -678,13 +678,23 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 		case TaskTimeout:
 			eventType = "extension_timeout"
 		}
-		pub.Publish(eventType, map[string]any{
+		payload := map[string]any{
 			"run_id":    result.RunID,
 			"extension": result.ExtensionName,
 			"action":    result.ActionID,
 			"state":     string(result.State),
 			"exit_code": result.ExitCode,
-		})
+		}
+		if !result.StartedAt.IsZero() && !result.FinishedAt.IsZero() {
+			payload["duration_ms"] = result.FinishedAt.Sub(result.StartedAt).Milliseconds()
+		}
+		if result.State == TaskTimeout && meta != nil && meta.TimeoutSeconds > 0 {
+			payload["timeout_seconds"] = meta.TimeoutSeconds
+		}
+		if (result.State == TaskFailed || result.State == TaskCanceled) && result.ResultMsg != "" {
+			payload["error"] = result.ResultMsg
+		}
+		pub.Publish(eventType, payload)
 	}
 
 	// C-05-005 修复：接入 failure_handler，记录扩展执行失败

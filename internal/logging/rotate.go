@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,8 +31,57 @@ type RotatingLogWriter struct {
 	flushInterval time.Duration
 	stopCh        chan struct{}
 	flushDone     chan struct{}
+	flushReqCh    chan struct{}
+	hookMu        sync.RWMutex
+	onFlushed     func()
+	hasWaiters    func() bool
 	stopOnce      sync.Once
 	closed        bool
+}
+
+func (r *RotatingLogWriter) setFlushHooks(onFlushed func(), hasWaiters func() bool) {
+	r.hookMu.Lock()
+	r.onFlushed = onFlushed
+	r.hasWaiters = hasWaiters
+	r.hookMu.Unlock()
+}
+
+func (r *RotatingLogWriter) notifyFlushed() {
+	r.hookMu.RLock()
+	fn := r.onFlushed
+	r.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (r *RotatingLogWriter) requestFlushIfWaited() {
+	if r.flushReqCh == nil {
+		return
+	}
+	r.hookMu.RLock()
+	hw := r.hasWaiters
+	r.hookMu.RUnlock()
+	if hw == nil || !hw() {
+		return
+	}
+	select {
+	case r.flushReqCh <- struct{}{}:
+	default:
+	}
+}
+
+// Dropped 返回因磁盘满内存缓冲溢出而丢弃的日志行数（G-01-02）。
+func (r *RotatingLogWriter) Dropped() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.diskBuffer == nil {
+		return 0
+	}
+	return r.diskBuffer.Dropped()
 }
 
 // NewRotatingLogWriter 创建带轮转功能的日志写入器
@@ -63,6 +113,7 @@ func newRotatingLogWriterWithInterval(path string, maxSizeMB, maxFiles int, flus
 		flushInterval: flushInterval,
 		stopCh:        make(chan struct{}),
 		flushDone:     make(chan struct{}),
+		flushReqCh:    make(chan struct{}, 1),
 	}
 
 	writer, err := r.openWriter(path)
@@ -104,6 +155,16 @@ func (r *RotatingLogWriter) flushLoop() {
 		select {
 		case <-ticker.C:
 			r.flushOnce()
+		case <-r.flushReqCh:
+			// 有长轮询等待者时 50ms 合并防抖刷盘（G-02-01）
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-r.stopCh:
+				timer.Stop()
+				return
+			}
+			r.flushOnce()
 		case <-r.stopCh:
 			return
 		}
@@ -141,11 +202,12 @@ func (r *RotatingLogWriter) flushAndBufferLocked() bool {
 
 func (r *RotatingLogWriter) flushOnce() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed || r.writer == nil {
+		r.mu.Unlock()
 		return
 	}
 	if !r.flushAndBufferLocked() {
+		r.mu.Unlock()
 		return
 	}
 	if r.diskBuffer.Len() > 0 {
@@ -153,6 +215,8 @@ func (r *RotatingLogWriter) flushOnce() {
 			r.rotateIfNeeded(n)
 		}
 	}
+	r.mu.Unlock()
+	r.notifyFlushed()
 }
 
 // drainDiskBufferLocked 在持锁状态下尽力将 diskBuffer 按序直写落盘，返回本次写出的字节数。
@@ -188,10 +252,11 @@ func (r *RotatingLogWriter) drainDiskBufferLocked() int {
 // G-01-2 修复：用内存计数器替代每条日志 os.Stat，校准阈值 1MB
 // G-01-001: 写入失败降级到内存缓冲（REQ-E-008），写入成功后 flush 缓冲
 func (r *RotatingLogWriter) Write(line []byte) (int, error) {
+	var autoFlushed bool
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	if r.closed {
+		r.mu.Unlock()
 		return 0, nil
 	}
 
@@ -203,8 +268,9 @@ func (r *RotatingLogWriter) Write(line []byte) (int, error) {
 			r.diskBuffer.Add(string(line))
 			if time.Since(r.lastWarnTime) >= 30*time.Second {
 				r.lastWarnTime = time.Now()
-				stderrWarn("log writer unavailable after rotate, buffered to memory", err)
+				stderrWarn(fmt.Sprintf("log writer unavailable after rotate, buffered=%d dropped=%d", r.diskBuffer.Len(), r.diskBuffer.Dropped()), err)
 			}
+			r.mu.Unlock()
 			return 0, nil
 		}
 	}
@@ -214,44 +280,55 @@ func (r *RotatingLogWriter) Write(line []byte) (int, error) {
 	if r.diskBuffer.Len() > 0 {
 		if drainedBytes := r.drainDiskBufferLocked(); drainedBytes > 0 {
 			r.rotateIfNeeded(drainedBytes)
+			autoFlushed = true
 		}
 		if r.diskBuffer.Len() > 0 {
 			// 磁盘仍不可写：当前行直接入缓冲，保持时间顺序且保留最近 1000 行
 			r.diskBuffer.Add(string(line))
+			r.mu.Unlock()
 			return 0, nil
 		}
 		if r.writer == nil {
 			r.diskBuffer.Add(string(line))
+			r.mu.Unlock()
 			return 0, nil
 		}
 	}
 
 	n, failedPending, err := r.writer.writeWithPending(line)
 	if err != nil {
-		// G-01-001 / G-01-01: 写入或自动刷盘失败（可能磁盘满），先补存未落盘历史缓冲，再存当前行
+		// G-01-001 / G-01-01 / G-01-02: 写入或自动刷盘失败（可能磁盘满），先补存未落盘历史缓冲，再存当前行
 		r.bufferFailedBytesLocked(failedPending)
 		r.diskBuffer.Add(string(line))
 		if time.Since(r.lastWarnTime) >= 30*time.Second {
 			r.lastWarnTime = time.Now()
-			stderrWarn(fmt.Sprintf("log write failed (%s), buffered=%d", r.currentPath, r.diskBuffer.Len()), err)
+			stderrWarn(fmt.Sprintf("log write failed (%s), buffered=%d dropped=%d", r.currentPath, r.diskBuffer.Len(), r.diskBuffer.Dropped()), err)
 		}
+		r.mu.Unlock()
 		return 0, nil
 	}
 
+	if r.writer.buf.Buffered() == 0 {
+		autoFlushed = true
+	}
 	r.rotateIfNeeded(n)
+	r.mu.Unlock()
+
+	if autoFlushed {
+		r.notifyFlushed()
+	} else {
+		r.requestFlushIfWaited()
+	}
 
 	return n, nil
 }
 
-// SetRotation 并发安全更新轮转参数（K-04-1 热重载立即生效）。
+// SetRotation 并发安全更新轮转参数（<=0 自动恢复默认值 10/5，消除删配额后粘滞）。
 func (r *RotatingLogWriter) SetRotation(maxSizeMB, maxFiles int) {
+	ms, mf := normalizeRotation(maxSizeMB, maxFiles)
 	r.mu.Lock()
-	if maxSizeMB > 0 {
-		r.maxSizeMB = maxSizeMB
-	}
-	if maxFiles > 0 {
-		r.maxFiles = maxFiles
-	}
+	r.maxSizeMB = ms
+	r.maxFiles = mf
 	r.mu.Unlock()
 }
 
@@ -269,14 +346,23 @@ func (r *RotatingLogWriter) Close() error {
 	r.stopFlushLoop()
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.writer == nil {
-		return nil
+	var bufErr error
+	if r.writer != nil {
+		r.drainDiskBufferLocked()
 	}
-	r.drainDiskBufferLocked()
-	err := r.writer.Close()
+	if rem := r.diskBuffer.Len(); rem > 0 {
+		bufErr = fmt.Errorf("log close (%s): %d buffered lines not flushed to disk (dropped=%d)", r.currentPath, rem, r.diskBuffer.Dropped())
+		stderrWarn("disk buffer still non-empty on close", bufErr)
+	}
+	if r.writer == nil {
+		r.mu.Unlock()
+		return bufErr
+	}
+	closeErr := r.writer.Close()
 	r.writer = nil
-	return err
+	r.mu.Unlock()
+	r.notifyFlushed()
+	return errors.Join(bufErr, closeErr)
 }
 
 // Path 返回当前日志文件路径

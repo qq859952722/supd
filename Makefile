@@ -6,14 +6,25 @@ VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "
 BUILD_TIME := $(shell date -u +%Y%m%d)
 LDFLAGS    := -ldflags "-X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME)"
 
-.PHONY: all build dev test test-race vet lint clean web cover cover-web
+.PHONY: all build dev test test-race vet lint clean web cover cover-web verify-embed
 
 ## 生产构建：先编译前端，再 go build 嵌入
-all: web build
+all: web build verify-embed
 
 ## 仅编译 Go（跳过前端，用于开发/CI）
 build:
+	@test -d web/dist || (echo "错误: web/dist 不存在，请先执行 'make web' 或 'make all' 构建前端" >&2; exit 1)
 	go build -tags '!dev' $(LDFLAGS) -o $(BINARY) ./cmd/supd/
+
+## 校验二进制内嵌前端与 web/dist 一致（防止先 go build 后 pnpm build 的产物陈旧回归）
+verify-embed:
+	@test -x ./$(BINARY) || (echo "错误: $(BINARY) 不存在，请先 make build" >&2; exit 1)
+	@embedded=$$(strings -a ./$(BINARY) | grep -oE 'index-[A-Za-z0-9_-]+\.js' | sort -u); \
+	 dist=$$(grep -oE 'index-[A-Za-z0-9_-]+\.js' web/dist/index.html | sort -u); \
+	 if [ "$$embedded" != "$$dist" ]; then \
+	   echo "错误: 二进制内嵌前端陈旧 — embedded=$$embedded dist=$$dist（请重新 make all）" >&2; exit 1; \
+	 fi; \
+	 echo "内嵌前端一致: $$dist"
 
 ## 开发模式：不嵌入前端（使用 dev tag）
 dev:

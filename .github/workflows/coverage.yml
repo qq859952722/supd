@@ -38,7 +38,7 @@ jobs:
 
       - name: 上传后端覆盖率报告
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: go-coverage
           path: |
@@ -56,7 +56,7 @@ jobs:
       - name: 设置 pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 11
+          version: 11.29.1
 
       - name: 设置 Node
         uses: actions/setup-node@v5
@@ -75,7 +75,7 @@ jobs:
 
       - name: 上传前端覆盖率报告
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: web-coverage
           path: web/coverage/

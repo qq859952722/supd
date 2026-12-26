@@ -104,6 +104,9 @@ func runLogs(cmd *cobra.Command, args []string) error {
 	}
 
 	name := args[0]
+	if logsLines <= 0 {
+		return fmt.Errorf("无效的 -n/--lines 值 %d：必须为正整数", logsLines)
+	}
 	var cutoff time.Time
 	if logsSince != "" {
 		duration, err := parseDuration(logsSince)
@@ -218,7 +221,7 @@ func followLogs(client *APIClient, name string, cutoff time.Time, initialLines i
 		if pollCtx.Err() != nil {
 			return nil
 		}
-		nextResp, err := fetchLogPollContext(pollCtx, client, fmt.Sprintf("/api/services/%s/logs?since=%s&wait=true", name, cursor))
+		nextResp, err := fetchLogPollContext(pollCtx, client, fmt.Sprintf("/api/services/%s/logs?since=%s&wait=true", url.PathEscape(name), url.QueryEscape(cursor)))
 		if err != nil {
 			if pollCtx.Err() != nil {
 				return nil

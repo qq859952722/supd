@@ -6,9 +6,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
+	"github.com/supdorg/supd/internal/logging"
 )
 
 // --- TaskProvider 适配器 ---
@@ -92,6 +94,35 @@ func (p *CoreTaskProvider) GetRunLogs(runID string, sincePos int64) ([]string, i
 
 	pos, _ := f.Seek(0, io.SeekCurrent)
 	return lines, pos, scanner.Err()
+}
+
+// IsRunLogTruncated 检查扩展运行日志是否已触发 10MB 硬上限截断标记（N-03-01）。
+func (p *CoreTaskProvider) IsRunLogTruncated(runID string) bool {
+	run := p.GetRun(runID)
+	if run == nil {
+		return false
+	}
+	logPath := filepath.Join(p.LogDir, "extensions", run.ExtensionName, run.RunID+".log")
+	f, err := os.Open(logPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return false
+	}
+	const tailWindow int64 = 256
+	start := info.Size() - tailWindow
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, info.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+		return false
+	}
+	marker := strings.TrimSpace(logging.ExtensionLogTruncateMarker)
+	return strings.Contains(string(buf), marker)
 }
 
 // DeleteRunLogs 清空指定运行的日志文件

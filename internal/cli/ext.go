@@ -138,7 +138,7 @@ func runExtShow(cmd *cobra.Command, args []string) error {
 
 	name := args[0]
 	var result map[string]any
-	if err := client.GetJSON("/api/extensions/"+name+extServiceQuery(), &result); err != nil {
+	if err := client.GetJSON("/api/extensions/"+url.PathEscape(name)+extServiceQuery(), &result); err != nil {
 		return fmt.Errorf("查看扩展 %s 失败: %w", name, err)
 	}
 
@@ -209,7 +209,21 @@ func runExtRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("运行扩展 %s 失败: %w", name, err)
 	}
 
-	infof("扩展 %s 的 action %s 已触发", name, extAction)
+	runID, _ := result["run_id"].(string)
+	state, _ := result["state"].(string)
+	if runID != "" {
+		statusCmd := fmt.Sprintf("supd ext status %s", name)
+		if extService != "" {
+			statusCmd += fmt.Sprintf(" -s %s", extService)
+		}
+		if state == "" {
+			state = "pending"
+		}
+		infof("扩展 %s 的 action %s 已触发（run_id=%s, 状态=%s）", name, extAction, runID, state)
+		infof("查询状态: %s", statusCmd)
+	} else {
+		infof("扩展 %s 的 action %s 已触发", name, extAction)
+	}
 	return nil
 }
 
@@ -222,7 +236,7 @@ func runExtStatus(cmd *cobra.Command, args []string) error {
 
 	name := args[0]
 	var result map[string]any
-	if err := client.GetJSON("/api/extensions/"+name+"/status"+extServiceQuery(), &result); err != nil {
+	if err := client.GetJSON("/api/extensions/"+url.PathEscape(name)+"/status"+extServiceQuery(), &result); err != nil {
 		return fmt.Errorf("查看扩展 %s 状态失败: %w", name, err)
 	}
 

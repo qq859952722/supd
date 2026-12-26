@@ -126,67 +126,6 @@ func TestIsDiskFull(t *testing.T) {
 	}
 }
 
-// TestTryWriteWithFallbackNormal 正常写入
-func TestTryWriteWithFallbackNormal(t *testing.T) {
-	tmpDir := t.TempDir()
-	writer, err := NewLogWriter(tmpDir + "/test.log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writer.Close()
-
-	rotator, err := NewRotatingLogWriter(tmpDir+"/test.log", 10, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rotator.Close()
-
-	buf := NewDiskFullBuffer()
-	line := []byte("test log line\n")
-
-	err = TryWriteWithFallback(writer, rotator, buf, line)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-// TestTryWriteWithFallbackDiskFull 磁盘满时缓冲
-// REQ-E-008: 磁盘满→内存缓冲
-func TestTryWriteWithFallbackDiskFull(t *testing.T) {
-	tmpDir := t.TempDir()
-	writer, err := NewLogWriter(tmpDir + "/test.log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writer.Close()
-
-	buf := NewDiskFullBuffer()
-
-	// 使用不存在的路径模拟磁盘满
-	line := []byte("test log line\n")
-	// TryWriteWithFallback with nil rotator → dirPath="/"
-	// 根目录通常不会满，所以这个测试主要验证流程
-	err = TryWriteWithFallback(writer, nil, buf, line)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-// TestCanWriteToDir 目录可写检查
-// REQ-E-009: user.Lookup失败时的明确错误信息辅助
-func TestCanWriteToDir(t *testing.T) {
-	// 临时目录应该可写
-	tmpDir := t.TempDir()
-	if !CanWriteToDir(tmpDir) {
-		t.Error("expected temp dir to be writable")
-	}
-
-	// 不存在的目录应该不可写
-	if CanWriteToDir("/nonexistent/path/that/does/not/exist") {
-		t.Error("expected nonexistent dir to be not writable")
-	}
-}
-
 // TestDiskFullBufferAddLine 内容含换行符
 func TestDiskFullBufferAddLine(t *testing.T) {
 	buf := NewDiskFullBuffer()

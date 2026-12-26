@@ -250,7 +250,7 @@ jobs:
           gh release view "${TJS_CACHE_RELEASE}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' | grep -Fxq "${ASSET}"
 
       - name: 上传 tjs artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: tjs-${{ matrix.arch }}
           path: /tmp/tjs-binary/tjs
@@ -364,7 +364,7 @@ jobs:
           gh release view "${TJS_CACHE_RELEASE}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' | grep -Fxq "${ASSET}"
 
       - name: 上传 tjs artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: tjs-debian-${{ matrix.arch }}
           path: /tmp/tjs-binary/tjs
@@ -430,7 +430,7 @@ jobs:
           echo "✅ ${BINARY}.tar.gz ($(du -sh ${BINARY}.tar.gz | cut -f1))"
 
       - name: 上传产物
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.asset_suffix }}
           path: |

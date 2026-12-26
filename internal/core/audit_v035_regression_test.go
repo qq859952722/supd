@@ -31,7 +31,7 @@ func TestDoRestartProcess_RejectedTransitionReapsAndCleansUp(t *testing.T) {
 	engine := NewRestartEngine(RestartOnFailure, 100, 1000, 2, 3, 60)
 
 	beforeManaged := ListManagedPIDs()
-	proc, checker, ok := doRestartProcess("reject-restart-demo", svcEntry, sm, engine, SupervisorCallbacks{})
+	proc, checker, ok := doRestartProcess("reject-restart-demo", svcEntry, sm, engine, SupervisorCallbacks{}, nil)
 	if ok || proc != nil || checker != nil {
 		t.Fatalf("expected rejected restart to return (nil, nil, false), got (%v, %v, %v)", proc, checker, ok)
 	}
@@ -69,7 +69,7 @@ func TestDoRestartProcess_RejectedTransitionReapsAndCleansUp(t *testing.T) {
 	}
 	baseFD := readFDCount()
 	for i := 0; i < 4; i++ {
-		_, _, ok := doRestartProcess("reject-restart-demo", svcEntry, sm, engine, SupervisorCallbacks{})
+		_, _, ok := doRestartProcess("reject-restart-demo", svcEntry, sm, engine, SupervisorCallbacks{}, nil)
 		if ok {
 			t.Fatalf("iteration %d: expected ok=false", i)
 		}

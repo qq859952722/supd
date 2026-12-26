@@ -24,6 +24,8 @@ type OsFileProvider struct {
 	// MaxVersions 文件历史版本上限
 	// O-05-002 修复：从 config.Settings.FileHistoryVersions 读取，替代硬编码 50
 	MaxVersions int
+	// EnvFilesGetter 动态返回全局 env_files 列表（覆盖默认 env/00-base.yaml 等非 env.yaml 命名文件，M4+）
+	EnvFilesGetter func() []string
 }
 
 // SetConfig 实现 configUpdater 接口，热重载时同步更新 FileHistoryVersions（K-04-1 修复）。
@@ -224,6 +226,26 @@ func (p *OsFileProvider) FileHistory(path string) ([]FileVersion, error) {
 	return versions, nil
 }
 
+// ReadHistoryVersion 读取指定历史版本原始字节（供 handleRollbackFile 经实体门禁校验，D-04-01）。
+func (p *OsFileProvider) ReadHistoryVersion(path string, version int) ([]byte, error) {
+	if p.HistoryDir == "" {
+		return nil, fmt.Errorf("history not configured")
+	}
+	relPath, err := filepath.Rel(p.BaseDir, path)
+	if err != nil {
+		return nil, err
+	}
+	histFile := filepath.Join(p.HistoryDir, relPath, fmt.Sprintf("v%03d", version))
+	data, err := os.ReadFile(histFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errors.NewServiceError(errors.ErrFileNotFound, fmt.Sprintf("history version %d not found", version))
+		}
+		return nil, fmt.Errorf("history version %d read failed: %w", version, err)
+	}
+	return data, nil
+}
+
 func (p *OsFileProvider) RollbackFile(path string, version int) error {
 	if p.HistoryDir == "" {
 		return fmt.Errorf("history not configured")
@@ -244,8 +266,12 @@ func (p *OsFileProvider) RollbackFile(path string, version int) error {
 		return fmt.Errorf("history version %d read failed: %w", version, err)
 	}
 
-	// D-04-2 修复：回滚前校验历史内容合法性，防止把损坏的 YAML 写回线上配置
-	if validationErrors, vErr := p.ValidateFile(path, data); vErr == nil && len(validationErrors) > 0 {
+	// D-04-2 修复：回滚前校验历史内容合法性，防止把损坏的 YAML 写回线上配置（不再吞掉 vErr）
+	validationErrors, vErr := p.ValidateFile(path, data)
+	if vErr != nil {
+		return fmt.Errorf("history version %d validation error: %w", version, vErr)
+	}
+	if len(validationErrors) > 0 {
 		return errors.NewServiceError(errors.ErrInvalidRequest,
 			fmt.Sprintf("history version %d failed validation: %s", version, validationErrors[0].Message))
 	}
@@ -310,7 +336,11 @@ func (p *OsFileProvider) ValidateFile(path string, content []byte) ([]Validation
 			errs = append(errs, ValidationError{Line: line, Column: col, Message: err.Error()})
 		}
 		if len(errs) == 0 {
-			if strictErr := strictValidateByFileNameWithBase(p.BaseDir, path, content); strictErr != nil {
+			var envFiles []string
+			if p.EnvFilesGetter != nil {
+				envFiles = p.EnvFilesGetter()
+			}
+			if strictErr := strictValidateByFileNameWithEnvFiles(p.BaseDir, path, content, envFiles); strictErr != nil {
 				line, col := extractYAMLErrorPos(strictErr.Error())
 				errs = append(errs, ValidationError{
 					Line:    line,
@@ -345,22 +375,53 @@ func strictValidateByFileName(path string, content []byte) error {
 	return strictValidateByFileNameWithBase("", path, content)
 }
 
+func isGlobalEnvFile(baseDir, targetPath string, envFiles []string) bool {
+	if len(envFiles) == 0 || baseDir == "" {
+		return false
+	}
+	norm := func(p string) string {
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(baseDir, p)
+		}
+		p = filepath.Clean(p)
+		if realP, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(realP)
+		}
+		return p
+	}
+	targetNorm := norm(targetPath)
+	for _, ef := range envFiles {
+		if ef != "" && norm(ef) == targetNorm {
+			return true
+		}
+	}
+	return false
+}
+
 func strictValidateByFileNameWithBase(baseDir, path string, content []byte) error {
+	return strictValidateByFileNameWithEnvFiles(baseDir, path, content, nil)
+}
+
+func strictValidateByFileNameWithEnvFiles(baseDir, path string, content []byte, envFiles []string) error {
 	base := strings.ToLower(filepath.Base(path))
+	if base != "env.yaml" && isGlobalEnvFile(baseDir, path, envFiles) {
+		var ef config.EnvFile
+		if err := config.StrictUnmarshal(content, &ef, config.DefaultSafeYAMLOptions); err != nil {
+			return err
+		}
+		return config.ValidateEnv(&ef)
+	}
 	switch base {
 	case "service.yaml":
 		var sc config.ServiceConfig
 		if err := config.StrictUnmarshal(content, &sc, config.DefaultSafeYAMLOptions); err != nil {
 			return err
 		}
-		if err := config.ValidateService(&sc); err != nil {
-			return err
-		}
 		expectedName := filepath.Base(filepath.Dir(path))
-		if expectedName != "." && expectedName != string(filepath.Separator) && expectedName != "services" && sc.Name != expectedName {
-			return fmt.Errorf("name: must match directory name %q, got %q", expectedName, sc.Name)
+		if expectedName != "." && expectedName != string(filepath.Separator) && expectedName != "services" {
+			return config.ValidateServiceInDir(&sc, expectedName)
 		}
-		return nil
+		return config.ValidateService(&sc)
 	case "meta.yaml", "meta.yml":
 		var em config.ExtensionMeta
 		if err := config.StrictUnmarshal(content, &em, config.DefaultSafeYAMLOptions); err != nil {
@@ -389,7 +450,7 @@ func strictValidateByFileNameWithBase(baseDir, path string, content []byte) erro
 		if baseDir != "" {
 			cleanPath := filepath.Clean(path)
 			cleanRoot := filepath.Clean(filepath.Join(baseDir, "config.yaml"))
-			if cleanPath != cleanRoot && cleanPath != "config.yaml" && cleanPath != "/config.yaml" {
+			if !strings.EqualFold(cleanPath, cleanRoot) && !strings.EqualFold(cleanPath, "config.yaml") && !strings.EqualFold(cleanPath, "/config.yaml") {
 				return nil
 			}
 		}

@@ -39,6 +39,7 @@ var orphansListCmd = &cobra.Command{
 var orphansKillCmd = &cobra.Command{
 	Use:   "kill <pid>",
 	Short: "终止指定 PID 对应的孤儿进程树",
+	Long:  "终止指定 PID 及其整棵孤儿进程树。\n副作用：默认发送 SIGTERM，加 --force/-f 直接发送 SIGKILL 且不可恢复。",
 	Args:  exactArgs(1),
 	RunE:  runOrphansKill,
 }
@@ -46,6 +47,7 @@ var orphansKillCmd = &cobra.Command{
 var orphansCleanCmd = &cobra.Command{
 	Use:   "clean",
 	Short: "批量清理孤儿进程（默认仅清理已停服务残留，加 --all 清理全部未豁免孤儿）",
+	Long:  "批量终止容器内未豁免的孤儿进程树。\n副作用：默认仅清理已停服务残留；加 --all 会清理所有关联运行中服务的脱管进程树，--force/-f 直接发送 SIGKILL。",
 	Args:  exactArgs(0),
 	RunE:  runOrphansClean,
 }

@@ -2,8 +2,39 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
+	"strings"
 )
+
+// ValidateRootFSSymlink 检查虚拟系统 rootfs 是否为符号链接并拦截指向核心系统路径（A-11-01 / §9 #3）。
+// 禁止：精确等于 / 或 /etc，或落入 /proc、/sys、/dev（及其子树）。
+func ValidateRootFSSymlink(rootfsPath string) error {
+	fi, err := os.Lstat(rootfsPath)
+	if err != nil {
+		return nil
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return nil
+	}
+	resolved, err := filepath.EvalSymlinks(rootfsPath)
+	if err != nil {
+		slog.Warn("virtual system rootfs symlink target unresolved", "path", rootfsPath, "error", err)
+		return nil
+	}
+	clean := filepath.Clean(resolved)
+	slog.Warn("virtual system rootfs is a symlink", "path", rootfsPath, "target", clean)
+	if clean == "/" || clean == "/etc" {
+		return fmt.Errorf("rootfs symlink target %q is forbidden (core system directory)", clean)
+	}
+	for _, prefix := range []string{"/proc", "/sys", "/dev"} {
+		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return fmt.Errorf("rootfs symlink target %q is forbidden (core system directory)", clean)
+		}
+	}
+	return nil
+}
 
 // SystemConfig 虚拟系统配置（systems/<name>/system.yaml）。
 type SystemConfig struct {

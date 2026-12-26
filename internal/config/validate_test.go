@@ -122,3 +122,33 @@ func TestValidateLogDirNoConfigField(t *testing.T) {
 	}
 }
 
+// TestValidateExtensionHardLimitRejects1801 验证硬上限 1800 边界（WP8GAP-10，规格 §2.2.8）
+func TestValidateExtensionHardLimitRejects1801(t *testing.T) {
+	cfg := newValidTestConfig()
+	cfg.Settings.ExtensionHardLimitSeconds = ExtensionHardLimitSeconds + 1
+	err := ValidateConfig(cfg)
+	if err == nil {
+		t.Fatalf("expected ExtensionHardLimitSeconds=%d to be rejected", ExtensionHardLimitSeconds+1)
+	}
+	if !strings.Contains(err.Error(), "1800") {
+		t.Errorf("error should mention 1800 hard limit, got: %v", err)
+	}
+}
+
+// TestValidateExtensionMetaTimeoutRejects1801 验证扩展 meta timeout > 1800 拒绝（WP8GAP-10）
+func TestValidateExtensionMetaTimeoutRejects1801(t *testing.T) {
+	onDemand := true
+	em := &ExtensionMeta{
+		Name:           "demo-ext",
+		Version:        "1.0.0",
+		Entry:          "run.sh",
+		TimeoutSeconds: ExtensionHardLimitSeconds + 1,
+		Triggers: Triggers{
+			OnDemand: &onDemand,
+		},
+	}
+	if err := ValidateExtension(em); err == nil {
+		t.Fatalf("expected extension timeout=%d to be rejected", ExtensionHardLimitSeconds+1)
+	}
+}
+

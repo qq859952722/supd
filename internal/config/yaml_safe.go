@@ -5,9 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"strings"
 
 	"go.yaml.in/yaml/v4"
 )
+
+var yamlTypeLeakRe = regexp.MustCompile(`\s*in type config\.\w+`)
+
+func cleanYAMLStrictError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := yamlTypeLeakRe.ReplaceAllString(err.Error(), "")
+	msg = strings.TrimPrefix(msg, "yaml strict decode: ")
+	return fmt.Errorf("%s", strings.TrimSpace(msg))
+}
 
 // SafeYAMLOptions 安全YAML解析选项
 // REQ-E-003: YAML解析防护（深度100层+别名50）
@@ -182,7 +195,7 @@ func StrictUnmarshal(data []byte, out any, opts SafeYAMLOptions) error {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		return fmt.Errorf("yaml strict decode: %w", err)
+		return cleanYAMLStrictError(err)
 	}
 
 	return nil

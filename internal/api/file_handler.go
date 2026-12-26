@@ -82,7 +82,7 @@ func (s *Server) handleFileTree(w http.ResponseWriter, r *http.Request) {
 	// D-04-001 修复：非空 path 需校验白名单（空 path 表示列出根目录，FileTree 内部基于 baseDir 安全）
 	if path != "" {
 		if _, err := s.pathValidator.Validate(path); err != nil {
-			respondError(w, errors.ErrFileAccessDenied, err.Error())
+			respondProviderError(w, err)
 			return
 		}
 	}
@@ -112,7 +112,7 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 	// REQ-P-001: 所有路径必须通过PathValidator校验
 	validatedPath, err := s.pathValidator.Validate(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -163,10 +163,10 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// REQ-P-001: 写操作需要ValidateWritePath
+	// REQ-P-001: 写操作需要ValidateWritePath（C-02-01：保留 400 vs 403 区分）
 	validatedPath, err := s.pathValidator.ValidateWritePath(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -179,9 +179,9 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	content := []byte(req.Content)
-	validationErrors, err := s.fileProvider.ValidateFile(validatedPath, content)
+	_, validationErrors, err := s.authorizeFileMutationWithErrs(mutationWrite, validatedPath, content, true)
 	if err != nil {
-		respondError(w, errors.ErrInternal, fmt.Sprintf("validate failed: %v", err))
+		respondProviderError(w, err)
 		return
 	}
 	if len(validationErrors) > 0 {
@@ -202,7 +202,7 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reloadState := "skipped"
-	if isReloadableConfigFile(validatedPath) {
+	if s.isReloadableConfigFilePath(validatedPath) {
 		reloadState = "queued"
 	}
 	respondJSON(w, http.StatusOK, FileWriteResponse{
@@ -214,8 +214,7 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// isReloadableConfigFile 判断路径是否为受 watcher 监控的配置文件，
-// 决定 FileWriteResponse.ReloadState 返回 queued 还是 skipped。
+// isReloadableConfigFile 判断路径是否为受 watcher 监控的配置文件（包级兼容）。
 func isReloadableConfigFile(path string) bool {
 	switch strings.ToLower(filepath.Base(path)) {
 	case "service.yaml", "meta.yaml", "meta.yml", "env.yaml", "config.yaml", "system.yaml":
@@ -223,6 +222,18 @@ func isReloadableConfigFile(path string) bool {
 	default:
 		return false
 	}
+}
+
+// isReloadableConfigFilePath 判断路径是否为受 watcher 监控的配置文件（含全局 env_files），
+// 决定 FileWriteResponse.ReloadState 返回 queued 还是 skipped。
+func (s *Server) isReloadableConfigFilePath(path string) bool {
+	if isReloadableConfigFile(path) {
+		return true
+	}
+	if cfg := s.currentConfig(); cfg != nil && s.pathValidator != nil {
+		return isGlobalEnvFile(s.pathValidator.baseDir, path, cfg.EnvFiles)
+	}
+	return false
 }
 
 // handleCreateFile POST /api/files
@@ -242,10 +253,10 @@ func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 写操作需要ValidateWritePath
+	// 写操作需要ValidateWritePath（C-02-01）
 	validatedPath, err := s.pathValidator.ValidateWritePath(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -276,23 +287,15 @@ func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		content := []byte(req.Content)
-		// D-04-1 修复：新建配置文件与 PUT 保持对称校验，拒绝非法 YAML/配置落盘
-		if len(content) > 0 {
-			validationErrors, err := s.fileProvider.ValidateFile(validatedPath, content)
-			if err != nil {
-				respondError(w, errors.ErrInternal, fmt.Sprintf("validate failed: %v", err))
-				return
-			}
-			if len(validationErrors) > 0 {
-				respondJSON(w, http.StatusUnprocessableEntity, FileWriteResponse{
-					Saved:           false,
-					ReloadState:     "skipped",
-					RequiresRestart: "unknown",
-					Warnings:        []string{},
-					Errors:          validationErrors,
-				})
-				return
-			}
+		// D-04-01：受管配置文件无论是否为空都必须通过统一写门禁校验（阻止空内容抹掉 service.yaml/meta.yaml 等）
+		_, validationErrors, err := s.authorizeFileMutationWithErrs(mutationCreate, validatedPath, content, len(content) > 0 || s.isManagedYAMLFile(validatedPath))
+		if err != nil {
+			respondProviderError(w, err)
+			return
+		}
+		if len(validationErrors) > 0 {
+			writeValidationFailure(w, validationErrors)
+			return
 		}
 		if err := s.fileProvider.CreateFile(validatedPath, content); err != nil {
 			slog.Warn("create file failed", "path", path, "error", err)
@@ -319,11 +322,22 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 
 	validatedPath, err := s.pathValidator.ValidateWritePath(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 	if s.pathValidator.IsTopLevelDir(validatedPath) {
 		respondError(w, errors.ErrFileAccessDenied, "cannot delete top-level workspace directory")
+		return
+	}
+	unlock := s.lockManagedServiceForFile(validatedPath)
+	defer unlock()
+	handled, gerr := s.authorizeFileMutation(mutationDelete, validatedPath, nil, false)
+	if gerr != nil {
+		respondProviderError(w, gerr)
+		return
+	}
+	if handled {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -351,11 +365,17 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request) {
 
 	oldPath, err := s.pathValidator.ValidateWritePath(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 	if s.pathValidator.IsTopLevelDir(oldPath) {
 		respondError(w, errors.ErrFileAccessDenied, "cannot move top-level workspace directory")
+		return
+	}
+	unlock := s.lockManagedServiceForFile(oldPath)
+	defer unlock()
+	if _, gerr := s.authorizeFileMutation(mutationMoveSrc, oldPath, nil, false); gerr != nil {
+		respondProviderError(w, gerr)
 		return
 	}
 
@@ -371,12 +391,49 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request) {
 
 	newPath, err := s.pathValidator.ValidateWritePath(req.Destination)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 	if s.pathValidator.IsTopLevelDir(newPath) {
 		respondError(w, errors.ErrFileAccessDenied, "cannot move into top-level workspace directory")
 		return
+	}
+	if _, gerr := s.authorizeFileMutation(mutationMoveDst, newPath, nil, false); gerr != nil {
+		respondProviderError(w, gerr)
+		return
+	}
+	if s.isManagedYAMLFile(newPath) {
+		fi, serr := os.Stat(oldPath)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				respondError(w, errors.ErrFileNotFound, "move source file not found")
+			} else {
+				respondError(w, errors.ErrInvalidRequest, "cannot stat move source for managed config validation")
+			}
+			return
+		}
+		if fi.IsDir() {
+			respondError(w, errors.ErrInvalidRequest, "cannot move directory onto managed config file")
+			return
+		}
+		if fi.Size() > MaxReadFileSize {
+			respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("file too large to validate as managed config (max %d bytes)", MaxReadFileSize))
+			return
+		}
+		srcBytes, rerr := os.ReadFile(oldPath)
+		if rerr != nil {
+			respondError(w, errors.ErrInvalidRequest, "cannot read move source for managed config validation")
+			return
+		}
+		vErrs, verr := s.fileProvider.ValidateFile(newPath, srcBytes)
+		if verr != nil {
+			respondError(w, errors.ErrInternal, fmt.Sprintf("validate move target failed: %v", verr))
+			return
+		}
+		if len(vErrs) > 0 {
+			writeValidationFailure(w, vErrs)
+			return
+		}
 	}
 
 	if err := s.fileProvider.MoveFile(oldPath, newPath); err != nil {
@@ -403,7 +460,7 @@ func (s *Server) handleFileHistory(w http.ResponseWriter, r *http.Request) {
 
 	validatedPath, err := s.pathValidator.Validate(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -433,7 +490,7 @@ func (s *Server) handleRollbackFile(w http.ResponseWriter, r *http.Request) {
 
 	validatedPath, err := s.pathValidator.ValidateWritePath(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -448,6 +505,22 @@ func (s *Server) handleRollbackFile(w http.ResponseWriter, r *http.Request) {
 	if req.Version <= 0 {
 		respondError(w, errors.ErrInvalidRequest, "version must be positive")
 		return
+	}
+	if hr, ok := s.fileProvider.(historyVersionReader); ok && s.isManagedYAMLFile(validatedPath) {
+		histBytes, herr := hr.ReadHistoryVersion(validatedPath, req.Version)
+		if herr != nil {
+			respondProviderError(w, herr)
+			return
+		}
+		_, vErrs, verr := s.authorizeFileMutationWithErrs(mutationRollback, validatedPath, histBytes, true)
+		if verr != nil {
+			respondProviderError(w, verr)
+			return
+		}
+		if len(vErrs) > 0 {
+			writeValidationFailure(w, vErrs)
+			return
+		}
 	}
 
 	if err := s.fileProvider.RollbackFile(validatedPath, req.Version); err != nil {
@@ -474,11 +547,14 @@ func (s *Server) handleValidateFile(w http.ResponseWriter, r *http.Request) {
 
 	// D-04-003 修复：非空 path 需通过 PathValidator 校验，防止路径穿越
 	// （path 仅用于判断文件扩展名以选择校验方式，但仍需 baseDir 边界检查）
+	validateTarget := path
 	if path != "" {
-		if _, err := s.pathValidator.Validate(path); err != nil {
-			respondError(w, errors.ErrFileAccessDenied, fmt.Sprintf("invalid path: %v", err))
+		vp, err := s.pathValidator.Validate(path)
+		if err != nil {
+			respondProviderError(w, err)
 			return
 		}
+		validateTarget = vp
 	}
 
 	var req ValidateFileRequest
@@ -487,7 +563,7 @@ func (s *Server) handleValidateFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	validationErrors, err := s.fileProvider.ValidateFile(path, []byte(req.Content))
+	validationErrors, err := s.fileProvider.ValidateFile(validateTarget, []byte(req.Content))
 	if err != nil {
 		// 内部错误（如路径校验失败）
 		respondError(w, errors.ErrInternal, fmt.Sprintf("validate failed: %v", err))
@@ -523,7 +599,7 @@ func (s *Server) handleSnapshotFile(w http.ResponseWriter, r *http.Request) {
 
 	validatedPath, err := s.pathValidator.ValidateWritePath(path)
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -556,7 +632,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	if targetDir != "" {
 		validatedDirTemp, err := s.pathValidator.ValidateWritePath(targetDir)
 		if err != nil {
-			respondError(w, errors.ErrFileAccessDenied, err.Error())
+			respondProviderError(w, err)
 			return
 		}
 		validatedDir = validatedDirTemp
@@ -598,7 +674,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	// 组合最终路径并再次校验，确保目标仍属于可写白名单。
 	destPath, err := s.pathValidator.ValidateWritePath(filepath.Join(validatedDir, safeName))
 	if err != nil {
-		respondError(w, errors.ErrFileAccessDenied, err.Error())
+		respondProviderError(w, err)
 		return
 	}
 
@@ -623,6 +699,16 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 
 	// 流式拷贝，边写边检查总大小（MaxBytesReader 已限制请求体，此处再以 MaxUploadSize 兜底）
 	written, copyErr := io.Copy(tmpFile, file)
+	// WP8GAP-04：Close 前先 fsync 确保落盘
+	if copyErr == nil {
+		if syncErr := tmpFile.Sync(); syncErr != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			slog.Warn("fsync uploaded file failed", "path", tmpPath, "error", syncErr)
+			respondError(w, errors.ErrInternal, "failed to sync uploaded file")
+			return
+		}
+	}
 	// 显式 Close 后再判断错误（写入路径 Close 错误可能意味着数据未刷盘）
 	closeErr := tmpFile.Close()
 	if closeErr != nil {
@@ -641,6 +727,31 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		os.Remove(tmpPath)
 		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("uploaded file size %d exceeds limit %d", written, maxBytes))
 		return
+	}
+	// D-04-01：受管配置文件上传校验经统一写门禁（不通过删临时文件返 422）；先限制大小防止 100MB 读入内存
+	if s.isManagedYAMLFile(destPath) {
+		if written > MaxReadFileSize {
+			os.Remove(tmpPath)
+			respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("managed config file size %d exceeds validation limit %d", written, MaxReadFileSize))
+			return
+		}
+		uploadedBytes, rerr := os.ReadFile(tmpPath)
+		if rerr != nil {
+			os.Remove(tmpPath)
+			respondError(w, errors.ErrInternal, "failed to read uploaded file for validation")
+			return
+		}
+		_, vErrs, verr := s.authorizeFileMutationWithErrs(mutationUpload, destPath, uploadedBytes, true)
+		if verr != nil {
+			os.Remove(tmpPath)
+			respondProviderError(w, verr)
+			return
+		}
+		if len(vErrs) > 0 {
+			os.Remove(tmpPath)
+			writeValidationFailure(w, vErrs)
+			return
+		}
 	}
 
 	// 原子重命名到目标路径

@@ -4,10 +4,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 )
+
+// runtimeAliasRe 温和兼容正则（K-02b / §9 #4）：允许字母数字开头，可含 . _ -，限长 64。
+var runtimeAliasRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // warnedIgnoreCmdPatterns 对存量配置 ignore_commands 非法模式告警执行进程内去重，避免热重载反复刷屏。
 var warnedIgnoreCmdPatterns sync.Map
@@ -32,6 +37,12 @@ func ValidateConfig(cfg *Config) error {
 		return err
 	}
 	if err := validateRuntimesMap(cfg.Runtimes); err != nil {
+		return err
+	}
+	if err := ValidatePathList("env_files", cfg.EnvFiles); err != nil {
+		return err
+	}
+	if err := ValidatePathList("extension_dirs", cfg.ExtensionDirs); err != nil {
 		return err
 	}
 
@@ -228,6 +239,34 @@ func validateRestartDefaults(d *RestartConfig) error {
 	return nil
 }
 
+// ValidateRestartDefaults 导出单域重启默认策略校验（供 API UpdateDefaults 复用，D-EX-01）。
+func ValidateRestartDefaults(d *RestartConfig) error {
+	return validateRestartDefaults(d)
+}
+
+// ValidateRuntimes 导出单域运行时映射校验（供 API UpdateRuntimesConfig 复用，D-EX-01 / K-02b）。
+func ValidateRuntimes(runtimes map[string]string) error {
+	return validateRuntimesMap(runtimes)
+}
+
+// ValidatePathList 校验 env_files / extension_dirs 路径列表（K-01b：拒空串、NUL 字节与 .. 段）。
+func ValidatePathList(field string, paths []string) error {
+	for i, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			return fmt.Errorf("%s[%d]: path must not be empty", field, i)
+		}
+		if strings.ContainsRune(p, '\x00') {
+			return fmt.Errorf("%s[%d]: path must not contain NUL byte", field, i)
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+			if seg == ".." {
+				return fmt.Errorf("%s[%d]: path %q must not contain '..' segment", field, i, p)
+			}
+		}
+	}
+	return nil
+}
+
 func validateRuntimesMap(runtimes map[string]string) error {
 	for k, v := range runtimes {
 		if k == "" {
@@ -236,7 +275,10 @@ func validateRuntimesMap(runtimes map[string]string) error {
 		if strings.Contains(k, "/") {
 			return fmt.Errorf("runtimes: key %q must not contain '/'", k)
 		}
-		if v == "" {
+		if !runtimeAliasRe.MatchString(k) {
+			return fmt.Errorf("runtimes: key %q must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", k)
+		}
+		if strings.TrimSpace(v) == "" {
 			return fmt.Errorf("runtimes.%s: path must not be empty", k)
 		}
 	}

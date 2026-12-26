@@ -3,9 +3,12 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/supdorg/supd/internal/safego"
 )
 
 // ShutdownCoordinator 优雅退出协调器
@@ -35,6 +38,7 @@ type ShutdownCoordinator struct {
 	stopWatcher          func()
 	sweepOrphans         func(context.Context)
 	acquireLifecycleLock func(string) func()
+	runtime              *ServiceRuntime // 可选统一运行态中心（注入时委托 StopServiceLocked 执行单服停止）
 }
 
 // NewShutdownCoordinator 创建优雅退出协调器
@@ -68,6 +72,13 @@ func (sc *ShutdownCoordinator) SetPreStopHook(hook func(serviceName string, serv
 
 func (sc *ShutdownCoordinator) SetDrainingHook(hook func()) {
 	sc.markDraining = hook
+}
+
+// SetRuntime 注入统一 ServiceRuntime，使关机单服停止委托给 rt.StopServiceLocked（取消 supervisor ctx + 记录 shutdown 历史）。
+func (sc *ShutdownCoordinator) SetRuntime(rt *ServiceRuntime) {
+	sc.mu.Lock()
+	sc.runtime = rt
+	sc.mu.Unlock()
 }
 
 func (sc *ShutdownCoordinator) SetCronStopper(stop func(context.Context)) {
@@ -153,7 +164,14 @@ func (sc *ShutdownCoordinator) GracefulShutdown(ctx context.Context) error {
 	// 使用channel收集结果，避免共享状态（REQ-C-003: goroutine间用channel通信）
 	resultCh := make(chan error, 1)
 	go func() {
-		resultCh <- sc.executeShutdown(ctx)
+		var execErr error
+		if rec := safego.Run("shutdown-execute", func() {
+			execErr = sc.executeShutdown(ctx)
+		}); rec != nil {
+			resultCh <- fmt.Errorf("shutdown panic: %v", rec)
+			return
+		}
+		resultCh <- execErr
 	}()
 
 	var err error
@@ -179,6 +197,12 @@ func (sc *ShutdownCoordinator) GracefulShutdown(ctx context.Context) error {
 func (sc *ShutdownCoordinator) executeShutdown(ctx context.Context) error {
 	// Step 1: 触发supd_lifecycle:pre_shutdown扩展
 	// REQ-D-004, 2.8.1: supd 退出第1步，触发 pre_shutdown 扩展
+	sc.mu.RLock()
+	rt := sc.runtime
+	sc.mu.RUnlock()
+	if rt != nil {
+		rt.BeginShutdown(ctx)
+	}
 	if sc.runPreShutdown != nil {
 		if err := sc.runPreShutdown(ctx); err != nil {
 			slog.Warn("shutdown: pre_shutdown hook error", "error", err)
@@ -365,7 +389,14 @@ func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []str
 		wg.Add(1)
 		go func(serviceName string) {
 			defer wg.Done()
-			errCh <- sc.stopSingleService(layerCtx, serviceName)
+			var stopErr error
+			if r := safego.Run("shutdown-"+serviceName, func() {
+				stopErr = sc.stopSingleService(layerCtx, serviceName)
+			}); r != nil {
+				errCh <- errors.New("shutdown panic for service " + serviceName)
+				return
+			}
+			errCh <- stopErr
 		}(name)
 	}
 
@@ -396,12 +427,16 @@ func (sc *ShutdownCoordinator) stopSingleService(ctx context.Context, name strin
 	}
 	defer unlock()
 
-	// B-06-001 修复：读取共享 stateMachines map 前必须持 sharedStateMu.RLock()，与 stopServiceLayer 对齐
 	sc.mu.RLock()
+	rt := sc.runtime
 	sms := sc.stateMachines
 	sharedMu := sc.sharedStateMu
 	cfg, hasCfg := sc.stopConfigs[name]
 	sc.mu.RUnlock()
+
+	if rt != nil {
+		return rt.StopServiceLocked(ctx, name, "shutdown")
+	}
 
 	var sm *StateMachine
 	if sharedMu != nil {

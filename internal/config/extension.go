@@ -168,6 +168,11 @@ func ResolveExtensionMetaPath(extDir string) (string, bool) {
 	return yamlPath, false
 }
 
+// ExtensionEnvPath 根据 meta.yaml/meta.yml 路径派生同级 env.yaml 路径（A-08-EX-01）。
+func ExtensionEnvPath(metaPath string) string {
+	return filepath.Join(filepath.Dir(metaPath), "env.yaml")
+}
+
 // EffectiveInheritServiceEnv 返回服务私有扩展是否继承所属服务的虚拟系统与挂载视图。
 // 仅对服务私有扩展有意义：缺省（nil）为 true，显式 false 时回退外层执行。
 func (m *ExtensionMeta) EffectiveInheritServiceEnv() bool {

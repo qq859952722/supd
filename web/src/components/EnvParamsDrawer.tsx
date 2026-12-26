@@ -9,14 +9,14 @@ import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { toast } from '@/components/ui/Toast'
 import { useTaskToast } from '@/components/ui/TaskToast'
-import { apiGet, apiPut } from '@/lib/api-client'
+import { apiGet, apiPutFile } from '@/lib/api-client'
 import {
   parseEnvYaml,
   serializeEnvYaml,
   isSensitiveKey,
   type EnvEntry,
 } from '@/lib/env-yaml'
-import { getErrorMessage } from '@/lib/error-utils'
+import { describeSaveFailure } from '@/lib/file-validation'
 import { Save, Play, Eye, EyeOff, KeyRound } from 'lucide-react'
 
 interface EnvParamsDrawerProps {
@@ -83,13 +83,14 @@ export function EnvParamsDrawer({
     setSaving(true)
     try {
       const content = serializeEnvYaml(entries)
-      await apiPut('/api/files?path=' + encodeURIComponent(effectivePath), { content }, true)
+      await apiPutFile(effectivePath, content, true)
       toast.success('环境变量已保存到 env.yaml')
       // 刷新 env 缓存
       queryClient.invalidateQueries({ queryKey: ['extension-env', extensionName, effectivePath] })
       queryClient.invalidateQueries({ queryKey: ['service-env-for-ext', serviceName] })
     } catch (err) {
-      toast.error(getErrorMessage(err, '保存环境变量失败'))
+      // 422 校验失败时给出含行号的具体原因（与其余 /api/files 保存入口一致）
+      toast.error(describeSaveFailure(err, '保存环境变量失败'))
     } finally {
       setSaving(false)
     }

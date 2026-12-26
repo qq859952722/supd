@@ -16,6 +16,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { useHTTPProbe, sortAndLimitPorts } from '@/lib/http-probe'
 import { useServiceActions } from '@/hooks/useServiceActions'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
+import { getTaskStatusMeta } from '@/lib/task-status'
 
 interface ServiceCardProps {
   name: string
@@ -30,9 +31,10 @@ interface ServiceCardProps {
   dir_quota_exceeded?: boolean
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
   config_errors?: string[]
+  pending_changes?: string[]
 }
 
-export function ServiceCard({ name, status, uptime, restart_count, icon, tags, cpu_percent, memory_mb, dir_allocated_mb, dir_quota_exceeded, ports, config_errors }: ServiceCardProps) {
+export function ServiceCard({ name, status, uptime, restart_count, icon, tags, cpu_percent, memory_mb, dir_allocated_mb, dir_quota_exceeded, ports, config_errors, pending_changes }: ServiceCardProps) {
   const [showHistory, setShowHistory] = useState(false)
   const isRunning = status === 'up' || status === 'ready' || status === 'starting'
   const isStopped = status === 'pending' || status === 'down' || status === 'failed'
@@ -47,11 +49,16 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
       <Card className="transition-all duration-150 hover:border-[var(--color-border-focus)] hover:shadow-[var(--shadow-md)]">
         <CardContent className="p-4">
           <div className="flex items-start justify-between">
-            <Link to={`/services/${name}`} className="flex items-center gap-2">
-              <IconRenderer name={icon} className="h-5 w-5 text-[var(--color-brand-primary)]" />
-              <span className="font-medium text-[var(--color-text-primary)] hover:underline">{name}</span>
+            <Link to={`/services/${name}`} className="flex items-center gap-2 min-w-0">
+              <IconRenderer name={icon} className="h-5 w-5 shrink-0 text-[var(--color-brand-primary)]" />
+              <span className="font-medium text-[var(--color-text-primary)] hover:underline truncate" title={name}>{name}</span>
             </Link>
-            <Badge variant={stateVariantMap[status]}>{t.status[status]}</Badge>
+            <div className="flex items-center gap-1 shrink-0">
+              {pending_changes && pending_changes.length > 0 && (
+                <Badge variant="warning" title={`待生效变更：\n${pending_changes.join('\n')}`}>待重启</Badge>
+              )}
+              <Badge variant={stateVariantMap[status]}>{t.status[status]}</Badge>
+            </div>
           </div>
           {config_errors && config_errors.length > 0 && (
             <div className="mt-2 rounded border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-2 py-1 text-xs text-[var(--color-text-error)] truncate" title={config_errors.join('\n')}>
@@ -103,8 +110,8 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
           )}
           {tags && tags.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
-              {tags.map((tag) => (
-                <Badge key={tag} variant="secondary" className="text-xs">{tag}</Badge>
+              {tags.map((tag, idx) => (
+                <Badge key={`${tag}-${idx}`} variant="secondary" className="text-xs">{tag}</Badge>
               ))}
             </div>
           )}
@@ -225,9 +232,10 @@ function ServiceCardHistoryDialog({ serviceName, onClose }: { serviceName: strin
                       <TableCell className="font-medium text-xs">{run.extension_name}</TableCell>
                       <TableCell className="font-mono text-xs text-[var(--color-text-secondary)]">{run.action_id || '-'}</TableCell>
                       <TableCell>
-                        <Badge variant={run.state === 'success' ? 'success' : run.state === 'failed' || run.state === 'killed' ? 'danger' : 'warning'}>
-                          {run.state}
-                        </Badge>
+                        {(() => {
+                          const meta = getTaskStatusMeta(run.state)
+                          return <Badge variant={meta.variant}>{meta.label}</Badge>
+                        })()}
                       </TableCell>
                       <TableCell className="text-xs whitespace-nowrap">{run.started_at ? new Date(run.started_at).toLocaleString('zh-CN') : '-'}</TableCell>
                       <TableCell className="text-xs whitespace-nowrap">{run.finished_at ? new Date(run.finished_at).toLocaleString('zh-CN') : '-'}</TableCell>

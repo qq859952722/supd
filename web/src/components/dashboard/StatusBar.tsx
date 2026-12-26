@@ -6,6 +6,7 @@ import { apiGet } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import { Badge } from '@/components/ui/Badge'
 import { Activity, Clock, Hash, Globe, Shield, ShieldAlert } from 'lucide-react'
+import { QUERY_KEYS, REFETCH_INTERVAL } from '@/lib/query-keys'
 import type { ServiceItem, ServicesResponse } from '@/types/service'
 
 interface SupdStatus {
@@ -58,9 +59,9 @@ export function StatusBar() {
 
   // P-03-01: 获取服务列表用于健康度聚合（复用 services-list 缓存）
   const { data: servicesData, isError: servicesError } = useQuery({
-    queryKey: ['services-list'],
+    queryKey: QUERY_KEYS.SERVICES_LIST,
     queryFn: () => apiGet<ServicesResponse>('/api/services', undefined, true),
-    refetchInterval: 5_000,
+    refetchInterval: REFETCH_INTERVAL.SERVICES_LIST,
   })
 
   const services = servicesData?.services ?? []

@@ -279,41 +279,6 @@ func (g *DependencyGraph) GetDependents(name string) []string {
 	return result
 }
 
-// OnDependencyReady 依赖状态变化时的回调
-// 当一个服务变为ready时，检查是否有其他服务因此可以启动
-// 返回：可以启动的服务列表（其所有依赖都已ready）
-// REQ-F-005: 依赖状态变化自动重算
-func (g *DependencyGraph) OnDependencyReady(readyService string, isReady func(string) bool) []string {
-	var result []string
-	for svc, deps := range g.services {
-		if svc == readyService {
-			continue
-		}
-		// 检查svc的所有依赖是否都已ready
-		allReady := true
-		for _, dep := range deps {
-			if !isReady(dep) {
-				allReady = false
-				break
-			}
-		}
-		if allReady && len(deps) > 0 {
-			// 只有当readyService是svc的依赖之一时，svc才是本次重算的结果
-			isDep := false
-			for _, dep := range deps {
-				if dep == readyService {
-					isDep = true
-					break
-				}
-			}
-			if isDep {
-				result = append(result, svc)
-			}
-		}
-	}
-	return result
-}
-
 // MissingDependencies 检查缺失的依赖服务
 // 返回：service -> []missing_dep
 // REQ-F-005: 依赖服务不存在：当前服务停留pending状态

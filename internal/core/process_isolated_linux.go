@@ -71,6 +71,7 @@ func StartIsolatedProcess(name string, spec nsenter.IsolationSpec, extraFiles ..
 	displayCmd := make([]string, len(spec.Command))
 	copy(displayCmd, spec.Command)
 
+	ticks, _ := readProcStartTimeTicks(cmd.Process.Pid)
 	return &Process{
 		name:           name,
 		cmd:            cmd,
@@ -79,6 +80,7 @@ func StartIsolatedProcess(name string, spec nsenter.IsolationSpec, extraFiles ..
 		pgid:           cmd.Process.Pid,
 		mountNSInode:   readMountNSInode(cmd.Process.Pid),
 		startTime:      time.Now(),
+		startTimeTicks: ticks,
 		done:           make(chan struct{}),
 		stdout:         stdoutR,
 		stderr:         stderrR,

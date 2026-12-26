@@ -5,6 +5,8 @@
 import { useState, useMemo, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiGet } from '@/lib/api-client'
+import { dedupTags, formatCommandWords, parseCommandWords } from '@/lib/service-yaml'
+import { validateIdentity, parseGroups, parseOptionalID, type IdentityErrors } from '@/lib/identity-validation'
 import { z } from 'zod'
 import YAML from 'yaml'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
@@ -353,58 +355,38 @@ const serviceFormSchema = z.object({
   stopTimeoutSeconds: intStr(1, 3600, '停止超时 '),
   maxSizeMb: intStr(1, 10240, '单文件上限 '),
   maxFiles: intStr(1, 1000, '保留文件数 '),
-  uid: intStr(1, 4294967295, 'UID '),
-  gid: intStr(0, 4294967295, 'GID '),
+  identityMode: z.enum(['user', 'uid']),
+  user: z.string(),
+  group: z.string(),
+  uid: z.string(),
+  gid: z.string(),
+  groups: z.string(),
   maxDirSizeMb: intStr(0, 10_485_760, '目录空间配额 '),
+}).superRefine((val, ctx) => {
+  // 身份字段校验统一委派 @/lib/identity-validation（服务表单与 3 个扩展表单共用同一规则）
+  const identityErrors = validateIdentity({
+    identityMode: val.identityMode,
+    run_as: val.user,
+    group: val.group,
+    run_as_uid: val.uid,
+    run_as_gid: val.gid,
+    run_as_groups: val.groups,
+  })
+  const fieldMap: Record<keyof IdentityErrors, 'group' | 'uid' | 'gid' | 'groups'> = {
+    group: 'group',
+    run_as_uid: 'uid',
+    run_as_gid: 'gid',
+    run_as_groups: 'groups',
+  }
+  for (const [k, msg] of Object.entries(identityErrors)) {
+    if (!msg) continue
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: [fieldMap[k as keyof IdentityErrors]], message: msg })
+  }
 })
 
 type FormErrors = Partial<Record<keyof FormState, string>>
 
-/** 按 POSIX shell-word 规则拆分命令行字符串（保留引号内的空格参数，与后端 config.ParseCommandString 对齐） */
-function parseCommandWords(input: string): string[] {
-  const args: string[] = []
-  let cur = ''
-  let inToken = false
-  let inSingle = false
-  let inDouble = false
-  let escaped = false
-  for (const ch of input) {
-    if (escaped) {
-      if (inDouble && ch !== '"' && ch !== '\\' && ch !== '$' && ch !== '`') cur += '\\'
-      cur += ch
-      escaped = false
-      inToken = true
-      continue
-    }
-    if (inSingle) {
-      if (ch === "'") inSingle = false
-      else cur += ch
-      continue
-    }
-    if (inDouble) {
-      if (ch === '"') inDouble = false
-      else if (ch === '\\') escaped = true
-      else cur += ch
-      continue
-    }
-    if (ch === '\\') { escaped = true; inToken = true }
-    else if (ch === "'") { inSingle = true; inToken = true }
-    else if (ch === '"') { inDouble = true; inToken = true }
-    else if (/\s/.test(ch)) {
-      if (inToken) { args.push(cur); cur = ''; inToken = false }
-    } else { cur += ch; inToken = true }
-  }
-  if (inToken) args.push(cur)
-  return args
-}
-
-/** 将命令参数数组格式化回表单单行字符串（含空格的参数自动加双引号） */
-function formatCommandWords(args?: string[]): string {
-  if (!args || args.length === 0) return ''
-  return args
-    .map((a) => (/[\s"'\\]/.test(a) ? `"${a.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : a))
-    .join(' ')
-}
+/** 按 POSIX shell-word 规则拆分/格式化命令参数已迁至 @/lib/service-yaml（E-03-03 单一真相源） */
 
 /** 将表单状态转为 ServiceConfig */
 function buildConfig(form: FormState): ServiceConfig {
@@ -428,18 +410,20 @@ function buildConfig(form: FormState): ServiceConfig {
   if (cleanMounts.length) config.mounts = cleanMounts
   // §2.2.13: User 模式（user/group）与 UID 模式（uid/gid/groups）互斥，由 identityMode 决定
   if (form.identityMode === 'uid') {
-    const uid = toInt(form.uid)
-    if (uid !== undefined && uid > 0) config.uid = uid
-    const gid = toInt(form.gid)
-    if (gid !== undefined && gid > 0) config.gid = gid
-    const groupsNums = form.groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
-    if (groupsNums.length) config.groups = groupsNums
+    const uid = parseOptionalID(form.uid, 1)
+    if (uid !== undefined) {
+      config.uid = uid
+      const gid = parseOptionalID(form.gid, 0)
+      if (gid !== undefined) config.gid = gid
+      const groupsNums = parseGroups(form.groups)
+      if (groupsNums.length) config.groups = groupsNums
+    }
   } else {
     if (form.user.trim()) config.user = form.user.trim()
     if (form.group.trim()) config.group = form.group.trim()
   }
 
-  const tags = form.tags.split(',').map((s) => s.trim()).filter(Boolean)
+  const tags = dedupTags(form.tags.split(','))
   if (tags.length) config.tags = tags
   const deps = form.depends_on.split(',').map((s) => s.trim()).filter(Boolean)
   if (deps.length) config.depends_on = deps
@@ -823,14 +807,30 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
           <div className="flex gap-2">
             <button
               type="button"
-              onClick={() => set('identityMode', 'user')}
+              onClick={() => {
+                set('identityMode', 'user')
+                setErrors((prev) => {
+                  const next = { ...prev }
+                  delete next.uid
+                  delete next.gid
+                  delete next.groups
+                  return next
+                })
+              }}
               className={`px-3 py-1.5 text-sm rounded-md border transition-colors ${form.identityMode === 'user' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
             >
               按用户名（user/group）
             </button>
             <button
               type="button"
-              onClick={() => set('identityMode', 'uid')}
+              onClick={() => {
+                set('identityMode', 'uid')
+                setErrors((prev) => {
+                  const next = { ...prev }
+                  delete next.group
+                  return next
+                })
+              }}
               className={`px-3 py-1.5 text-sm rounded-md border transition-colors ${form.identityMode === 'uid' ? 'bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-text)] border-[var(--color-btn-primary-bg)]' : 'border-[var(--color-border-secondary)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]'}`}
             >
               按 UID（uid/gid/groups）
@@ -846,7 +846,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
                 placeholder="root"
               />
             </Field>
-            <Field label="用户组">
+            <Field label="用户组" error={errors.group}>
               <Input
                 value={form.group}
                 onChange={(e) => set('group', e.target.value)}
@@ -857,7 +857,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
         ) : (
           <>
             <div className="grid grid-cols-2 gap-3">
-              <Field label="UID" hint="直接指定非负数字 uid；留空则继承 supd 启动用户（通常为 root）" error={errors.uid}>
+              <Field label="UID" hint="正整数 uid（1–4294967294）；留空则继承 supd 启动用户（通常为 root）" error={errors.uid}>
                 <Input
                   type="number"
                   value={form.uid}
@@ -865,7 +865,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
                   placeholder="留空=继承 supd（如 1000）"
                 />
               </Field>
-              <Field label="GID" hint="留空则等于 UID（UID 也为空时继承 supd）">
+              <Field label="GID" hint="留空则等于 UID（UID 也为空时继承 supd）" error={errors.gid}>
                 <Input
                   type="number"
                   value={form.gid}
@@ -874,7 +874,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
                 />
               </Field>
             </div>
-            <Field label="补充组（groups）" hint="逗号分隔的 gid 列表（可选）">
+            <Field label="补充组（groups）" hint="逗号分隔的 gid 列表（可选）" error={errors.groups}>
               <Input
                 value={form.groups}
                 onChange={(e) => set('groups', e.target.value)}
@@ -928,7 +928,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
                 </span>
               )}
               {selectedSystemItem?.readonly && (
-                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-normal">
+                <span className="px-1.5 py-0.5 rounded bg-[var(--color-surface-warning)] text-[var(--color-text-warning)] font-normal">
                   只读根文件系统
                 </span>
               )}
@@ -1006,8 +1006,8 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
                     <span
                       className={`px-1.5 py-0.5 rounded text-[11px] font-sans ${
                         item.readOnly
-                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                          : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          ? 'bg-[var(--color-surface-warning)] text-[var(--color-text-warning)]'
+                          : 'bg-[var(--color-surface-success)] text-[var(--color-text-success)]'
                       }`}
                     >
                       {item.readOnly ? '只读 RO' : '读写 RW'}
@@ -1017,7 +1017,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
                         item.layer === '服务层'
                           ? 'bg-[var(--color-brand-primary)]/15 text-[var(--color-brand-primary)]'
                           : item.layer === '自动默认'
-                            ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                            ? 'bg-[var(--color-surface-info)] text-[var(--color-text-info)]'
                             : 'bg-[var(--color-surface-secondary)] text-[var(--color-text-tertiary)]'
                       }`}
                     >

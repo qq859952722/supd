@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -68,6 +69,12 @@ type SupervisorCallbacks struct {
 	EnvFiles []string
 	Systems  map[string]*watch.SystemEntry
 
+	// GetLaunchContext 可选动态快照读取器（优先于静态 EnvFiles/RuntimeRegistry/Systems，确保热重载后崩溃自启读取最新配置）。
+	GetLaunchContext func() (envFiles []string, reg *config.RuntimeRegistry, systems map[string]*watch.SystemEntry)
+
+	// GetServiceEntry 可选动态读取最新服务配置（确保热重载后的 service.yaml 在崩溃自动重启时生效）。
+	GetServiceEntry func(name string) *watch.ServiceEntry
+
 	// BuildEnv 构建服务进程环境变量列表（闭包捕获 baseDir + envFiles）
 	BuildEnv func(name string) []string
 
@@ -77,8 +84,11 @@ type SupervisorCallbacks struct {
 	// RebuildLogger 关闭旧日志器，创建并启动新日志器
 	RebuildLogger func(name string, newProc *Process, maxSizeMB, maxFiles int)
 
-	// RecordRestartHistory 记录重启历史（bootstrap 不需要，置 nil）
+	// RecordRestartHistory 记录重启历史
 	RecordRestartHistory func(name string, pid int)
+
+	// RecordDeathHistory 记录服务意外死亡历史（P-03-01；durationSeconds 单位为秒，对齐 HistoryEntry.Duration）
+	RecordDeathHistory func(name string, pid int, exitCode int, durationSeconds int64)
 
 	// SpawnNextSupervisor 为新进程启动 supervisor goroutine
 	// 由调用方提供，负责创建 newCtx、写 cancelFuncs、launch goroutine
@@ -100,6 +110,15 @@ type SupervisorCallbacks struct {
 	// RunSupervisor 在同步模式下处理 error → newProc.Done() 区分进程退出 vs 超时
 	RunReadiness func(ctx context.Context, name string, svcEntry *watch.ServiceEntry,
 		sm *StateMachine, proc *Process, preChecker ReadinessChecker) error
+
+	// GetProcess 获取当前已注册进程（用于代际安全 panic recover 核实归属）。
+	GetProcess func(name string) (*Process, bool)
+
+	// UnregisterProcess 注销崩溃收尾后的进程。
+	UnregisterProcess func(name string)
+
+	// CloseLogger 关闭崩溃收尾后的日志器。
+	CloseLogger func(name string)
 
 	// Source 标识服务来源（"cli"/"api"），用于 slog 日志区分
 	Source string
@@ -127,6 +146,51 @@ func RunSupervisor(
 	engine *RestartEngine,
 	callbacks SupervisorCallbacks,
 ) {
+	// 代际安全 panic 隔离（R-01-01）：
+	// 仅在未移交下一代 (!handedOff) 且注册进程仍为当前代 activeProc 时才执行收尾，
+	// 绝不干扰已移交的健康第 N+1 代或并发手动启停。
+	activeProc := proc
+	handedOff := false
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		slog.Error("supervisor panic recovered",
+			"service", name,
+			"panic", fmt.Sprint(r),
+			"stack", string(debug.Stack()),
+		)
+		if handedOff {
+			return
+		}
+		unlock := func() {}
+		if callbacks.AcquireLifecycleLock != nil {
+			unlock = callbacks.AcquireLifecycleLock(name)
+		}
+		defer unlock()
+		if callbacks.GetProcess != nil {
+			cur, ok := callbacks.GetProcess(name)
+			if !ok || cur != activeProc {
+				return
+			}
+		}
+		if activeProc != nil {
+			_ = activeProc.KillProcessGroup()
+			DrainProcessPipes(activeProc)
+			reapDetachedProcess(activeProc, 2*time.Second)
+		}
+		if callbacks.UnregisterProcess != nil {
+			callbacks.UnregisterProcess(name)
+		}
+		if callbacks.CloseLogger != nil {
+			callbacks.CloseLogger(name)
+		}
+		if sm != nil {
+			sm.Transition(EventMaxRetries)
+		}
+	}()
+
 	// 1. 等待进程退出
 	exitCode, signaled, sig := proc.Wait()
 
@@ -180,33 +244,29 @@ func RunSupervisor(
 		return
 	}
 
-	// 7. 启动新进程+重建日志器，与 API/关机路径共享同服务生命周期锁。
-	unlock := func() {}
-	if callbacks.AcquireLifecycleLock != nil {
-		unlock = callbacks.AcquireLifecycleLock(name)
+	// 7. 启动新进程+重建日志器，与 API/关机路径共享同服务生命周期锁（defer unlock 防 panic 死锁）。
+	// 每次崩溃重启前刷新最新 svcEntry，确保热重载后的 service.yaml 生效。
+	if callbacks.GetServiceEntry != nil {
+		if latest := callbacks.GetServiceEntry(name); latest != nil && latest.Config != nil {
+			svcEntry = latest
+		}
 	}
-	// A-07-1 修复：持锁后二次校验 ctx 与状态，消除退避后锁外检查窗口内的停止/重启竞态。
-	if ctx.Err() != nil || sm.Current() != StateStarting {
-		slog.Info("service state changed before restart lock acquired, skip restart ("+sourceTag+")",
-			"service", name, "state", sm.Current())
-		unlock()
-		return
-	}
-	newProc, preChecker, ok := doRestartProcess(name, svcEntry, sm, engine, callbacks)
-	unlock()
+	// onRegistered 在 RegisterProcess 返回后立即同步更新 activeProc，消除注册后至函数返回前的 panic 泄漏窗口。
+	newProc, preChecker, ok := restartProcessLocked(ctx, name, sourceTag, svcEntry, sm, engine, callbacks, func(p *Process) {
+		activeProc = p
+	})
 	if !ok {
-		return // 启动失败，已转 failed
+		return // 启动失败或状态被接管
 	}
 	if callbacks.OnCrashRestart != nil {
 		callbacks.OnCrashRestart(name)
 	}
 
 	// 8. 启动新 supervisor → 返回新进程的 context（用于 readiness 检查）
-	// bootstrap 返回 ctx（readiness 用旧 supervisor ctx，与原行为一致）
-	// service_operator 返回 newCtx（readiness 受 StopService cancelFuncs 控制，与原行为一致）
 	readinessCtx := ctx
 	if callbacks.SpawnNextSupervisor != nil {
 		readinessCtx = callbacks.SpawnNextSupervisor(name, svcEntry, sm, newProc, engine)
+		handedOff = true
 	}
 
 	// 9. readiness 检查；无 readiness 的 up 即为可依赖终态。
@@ -288,19 +348,26 @@ func handleProcessExit(ctx context.Context, name string, exitCode int, signaled 
 	}
 
 	// A-02-001 修复：区分手动停止与意外崩溃，手动停止不算 failure（规格 §2.1.4）
-	// ctx 由 RunSupervisor 传入，闭包内由调用方决定语义：
-	//   bootstrap 闭包内部可用 context.Background()（与原行为一致）
-	//   service_operator 闭包内部用传入 ctx（与原行为一致：OnFailure 受 supervisor cancel context 控制）
+	// bootstrap 与 service_operator 闭包内统一使用 context.Background()，避免 StopService cancel 截断在途 on_failure 扩展
 	currentState := sm.Current()
-	if cb.OnFailure != nil && currentState != StateStopping && currentState != StateDown {
+	if currentState != StateStopping && currentState != StateDown {
 		if exitCode != 0 || signaled {
-			sigInt := 0
-			if signaled {
-				sigInt = int(sig)
+			if cb.RecordDeathHistory != nil {
+				dur := int64(0)
+				if st := proc.StartTime(); !st.IsZero() {
+					dur = int64(time.Since(st).Seconds())
+				}
+				cb.RecordDeathHistory(name, proc.PID(), exitCode, dur)
 			}
-			// A-05-001 修复：传递 engine.Retries()，使 SUPD_SERVICE_RESTART_COUNT 反映实际重启次数
-			// 规格 §2.2.5: 传递 proc.PID()（进程退出前的 PID），使 SUPD_SERVICE_PID 可用
-			cb.OnFailure(ctx, name, exitCode, sigInt, engine.Retries(), proc.PID())
+			if cb.OnFailure != nil {
+				sigInt := 0
+				if signaled {
+					sigInt = int(sig)
+				}
+				// A-05-001 修复：传递 engine.Retries()，使 SUPD_SERVICE_RESTART_COUNT 反映实际重启次数
+				// 规格 §2.2.5: 传递 proc.PID()（进程退出前的 PID），使 SUPD_SERVICE_PID 可用
+				cb.OnFailure(ctx, name, exitCode, sigInt, engine.Retries(), proc.PID())
+			}
 		}
 	}
 }
@@ -323,10 +390,42 @@ func doBackoff(ctx context.Context, sm *StateMachine, name string, delay time.Du
 	}
 }
 
+// restartProcessLocked 在生命周期锁与 defer unlock 保护下完成二次检查与进程拉起。
+func restartProcessLocked(ctx context.Context, name, sourceTag string, svcEntry *watch.ServiceEntry,
+	sm *StateMachine, engine *RestartEngine, callbacks SupervisorCallbacks, onRegistered func(*Process)) (*Process, ReadinessChecker, bool) {
+	unlock := func() {}
+	if callbacks.AcquireLifecycleLock != nil {
+		unlock = callbacks.AcquireLifecycleLock(name)
+	}
+	defer unlock()
+	// A-07-1 修复：持锁后二次校验 ctx 与状态，消除退避后锁外检查窗口内的停止/重启竞态。
+	if ctx.Err() != nil || sm.Current() != StateStarting {
+		slog.Info("service state changed before restart lock acquired, skip restart ("+sourceTag+")",
+			"service", name, "state", sm.Current())
+		return nil, nil, false
+	}
+	return doRestartProcess(name, svcEntry, sm, engine, callbacks, onRegistered)
+}
+
 // doRestartProcess 启动新进程、重建日志器、记录历史
 func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachine,
-	engine *RestartEngine, cb SupervisorCallbacks) (*Process, ReadinessChecker, bool) {
+	engine *RestartEngine, cb SupervisorCallbacks, onRegistered func(*Process)) (retProc *Process, retChecker ReadinessChecker, retOK bool) {
 	svcConfig := svcEntry.Config
+	var registered bool
+	defer func() {
+		if r := recover(); r != nil {
+			// 若 panic 发生在 newProc 启动后、RegisterProcess 之前，局部回收避免孤儿进程与 fd 泄漏
+			if !registered && retProc != nil {
+				_ = retProc.KillProcessGroup()
+				DrainProcessPipes(retProc)
+				reapDetachedProcess(retProc, 2*time.Second)
+				if retChecker != nil {
+					retChecker.Close()
+				}
+			}
+			panic(r)
+		}
+	}()
 
 	// A-03-002 修复：fd_notify readiness 需在 StartProcess 前创建 checker
 	var preChecker ReadinessChecker
@@ -342,15 +441,22 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 		extraFiles = []*os.File{nc.WriterFd()}
 	}
 
+	envFiles := cb.EnvFiles
+	runtimeReg := cb.RuntimeRegistry
+	systems := cb.Systems
+	if cb.GetLaunchContext != nil {
+		envFiles, runtimeReg, systems = cb.GetLaunchContext()
+	}
+
 	var newProc *Process
 	var err error
 	if cb.BaseDir != "" || svcConfig.System != "" || len(svcConfig.Mounts) > 0 {
 		launchRes, lerr := LaunchServiceProcess(ServiceLaunchOptions{
 			BaseDir:         cb.BaseDir,
 			ServiceEntry:    svcEntry,
-			EnvFiles:        cb.EnvFiles,
-			RuntimeRegistry: cb.RuntimeRegistry,
-			Systems:         cb.Systems,
+			EnvFiles:        envFiles,
+			RuntimeRegistry: runtimeReg,
+			Systems:         systems,
 			ExtraFiles:      extraFiles,
 		})
 		if lerr != nil {
@@ -363,7 +469,7 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 		serviceRoot := filepath.Dir(svcEntry.ConfigPath)
 		command := ResolveCommandPath(serviceRoot, svcConfig.Command)
 		if svcConfig.Runtime != "" {
-			rt, rerr := config.Resolve(cb.RuntimeRegistry, svcConfig.Runtime)
+			rt, rerr := config.Resolve(runtimeReg, svcConfig.Runtime)
 			if rerr != nil {
 				slog.Error("runtime resolve failed during restart", "service", name, "runtime", svcConfig.Runtime, "error", rerr)
 				if preChecker != nil {
@@ -397,6 +503,8 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 		sm.Transition(EventMaxRetries)
 		return nil, nil, false
 	}
+	retProc = newProc
+	retChecker = preChecker
 
 	// A-03-002 修复：StartProcess 成功后关闭 supd 侧的管道写端
 	// C-01-001 修复：CloseWriter 错误记录日志，便于诊断管道异常
@@ -406,11 +514,23 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 		}
 	}
 
+	// 先注册新进程再触发 starting → up，确保 service_state 事件携带新进程 PID 而非旧崩溃进程 PID。
+	if cb.RegisterProcess != nil {
+		cb.RegisterProcess(name, newProc)
+	}
+	registered = true
+	if onRegistered != nil {
+		onRegistered(newProc)
+	}
+
 	// 状态转移: starting → up；有 readiness 时在 ready 后记录稳定锚点。
-	// A-07-1 修复：状态转移失败说明服务已被停止/外部改变，立即杀死新进程、排空管道并异步回收，避免僵尸进程、fd 泄漏与 managedPID 永久残留。
+	// A-07-1 修复：状态转移失败说明服务已被停止/外部改变，立即注销并杀死新进程、排空管道并异步回收，避免僵尸进程、fd 泄漏与 managedPID 永久残留。
 	if _, ok := sm.Transition(EventProcessStarted); !ok {
 		slog.Warn("service state transition rejected after restart, killing process",
 			"service", name, "state", sm.Current())
+		if cb.UnregisterProcess != nil {
+			cb.UnregisterProcess(name)
+		}
 		if preChecker != nil {
 			preChecker.Close()
 		}
@@ -421,11 +541,6 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 	}
 	if svcConfig.Readiness == nil {
 		engine.RecordStart()
-	}
-
-	// 注册新进程
-	if cb.RegisterProcess != nil {
-		cb.RegisterProcess(name, newProc)
 	}
 
 	// 重建日志器

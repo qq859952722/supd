@@ -142,6 +142,15 @@ func (s *Server) handleListExtensions(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, summaries)
 }
 
+// requireValidExtName 统一校验路由参数中的扩展/服务名格式（WP8GAP-08），非法格式返回 400。
+func requireValidExtName(w http.ResponseWriter, name, label string) bool {
+	if !isValidServiceName(name) {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid %s name %q", label, name))
+		return false
+	}
+	return true
+}
+
 // handleGetExtension GET /api/extensions/{name}
 func (s *Server) handleGetExtension(w http.ResponseWriter, r *http.Request) {
 	if s.extProvider == nil {
@@ -150,6 +159,9 @@ func (s *Server) handleGetExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	if !requireValidExtName(w, name, "extension") {
+		return
+	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 	var (
 		ext *ExtensionInfo
@@ -170,7 +182,7 @@ func (s *Server) handleGetExtension(w http.ResponseWriter, r *http.Request) {
 	configPath := s.stripWorkdirPrefix(ext.ConfigPath)
 	envPath := s.stripWorkdirPrefix(ext.EnvPath)
 	if envPath == "" && configPath != "" {
-		envPath = strings.TrimSuffix(configPath, "meta.yaml") + "env.yaml"
+		envPath = config.ExtensionEnvPath(configPath)
 	}
 
 	detail := ExtensionDetail{
@@ -247,6 +259,9 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	if !requireValidExtName(w, name, "extension") {
+		return
+	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
 	// D-07-001 修复：先读取原始请求体，部分更新时深拷贝现有配置并叠加全部传入字段后校验；超限返回 413
@@ -370,6 +385,9 @@ func (s *Server) handleDeleteExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	if !requireValidExtName(w, name, "extension") {
+		return
+	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 	if serviceQuery == "" {
 		if existing, ok := s.extProvider.GetExtension(name); ok && existing.Service != "" {
@@ -401,6 +419,9 @@ func (s *Server) handleSaveExtensionEnv(w http.ResponseWriter, r *http.Request) 
 	}
 
 	name := chi.URLParam(r, "name")
+	if !requireValidExtName(w, name, "extension") {
+		return
+	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 	if serviceQuery == "" {
 		if existing, ok := s.extProvider.GetExtension(name); ok && existing.Service != "" {
@@ -438,6 +459,9 @@ func (s *Server) handleRunExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	if !requireValidExtName(w, name, "extension") {
+		return
+	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
 	// N-03-001 / E-EX-01 修复：先校验存在性与作用域，防止全局端点误触发服务级扩展
@@ -522,6 +546,9 @@ func (s *Server) handleGetExtensionStatus(w http.ResponseWriter, r *http.Request
 	}
 
 	name := chi.URLParam(r, "name")
+	if !requireValidExtName(w, name, "extension") {
+		return
+	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
 	status, err := s.extProvider.GetExtensionStatus(name, serviceQuery)
@@ -542,6 +569,9 @@ func (s *Server) handleExportExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := chi.URLParam(r, "name")
+	if !requireValidExtName(w, name, "extension") {
+		return
+	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
 	var (
@@ -852,6 +882,9 @@ func (s *Server) handleListServiceExtensions(w http.ResponseWriter, r *http.Requ
 	}
 
 	svcName := chi.URLParam(r, "name")
+	if !requireValidExtName(w, svcName, "service") {
+		return
+	}
 	exts := s.extProvider.ListExtensions()
 	summaries := make([]ExtensionSummary, 0)
 	for _, ext := range exts {
@@ -893,6 +926,9 @@ func (s *Server) handleGetServiceExtension(w http.ResponseWriter, r *http.Reques
 
 	svcName := chi.URLParam(r, "name")
 	extName := chi.URLParam(r, "ext")
+	if !requireValidExtName(w, svcName, "service") || !requireValidExtName(w, extName, "extension") {
+		return
+	}
 
 	// 修复多服务同名扩展偶发 404：原 GetExtension(extName) 遍历 Discovery.Services
 	// （Go map 随机序）返回首个同名匹配，再校验 ext.Service != svcName → 偶发 404。
@@ -907,7 +943,7 @@ func (s *Server) handleGetServiceExtension(w http.ResponseWriter, r *http.Reques
 	configPath := s.stripWorkdirPrefix(ext.ConfigPath)
 	envPath := s.stripWorkdirPrefix(ext.EnvPath)
 	if envPath == "" && configPath != "" {
-		envPath = strings.TrimSuffix(configPath, "meta.yaml") + "env.yaml"
+		envPath = config.ExtensionEnvPath(configPath)
 	}
 
 	detail := ExtensionDetail{
@@ -995,6 +1031,9 @@ func (s *Server) handleUpdateServiceExtension(w http.ResponseWriter, r *http.Req
 
 	svcName := chi.URLParam(r, "name")
 	extName := chi.URLParam(r, "ext")
+	if !requireValidExtName(w, svcName, "service") || !requireValidExtName(w, extName, "extension") {
+		return
+	}
 
 	var meta config.ExtensionMeta
 	if err := decodeJSONBody(r, &meta); err != nil {
@@ -1037,6 +1076,9 @@ func (s *Server) handleDeleteServiceExtension(w http.ResponseWriter, r *http.Req
 
 	svcName := chi.URLParam(r, "name")
 	extName := chi.URLParam(r, "ext")
+	if !requireValidExtName(w, svcName, "service") || !requireValidExtName(w, extName, "extension") {
+		return
+	}
 
 	// D-07-2 修复：规格 §2.6.5 要求运行中的服务扩展不可删除，返回 409
 	if s.isExtensionRunning(extName, svcName) {
@@ -1062,6 +1104,9 @@ func (s *Server) handleSaveServiceExtensionEnv(w http.ResponseWriter, r *http.Re
 
 	svcName := chi.URLParam(r, "name")
 	extName := chi.URLParam(r, "ext")
+	if !requireValidExtName(w, svcName, "service") || !requireValidExtName(w, extName, "extension") {
+		return
+	}
 
 	var envFile config.EnvFile
 	if err := decodeJSONBody(r, &envFile); err != nil {
@@ -1093,6 +1138,9 @@ func (s *Server) handleRunServiceExtension(w http.ResponseWriter, r *http.Reques
 
 	svcName := chi.URLParam(r, "name")
 	extName := chi.URLParam(r, "ext")
+	if !requireValidExtName(w, svcName, "service") || !requireValidExtName(w, extName, "extension") {
+		return
+	}
 
 	var req RunExtensionRequest
 	// N-01-001 修复：RunExtension 允许空 body（用户可使用默认 action 运行）

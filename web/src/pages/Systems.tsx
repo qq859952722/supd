@@ -174,7 +174,10 @@ export default function SystemsPage() {
             <HardDrive className="h-5 w-5 text-[var(--color-brand-primary)] shrink-0" />
             虚拟系统
           </h1>
-          <p className="text-xs text-[var(--color-text-secondary)] mt-0.5 truncate">
+          <p
+            className="text-xs text-[var(--color-text-secondary)] mt-0.5 truncate"
+            title="管理独立持久化的 Linux 用户态根文件系统（systems/），为服务提供按发行版隔离的运行环境"
+          >
             管理独立持久化的 Linux 用户态根文件系统（systems/），为服务提供按发行版隔离的运行环境
           </p>
         </div>
@@ -344,9 +347,9 @@ export default function SystemsPage() {
                   </p>
 
                   {sys.parse_error && (
-                    <div className="rounded border border-[var(--color-status-danger)]/40 bg-[var(--color-status-danger)]/10 px-2.5 py-1.5 text-xs text-[var(--color-status-danger)] flex items-center gap-1.5">
+                    <div className="rounded border border-[var(--color-status-danger)]/40 bg-[var(--color-status-danger)]/10 px-2.5 py-1.5 text-xs text-[var(--color-text-error)] flex items-center gap-1.5">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{sys.parse_error}</span>
+                      <span className="truncate" title={sys.parse_error}>{sys.parse_error}</span>
                     </div>
                   )}
 
@@ -691,7 +694,7 @@ function CreateVirtualSystemModal({
 
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-[var(--color-text-secondary)]">
-                虚拟系统名称 <span className="text-[var(--color-status-danger)]">*</span>
+                虚拟系统名称 <span className="text-[var(--color-text-error)]">*</span>
               </label>
               <Input
                 value={uploadName}
@@ -701,7 +704,7 @@ function CreateVirtualSystemModal({
                 disabled={uploading}
               />
               {uploadName && !NAME_RE.test(uploadName.trim()) && (
-                <p className="text-xs text-[var(--color-status-danger)]">
+                <p className="text-xs text-[var(--color-text-error)]">
                   需以小写字母开头，仅允许小写字母、数字和连字符（^[a-z][a-z0-9-]*$）
                 </p>
               )}
@@ -763,7 +766,7 @@ function CreateVirtualSystemModal({
               <>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-[var(--color-text-secondary)]">
-                    选择源虚拟系统 <span className="text-[var(--color-status-danger)]">*</span>
+                    选择源虚拟系统 <span className="text-[var(--color-text-error)]">*</span>
                   </label>
                   <Select
                     value={srcName}
@@ -782,7 +785,7 @@ function CreateVirtualSystemModal({
 
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-[var(--color-text-secondary)]">
-                    新虚拟系统名称 <span className="text-[var(--color-status-danger)]">*</span>
+                    新虚拟系统名称 <span className="text-[var(--color-text-error)]">*</span>
                   </label>
                   <Input
                     value={cloneName}
@@ -792,7 +795,7 @@ function CreateVirtualSystemModal({
                     disabled={cloneMutation.isPending}
                   />
                   {cloneName && !NAME_RE.test(cloneName.trim()) && (
-                    <p className="text-xs text-[var(--color-status-danger)]">
+                    <p className="text-xs text-[var(--color-text-error)]">
                       需匹配 ^[a-z][a-z0-9-]*$
                     </p>
                   )}
@@ -1148,7 +1151,7 @@ function EditVirtualSystemDrawer({
                         size="sm"
                         onClick={() => setEnvPairs(envPairs.filter((_, i) => i !== idx))}
                       >
-                        <Trash2 className="h-3.5 w-3.5 text-[var(--color-status-danger)]" />
+                        <Trash2 className="h-3.5 w-3.5 text-[var(--color-text-error)]" />
                       </Button>
                     </div>
                   ))}

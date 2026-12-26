@@ -25,6 +25,25 @@ const DefaultRetentionDays = 7
 // REQ-2.3.1: 数值锁定 50 个
 const DefaultFileHistoryVersions = 50
 
+// DefaultMaxUploadSizeMB 上传文件大小上限（MB，§2.12.6 锁定 100MB，WP8GAP-06）
+const DefaultMaxUploadSizeMB = 100
+
+// DefaultLogMaxSizeMB / DefaultLogMaxFiles / DefaultShutdownGraceSeconds 等规格锁定默认值（WP8GAP-07）
+const (
+	DefaultLogMaxSizeMB          = 10
+	DefaultLogMaxFiles           = 5
+	DefaultShutdownGraceSeconds  = 30
+	DefaultDiskWarnPercent       = 85
+	DefaultDiskCriticalPercent   = 95
+	DefaultWriteTriggerMB        = 100
+	DefaultMinRescanMinutes      = 15
+	DefaultRestartBackoffMs      = 1000
+	DefaultRestartMaxBackoffMs   = 30000
+	DefaultRestartMultiplier     = 2
+	DefaultRestartMaxRetries     = 0
+	DefaultRestartResetAfterSecs = 300
+)
+
 // DefaultRunHistoryRetentionSeconds 运行历史保留秒数（由 DefaultRetentionDays 派生）
 // REQ-2.2.9: 数值锁定 7 天
 func DefaultRunHistoryRetentionSeconds() int {
@@ -53,16 +72,16 @@ func SetDefaults(cfg *Config) {
 		}
 	}
 	if s.LogMaxSizeMB == 0 {
-		s.LogMaxSizeMB = 10
+		s.LogMaxSizeMB = DefaultLogMaxSizeMB
 	}
 	if s.LogMaxFiles == 0 {
-		s.LogMaxFiles = 5
+		s.LogMaxFiles = DefaultLogMaxFiles
 	}
 	if s.LogLevel == "" {
 		s.LogLevel = "info"
 	}
 	if s.ShutdownGraceSeconds == 0 {
-		s.ShutdownGraceSeconds = 30
+		s.ShutdownGraceSeconds = DefaultShutdownGraceSeconds
 	}
 	if s.ExtensionDefaultTimeoutSeconds == 0 {
 		s.ExtensionDefaultTimeoutSeconds = DefaultExtensionTimeoutSeconds
@@ -77,7 +96,7 @@ func SetDefaults(cfg *Config) {
 		s.FileHistoryVersions = DefaultFileHistoryVersions
 	}
 	if s.MaxUploadSizeMB == 0 {
-		s.MaxUploadSizeMB = 100
+		s.MaxUploadSizeMB = DefaultMaxUploadSizeMB
 	}
 
 	// 容器孤儿进程治理默认值（规格 v1.7）
@@ -117,16 +136,16 @@ func SetDefaults(cfg *Config) {
 		sg.Enabled = &t
 	}
 	if sg.DiskWarnPercent == 0 {
-		sg.DiskWarnPercent = 85
+		sg.DiskWarnPercent = DefaultDiskWarnPercent
 	}
 	if sg.DiskCriticalPercent == 0 {
-		sg.DiskCriticalPercent = 95
+		sg.DiskCriticalPercent = DefaultDiskCriticalPercent
 	}
 	if sg.WriteTriggerMB == 0 {
-		sg.WriteTriggerMB = 100
+		sg.WriteTriggerMB = DefaultWriteTriggerMB
 	}
 	if sg.MinRescanMinutes == 0 {
-		sg.MinRescanMinutes = 15
+		sg.MinRescanMinutes = DefaultMinRescanMinutes
 	}
 
 	// HD-7：仅省略（nil）时填默认，显式 [] 保留为空
@@ -145,18 +164,18 @@ func SetDefaults(cfg *Config) {
 		d.Policy = "always"
 	}
 	if d.BackoffMs == nil {
-		d.BackoffMs = IntPtr(1000)
+		d.BackoffMs = IntPtr(DefaultRestartBackoffMs)
 	}
 	if d.MaxBackoffMs == nil {
-		d.MaxBackoffMs = IntPtr(30000)
+		d.MaxBackoffMs = IntPtr(DefaultRestartMaxBackoffMs)
 	}
 	if d.Multiplier == nil {
-		d.Multiplier = IntPtr(2)
+		d.Multiplier = IntPtr(DefaultRestartMultiplier)
 	}
 	if d.MaxRetries == nil {
-		d.MaxRetries = IntPtr(0) // 0 = 不限制
+		d.MaxRetries = IntPtr(DefaultRestartMaxRetries) // 0 = 不限制
 	}
 	if d.ResetAfterSeconds == nil {
-		d.ResetAfterSeconds = IntPtr(300)
+		d.ResetAfterSeconds = IntPtr(DefaultRestartResetAfterSecs)
 	}
 }

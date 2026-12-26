@@ -52,6 +52,8 @@ type Server struct {
 	reloadManager         *watch.ReloadManager
 	reloadCallback        func(source string) *ReloadCallbackResult
 	configUpdatedHook     func(cfg *config.Config) // F-06-001 修复：PUT /api/settings 后同步全部运行期组件
+	serviceLogHub         *logging.ServiceLogHub
+	runLogHub             *logging.RunLogHub
 	eventRing             *EventRingBuffer
 	longPollLimiter      *LongPollLimiter
 	pathValidator        *PathValidator
@@ -265,9 +267,7 @@ func (s *Server) UpdateConfig(cfg *config.Config) {
 	if cfg.Settings.LogLevel != "" {
 		logging.SetSupdLogLevel(cfg.Settings.LogLevel)
 	}
-	if cfg.Settings.LogMaxSizeMB > 0 || cfg.Settings.LogMaxFiles > 0 {
-		logging.SetSupdLogRotation(cfg.Settings.LogMaxSizeMB, cfg.Settings.LogMaxFiles)
-	}
+	logging.SetSupdLogRotation(cfg.Settings.LogMaxSizeMB, cfg.Settings.LogMaxFiles)
 	if hook != nil {
 		hook(cfg)
 	}
@@ -328,6 +328,12 @@ func (s *Server) isExtensionRunning(name, service string) bool {
 // SetVirtualSystemProvider 注入虚拟系统管理 Provider。
 func (s *Server) SetVirtualSystemProvider(p VirtualSystemProvider) {
 	s.virtualSystemProvider = p
+}
+
+// SetLogHubs 注入服务日志与扩展任务日志 post-flush 唤醒中心（G-02-01）。
+func (s *Server) SetLogHubs(svcHub *logging.ServiceLogHub, runHub *logging.RunLogHub) {
+	s.serviceLogHub = svcHub
+	s.runLogHub = runHub
 }
 
 // SetGuardEngines 注入单遍进程快照引擎、容器孤儿治理引擎与低唤醒目录空间防爆盘引擎。

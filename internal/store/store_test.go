@@ -434,6 +434,68 @@ func TestRetention(t *testing.T) {
 	}
 }
 
+// TestRetentionExecution30DaysBoundary 验证操作执行 30 天保留边界（WP8GAP-10，规格 §2.15）
+func TestRetentionExecution30DaysBoundary(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	defer s.Close(5 * time.Second)
+
+	now := nowMillis()
+	dayMS := int64(24 * time.Hour / time.Millisecond)
+
+	if _, err := s.CreateExecution(testCtx(), CreateExecutionInput{
+		ExecutionID: "exec-expired", OperationID: "op", OperationLabel: "op",
+		CreatedAt: now - 31*dayMS,
+		Runs:      []PlannedRun{{RunID: "run-expired", Phase: "global", ExtensionName: "e", ActionID: "a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateExecution(testCtx(), CreateExecutionInput{
+		ExecutionID: "exec-fresh", OperationID: "op", OperationLabel: "op",
+		CreatedAt: now - 29*dayMS,
+		Runs:      []PlannedRun{{RunID: "run-fresh", Phase: "global", ExtensionName: "e", ActionID: "a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RunRetention(testCtx(), now); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetExecution(testCtx(), "exec-expired"); d != nil {
+		t.Fatal("execution older than 30 days should be purged")
+	}
+	if d, _ := s.GetExecution(testCtx(), "exec-fresh"); d == nil {
+		t.Fatal("execution newer than 30 days should be retained")
+	}
+}
+
+// TestRetentionTopic30DaysBoundary 验证已关闭 Topic 30 天保留边界（WP8GAP-10，规格 §2.15）
+func TestRetentionTopic30DaysBoundary(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	defer s.Close(5 * time.Second)
+
+	now := nowMillis()
+	dayMS := int64(24 * time.Hour / time.Millisecond)
+
+	expiredTopic := mustCreateOperationTopic(t, s, "topic-expired", now)
+	if err := s.CloseTopic(testCtx(), expiredTopic, now-31*dayMS); err != nil {
+		t.Fatal(err)
+	}
+	freshTopic := mustCreateOperationTopic(t, s, "topic-fresh", now)
+	if err := s.CloseTopic(testCtx(), freshTopic, now-29*dayMS); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RunRetention(testCtx(), now); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetTopic(testCtx(), expiredTopic); d != nil {
+		t.Fatal("closed topic older than 30 days should be purged")
+	}
+	if d, _ := s.GetTopic(testCtx(), freshTopic); d == nil {
+		t.Fatal("closed topic newer than 30 days should be retained")
+	}
+}
+
 // TestRetentionPruneOldestExecutions 验证容量超限时严格淘汰最老的执行记录，保留最新的执行记录。
 func TestRetentionPruneOldestExecutions(t *testing.T) {
 	s := mustOpen(t, t.TempDir())

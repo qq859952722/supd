@@ -209,13 +209,13 @@ export function MountListEditor({ value, onChange, scope, serviceName }: MountLi
                       onClick={() => removeRow(idx)}
                       title="移除此映射"
                     >
-                      <Trash2 className="h-3.5 w-3.5 text-[var(--color-status-danger)]" />
+                      <Trash2 className="h-3.5 w-3.5 text-[var(--color-text-error)]" />
                     </Button>
                   </div>
                 </div>
 
                 {errMsg && (
-                  <p className="mt-1.5 flex items-center gap-1 text-xs text-[var(--color-status-danger)]">
+                  <p className="mt-1.5 flex items-center gap-1 text-xs text-[var(--color-text-error)]">
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                     {errMsg}
                   </p>

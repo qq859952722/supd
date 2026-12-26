@@ -36,7 +36,7 @@ type PathValidator struct {
 	extraAllowed []string
 }
 
-// NewPathValidator 创建路径校验器。
+// NewPathValidator 创建路径校验器（H-03-02：对已存在 baseDir 执行 EvalSymlinks 规范化）。
 func NewPathValidator(baseDir string) *PathValidator {
 	if baseDir == "" {
 		baseDir = "/etc/supd"
@@ -45,14 +45,20 @@ func NewPathValidator(baseDir string) *PathValidator {
 	if err == nil {
 		baseDir = abs
 	}
+	if realBase, rerr := filepath.EvalSymlinks(baseDir); rerr == nil {
+		baseDir = realBase
+	}
 	return &PathValidator{baseDir: filepath.Clean(baseDir)}
 }
 
-// AddAllowedPath 添加额外允许的只读绝对目录。
+// AddAllowedPath 添加额外允许的只读绝对目录（H-03-02：对已存在目录执行 EvalSymlinks 规范化）。
 func (v *PathValidator) AddAllowedPath(absPath string) {
 	abs, err := filepath.Abs(absPath)
 	if err != nil {
 		return
+	}
+	if realPath, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = realPath
 	}
 	v.extraAllowed = append(v.extraAllowed, filepath.Clean(abs))
 }

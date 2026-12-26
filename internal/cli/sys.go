@@ -60,6 +60,7 @@ var sysCloneCmd = &cobra.Command{
 var sysRmCmd = &cobra.Command{
 	Use:   "rm <name>",
 	Short: "删除虚拟系统",
+	Long:  "永久删除 systems/<name> 目录及其 rootfs 数据；若仍有服务引用该虚拟系统将拒绝删除。",
 	Args:  exactArgs(1),
 	RunE:  runSysRm,
 }

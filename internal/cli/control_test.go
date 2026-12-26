@@ -588,8 +588,8 @@ func TestShowServiceStatus_Success(t *testing.T) {
 	mux.HandleFunc("/api/services/svc1", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]any{
-			"name":  "svc1",
-			"state": "up",
+			"name":   "svc1",
+			"status": "up",
 		})
 	})
 
@@ -627,8 +627,8 @@ func TestShowAllServicesStatus_Success(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]any{
 			"services": []map[string]any{
-				{"name": "svc1", "state": "up"},
-				{"name": "svc2", "state": "down"},
+				{"name": "svc1", "status": "up"},
+				{"name": "svc2", "status": "down"},
 			},
 		})
 	})
@@ -683,14 +683,50 @@ func TestShowAllServicesStatus_ListError(t *testing.T) {
 func TestPrintServiceStatus(t *testing.T) {
 	// 仅验证不 panic 即可
 	svc := map[string]any{
-		"name":  "test-svc",
-		"state": "running",
+		"name":   "test-svc",
+		"status": "running",
 	}
 	printServiceStatus(svc)
 
 	// 空 map 也不应 panic
 	emptySvc := map[string]any{}
 	printServiceStatus(emptySvc)
+}
+
+// TestStopAllServices_SkipsStopped 验证 stop --all 基于 API 的 status 字段跳过 down/failed/pending（N-EX-05 / F-07-01）
+func TestStopAllServices_SkipsStopped(t *testing.T) {
+	var stopped []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"services": []map[string]any{
+				{"name": "svc-up", "status": "up"},
+				{"name": "svc-down", "status": "down"},
+				{"name": "svc-failed", "status": "failed"},
+				{"name": "svc-pending", "status": "pending"},
+			},
+		})
+	})
+	mux.HandleFunc("/api/services/svc-up/stop", func(w http.ResponseWriter, r *http.Request) {
+		stopped = append(stopped, "svc-up")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"stopping"}`))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected stop request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewAPIClient(srv.URL, "")
+	if err := stopAllServices(client); err != nil {
+		t.Fatalf("stopAllServices failed: %v", err)
+	}
+	if len(stopped) != 1 || stopped[0] != "svc-up" {
+		t.Fatalf("expected only svc-up stopped, got %v", stopped)
+	}
 }
 
 // ===== runReload 测试 =====

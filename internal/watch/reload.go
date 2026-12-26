@@ -32,9 +32,10 @@ type ReloadResult struct {
 // ReloadManager 配置热重载管理器
 // REQ-F-027 / A-06-2: 使用 mu sync.RWMutex 保护 pendingChanges，支持 API 层并发读取与清理
 type ReloadManager struct {
-	mu             sync.RWMutex
-	discovery      *Discovery
-	pendingChanges map[string]*PendingChange // key=服务名或"global"
+	mu                 sync.RWMutex
+	discovery          *Discovery
+	pendingChanges     map[string]*PendingChange // key=服务名或"global"
+	supdPendingRestart []string                  // N-04-01: 需重启 supd 本身才能生效的 config.yaml 字段
 }
 
 // NewReloadManager 创建热重载管理器
@@ -46,14 +47,19 @@ func NewReloadManager(discovery *Discovery) *ReloadManager {
 	}
 }
 
-// Reload 对比旧的 DiscoveryResult 和新的 DiscoveryResult，生成 ReloadResult
-// REQ-F-027: 对每个变更的服务/扩展/配置，调用 ClassifyChange 进行分类
-// REQ-F-027: 热重载不中断正在运行的服务和脚本，让它们继续正常运行
+// Reload 对比旧的 DiscoveryResult 和新的 DiscoveryResult，生成并提交 ReloadResult。
 func (rm *ReloadManager) Reload(oldResult, newResult *DiscoveryResult) *ReloadResult {
+	result, pending := rm.ComputeReload(oldResult, newResult)
+	rm.CommitPendingChanges(pending, nil)
+	return result
+}
+
+// ComputeReload 纯计算版本：仅对比新旧 DiscoveryResult 生成 ReloadResult 与待提交 PendingChange，
+// 不修改 rm.pendingChanges（供 applyReload Phase A 零副作用调用）。
+func (rm *ReloadManager) ComputeReload(oldResult, newResult *DiscoveryResult) (*ReloadResult, []PendingChange) {
 	result := &ReloadResult{}
 
 	// N-04-I2 / A-06-1 修复：配置错误时保留旧配置（不中断服务），并按资源类型生成准确告警文案
-	// 规格 §2.4: 配置错误时旧配置仍然生效，不中断服务
 	preserved := PreserveOldConfigOnError(oldResult, newResult)
 	for _, entry := range preserved {
 		switch {
@@ -66,22 +72,69 @@ func (rm *ReloadManager) Reload(oldResult, newResult *DiscoveryResult) *ReloadRe
 		}
 	}
 
-	// 1. 对比全局配置（config.yaml）
 	rm.compareConfig(oldResult, newResult, result)
-
-	// 2. 对比服务配置（service.yaml + env.yaml）
 	rm.compareServices(oldResult, newResult, result)
-
-	// 3. 对比全局扩展配置（meta.yaml + env.yaml）
 	rm.compareGlobalExtensions(oldResult, newResult, result)
-
-	// 4. 对比服务级扩展配置
 	rm.compareServiceExtensions(oldResult, newResult, result)
-
-	// 5. 对比虚拟系统配置（system.yaml → 绑定该虚拟系统的服务标记待生效，A-06-1）
 	rm.compareSystems(oldResult, newResult, result)
 
-	return result
+	pending := make([]PendingChange, len(result.PendingChanges))
+	copy(pending, result.PendingChanges)
+	return result, pending
+}
+
+// CommitPendingChanges 原子提交 Phase A 计算出的待生效变更与需重启 supd 字段（N-04-01）。
+func (rm *ReloadManager) CommitPendingChanges(pending []PendingChange, supdRestartFields []string) {
+	if len(pending) == 0 && len(supdRestartFields) == 0 {
+		return
+	}
+	now := time.Now()
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	for _, pc := range pending {
+		if len(pc.Changes) == 0 {
+			continue
+		}
+		key := pc.ServiceName
+		if key == "" {
+			key = "global"
+		}
+		if existing, ok := rm.pendingChanges[key]; ok {
+			existing.Changes = mergeUniqueChanges(existing.Changes, pc.Changes)
+			existing.DetectedAt = now
+		} else {
+			copied := append([]ClassifiedChange(nil), pc.Changes...)
+			rm.pendingChanges[key] = &PendingChange{
+				ServiceName: pc.ServiceName,
+				Changes:     copied,
+				DetectedAt:  now,
+			}
+		}
+	}
+	if len(supdRestartFields) > 0 {
+		seen := make(map[string]struct{}, len(rm.supdPendingRestart))
+		for _, f := range rm.supdPendingRestart {
+			seen[f] = struct{}{}
+		}
+		for _, f := range supdRestartFields {
+			if _, ok := seen[f]; !ok {
+				seen[f] = struct{}{}
+				rm.supdPendingRestart = append(rm.supdPendingRestart, f)
+			}
+		}
+	}
+}
+
+// PendingSupdRestartFields 返回需重启 supd 才能生效的字段列表副本（N-04-01）。
+func (rm *ReloadManager) PendingSupdRestartFields() []string {
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	if len(rm.supdPendingRestart) == 0 {
+		return nil
+	}
+	out := make([]string, len(rm.supdPendingRestart))
+	copy(out, rm.supdPendingRestart)
+	return out
 }
 
 // compareSystems 对比虚拟系统配置变更，对绑定该系统的未删服务生成待生效变更（A-06-1）。
@@ -258,31 +311,12 @@ func (rm *ReloadManager) processChanges(serviceName string, changes []Classified
 	}
 
 	if len(pendingChanges) > 0 {
-		key := serviceName
-		if key == "" {
-			key = "global"
-		}
 		pc := PendingChange{
 			ServiceName: serviceName,
 			Changes:     pendingChanges,
 			DetectedAt:  time.Now(),
 		}
 		result.PendingChanges = append(result.PendingChanges, pc)
-
-		// 同时更新 ReloadManager 内部的 pendingChanges 缓存（加锁 + 按 File+Category+Fields 去重，A-06-2）
-		rm.mu.Lock()
-		if existing, ok := rm.pendingChanges[key]; ok {
-			existing.Changes = mergeUniqueChanges(existing.Changes, pendingChanges)
-			existing.DetectedAt = time.Now()
-		} else {
-			copied := append([]ClassifiedChange(nil), pendingChanges...)
-			rm.pendingChanges[key] = &PendingChange{
-				ServiceName: serviceName,
-				Changes:     copied,
-				DetectedAt:  time.Now(),
-			}
-		}
-		rm.mu.Unlock()
 	}
 }
 
@@ -339,17 +373,29 @@ func (rm *ReloadManager) ClearPendingChanges(serviceName string) {
 	rm.mu.Unlock()
 }
 
-// ReloadConfig 对比全局配置变更的便捷方法
-// REQ-F-027: config.yaml 变更需要对比 old/new Config
+// ReloadConfig 对比全局配置变更并提交待生效与 supd 重启字段。
 func (rm *ReloadManager) ReloadConfig(configPath string, oldCfg, newCfg *config.Config) *ReloadResult {
-	result := &ReloadResult{}
+	result, pending, supdFields := rm.ComputeConfigReload(configPath, oldCfg, newCfg)
+	rm.CommitPendingChanges(pending, supdFields)
+	return result
+}
 
+// ComputeConfigReload 纯计算版本：不修改 rm.pendingChanges / supdPendingRestart（applyReload Phase A）。
+func (rm *ReloadManager) ComputeConfigReload(configPath string, oldCfg, newCfg *config.Config) (*ReloadResult, []PendingChange, []string) {
+	result := &ReloadResult{}
 	changes := ClassifyChange(configPath, oldCfg, newCfg)
+	var supdFields []string
 	if len(changes) > 0 {
 		rm.processChanges("global", changes, result)
+		for _, c := range changes {
+			if c.Category == CategoryNeedSupdRestart {
+				supdFields = append(supdFields, c.Fields...)
+			}
+		}
 	}
-
-	return result
+	pending := make([]PendingChange, len(result.PendingChanges))
+	copy(pending, result.PendingChanges)
+	return result, pending, supdFields
 }
 
 // ReloadServiceEnv 对比服务级 env.yaml 变更
@@ -360,6 +406,7 @@ func (rm *ReloadManager) ReloadServiceEnv(envPath string, serviceName string) *R
 	changes := ClassifyChange(envPath, nil, nil)
 	if len(changes) > 0 {
 		rm.processChanges(serviceName, changes, result)
+		rm.CommitPendingChanges(result.PendingChanges, nil)
 	}
 
 	return result

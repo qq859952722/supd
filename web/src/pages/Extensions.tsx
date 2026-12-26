@@ -20,6 +20,8 @@ import { useNavigate } from 'react-router'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { IconPicker } from '@/components/common/IconPicker'
 import { getErrorMessage } from '@/lib/error-utils'
+import { getTaskStatusMeta } from '@/lib/task-status'
+import { validateIdentity, parseGroups, parseOptionalID } from '@/lib/identity-validation'
 
 export interface ExtensionInfo {
   name: string
@@ -85,6 +87,134 @@ interface ActionFormItem {
 interface CronScheduleItem {
   cron: string
   action: string
+  retry_on_failure?: boolean
+}
+
+const CRON_MONTH_NAMES: Record<string, number> = {
+  JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6,
+  JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12,
+}
+const CRON_DOW_NAMES: Record<string, number> = {
+  SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6,
+}
+
+function parseCronFieldValues(
+  field: string,
+  min: number,
+  max: number,
+  names?: Record<string, number>,
+  allowQuestion?: boolean,
+): Set<number> | null {
+  if (!field) return null
+  const upper = field.toUpperCase()
+  if (allowQuestion && upper === '?') {
+    const all = new Set<number>()
+    for (let i = min; i <= max; i++) all.add(i)
+    return all
+  }
+  const result = new Set<number>()
+  const parseAtom = (tok: string): number | null => {
+    if (names && tok in names) return names[tok] ?? null
+    if (!/^\d+$/.test(tok)) return null
+    const n = Number(tok)
+    if (!Number.isInteger(n) || n < min || n > max) return null
+    return n
+  }
+  const parts = upper.split(',')
+  for (const part of parts) {
+    if (!part) return null
+    const stepSplit = part.split('/')
+    if (stepSplit.length > 2) return null
+    const rangeExpr = stepSplit[0] ?? ''
+    let step = 1
+    if (stepSplit.length === 2) {
+      const stepStr = stepSplit[1] ?? ''
+      if (!/^\d+$/.test(stepStr)) return null
+      step = Number(stepStr)
+      if (!Number.isInteger(step) || step <= 0) return null
+    }
+    if (rangeExpr === '*' || (allowQuestion && rangeExpr === '?')) {
+      for (let i = min; i <= max; i += step) result.add(i)
+      continue
+    }
+    const dashIdx = rangeExpr.indexOf('-')
+    if (dashIdx >= 0) {
+      const start = parseAtom(rangeExpr.slice(0, dashIdx))
+      const end = parseAtom(rangeExpr.slice(dashIdx + 1))
+      if (start === null || end === null || start > end) return null
+      for (let i = start; i <= end; i += step) result.add(i)
+      continue
+    }
+    const single = parseAtom(rangeExpr)
+    if (single === null) return null
+    if (stepSplit.length === 2) {
+      for (let i = single; i <= max; i += step) result.add(i)
+    } else {
+      result.add(single)
+    }
+  }
+  return result.size > 0 ? result : null
+}
+
+// 严格对齐后端 robfig/cron/v3 ParseStandard（5 段：分[0-59] 时[0-23] 日[1-31] 月[1-12/JAN-DEC] 周[0-6/SUN-SAT]，支持 ?）
+export function isValidFiveFieldCron(expr: string): boolean {
+  const parts = expr.trim().split(/\s+/).filter(Boolean)
+  if (parts.length !== 5) return false
+  return (
+    parseCronFieldValues(parts[0] ?? '', 0, 59) !== null &&
+    parseCronFieldValues(parts[1] ?? '', 0, 23) !== null &&
+    parseCronFieldValues(parts[2] ?? '', 1, 31, undefined, true) !== null &&
+    parseCronFieldValues(parts[3] ?? '', 1, 12, CRON_MONTH_NAMES) !== null &&
+    parseCronFieldValues(parts[4] ?? '', 0, 6, CRON_DOW_NAMES, true) !== null
+  )
+}
+
+export function previewCronSchedule(expr: string, now: Date = new Date()): string | null {
+  const parts = expr.trim().split(/\s+/).filter(Boolean)
+  if (parts.length !== 5) return null
+  const mins = parseCronFieldValues(parts[0] ?? '', 0, 59)
+  const hours = parseCronFieldValues(parts[1] ?? '', 0, 23)
+  const doms = parseCronFieldValues(parts[2] ?? '', 1, 31, undefined, true)
+  const mons = parseCronFieldValues(parts[3] ?? '', 1, 12, CRON_MONTH_NAMES)
+  const dows = parseCronFieldValues(parts[4] ?? '', 0, 6, CRON_DOW_NAMES, true)
+  if (!mins || !hours || !doms || !mons || !dows) return null
+
+  const isWildcard = (raw: string) => /^(\*|\?)(\/1)?$/.test(raw)
+  const domWild = isWildcard(parts[2] ?? '')
+  const dowWild = isWildcard(parts[4] ?? '')
+  // 严格对齐后端 CronScheduler 固定时区 Asia/Shanghai (UTC+8)，避免跨时区浏览器本地时间偏差
+  const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
+  const cursor = new Date(now.getTime() + SHANGHAI_OFFSET_MS)
+  cursor.setUTCSeconds(0, 0)
+  cursor.setUTCMinutes(cursor.getUTCMinutes() + 1)
+
+  const maxLimitMs = cursor.getTime() + 366 * 24 * 60 * 60 * 1000
+  while (cursor.getTime() <= maxLimitMs) {
+    if (!mons.has(cursor.getUTCMonth() + 1)) {
+      cursor.setUTCMonth(cursor.getUTCMonth() + 1, 1)
+      cursor.setUTCHours(0, 0, 0, 0)
+      continue
+    }
+    const domMatch = doms.has(cursor.getUTCDate())
+    const dowMatch = dows.has(cursor.getUTCDay())
+    const dayMatch = domWild && dowWild ? true : domWild ? dowMatch : dowWild ? domMatch : domMatch || dowMatch
+    if (!dayMatch) {
+      cursor.setUTCDate(cursor.getUTCDate() + 1)
+      cursor.setUTCHours(0, 0, 0, 0)
+      continue
+    }
+    if (!hours.has(cursor.getUTCHours())) {
+      cursor.setUTCHours(cursor.getUTCHours() + 1, 0, 0, 0)
+      continue
+    }
+    if (!mins.has(cursor.getUTCMinutes())) {
+      cursor.setUTCMinutes(cursor.getUTCMinutes() + 1, 0, 0)
+      continue
+    }
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `下次执行：${cursor.getUTCFullYear()}-${pad(cursor.getUTCMonth() + 1)}-${pad(cursor.getUTCDate())} ${pad(cursor.getUTCHours())}:${pad(cursor.getUTCMinutes())}`
+  }
+  return '格式有效（未来一年内无匹配触发时间）'
 }
 
 export interface CreateFormState {
@@ -113,6 +243,10 @@ export interface CreateFormState {
   supd_lifecycle_events: string[]
   actions: ActionFormItem[]
   env_text: string
+  // F-01-01: 隔离配置（折叠）
+  inherit_service_env: boolean
+  system: string
+  mounts_text: string
 }
 
 export const initialFormState: CreateFormState = {
@@ -140,6 +274,9 @@ export const initialFormState: CreateFormState = {
   supd_lifecycle_events: [],
   actions: [],
   env_text: '',
+  inherit_service_env: false,
+  system: '',
+  mounts_text: '',
 }
 
 // 获取扩展的所有触发器类型标签
@@ -167,7 +304,17 @@ export function buildCreateExtensionPayload(form: CreateFormState): Record<strin
   if (form.on_schedule_enabled) {
     triggers.on_schedule = form.cron_schedules
       .filter((c) => c.cron.trim())
-      .map((c) => ({ cron: c.cron.trim(), action: c.action.trim() || undefined }))
+      .map((c) => {
+        const expr = c.cron.trim()
+        if (!isValidFiveFieldCron(expr)) {
+          throw new Error(`Cron 表达式无效：${expr}（须为合法 5 段格式）`)
+        }
+        return {
+          cron: expr,
+          action: c.action.trim() || undefined,
+          ...(c.retry_on_failure ? { retry_on_failure: true } : {}),
+        }
+      })
   }
 
   if (form.service_lifecycle_enabled && form.service_lifecycle_events.length > 0) {
@@ -203,14 +350,11 @@ export function buildCreateExtensionPayload(form: CreateFormState): Record<strin
     concurrency: form.concurrency || undefined,
     // §2.2.13: run_as（User 模式）与 run_as_uid（UID 模式）互斥，由 identityMode 决定
     ...(form.identityMode === 'uid'
-      ? (() => {
-          const groupsNums = form.run_as_groups.split(',').map((s) => s.trim()).filter(Boolean).map(Number).filter((n) => !isNaN(n) && n > 0)
-          return {
-            run_as_uid: parseInt(form.run_as_uid, 10) || undefined,
-            run_as_gid: parseInt(form.run_as_gid, 10) || undefined,
-            run_as_groups: groupsNums.length ? groupsNums : undefined,
-          }
-        })()
+      ? {
+          run_as_uid: parseOptionalID(form.run_as_uid, 1),
+          run_as_gid: parseOptionalID(form.run_as_gid, 0),
+          run_as_groups: parseGroups(form.run_as_groups).length ? parseGroups(form.run_as_groups) : undefined,
+        }
       : { run_as: form.run_as || undefined }),
     ui: { button_style: 'default', icon: form.icon },
     actions: form.actions.map((a) => ({
@@ -221,6 +365,11 @@ export function buildCreateExtensionPayload(form: CreateFormState): Record<strin
       operations: a.operations,
     })),
     triggers,
+    ...(form.inherit_service_env ? { inherit_service_env: true } : {}),
+    ...(form.system.trim() ? { system: form.system.trim() } : {}),
+    ...(form.mounts_text.trim()
+      ? { mounts: form.mounts_text.split('\n').map((s) => s.trim()).filter(Boolean) }
+      : {}),
   }
 }
 
@@ -262,6 +411,15 @@ export default function ExtensionsPage() {
     : /^[0-9]+\.[0-9]+\.[0-9]+$/.test(createForm.version)
       ? ''
       : '版本格式必须为 X.Y.Z，如 1.0.0'
+
+  // 身份字段校验（与 ServiceForm / 其余扩展表单共用 @/lib/identity-validation 单一真相源）
+  const identityErrors = validateIdentity({
+    identityMode: createForm.identityMode,
+    run_as: createForm.run_as,
+    run_as_uid: createForm.run_as_uid,
+    run_as_gid: createForm.run_as_gid,
+    run_as_groups: createForm.run_as_groups,
+  })
 
   // 分离全局扩展和服务扩展
   const globalExts = extensions.filter((e) => !e.service)
@@ -308,6 +466,11 @@ export default function ExtensionsPage() {
     onSuccess: () => {
       toast.success('扩展创建成功')
       queryClient.invalidateQueries({ queryKey: ['extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
+      queryClient.invalidateQueries({ queryKey: ['cron-extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-for-cron'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['service-extensions'] })
       setCreateForm(initialFormState)
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '扩展创建失败')) },
@@ -352,6 +515,11 @@ export default function ExtensionsPage() {
       setImportService('')
       if (importFileInputRef.current) importFileInputRef.current.value = ''
       queryClient.invalidateQueries({ queryKey: ['extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
+      queryClient.invalidateQueries({ queryKey: ['cron-extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-for-cron'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['service-extensions'] })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '导入确认失败')) },
   })
@@ -417,7 +585,7 @@ export default function ExtensionsPage() {
   const removeCronSchedule = (idx: number) => {
     setCreateForm((f) => ({ ...f, cron_schedules: f.cron_schedules.filter((_, i) => i !== idx) }))
   }
-  const updateCronSchedule = (idx: number, field: keyof CronScheduleItem, value: string) => {
+  const updateCronSchedule = (idx: number, field: keyof CronScheduleItem, value: string | boolean) => {
     setCreateForm((f) => ({
       ...f,
       cron_schedules: f.cron_schedules.map((c, i) => (i === idx ? { ...c, [field]: value } : c)),
@@ -749,24 +917,41 @@ export default function ExtensionsPage() {
                     />
                   </div>
                 ) : (
-                  <div className="mt-2 grid grid-cols-3 gap-3">
-                    <Input
-                      type="number"
-                      value={createForm.run_as_uid}
-                      onChange={(e) => setCreateForm((f) => ({ ...f, run_as_uid: e.target.value }))}
-                      placeholder="UID"
-                    />
-                    <Input
-                      type="number"
-                      value={createForm.run_as_gid}
-                      onChange={(e) => setCreateForm((f) => ({ ...f, run_as_gid: e.target.value }))}
-                      placeholder="GID（留空=UID）"
-                    />
-                    <Input
-                      value={createForm.run_as_groups}
-                      onChange={(e) => setCreateForm((f) => ({ ...f, run_as_groups: e.target.value }))}
-                      placeholder="补充组（逗号分隔）"
-                    />
+                  <div className="mt-2 space-y-1">
+                    <div className="grid grid-cols-3 gap-3">
+                      <div>
+                        <Input
+                          type="number"
+                          value={createForm.run_as_uid}
+                          onChange={(e) => setCreateForm((f) => ({ ...f, run_as_uid: e.target.value }))}
+                          placeholder="UID"
+                        />
+                        {identityErrors.run_as_uid && (
+                          <p className="mt-1 text-xs text-[var(--color-text-error)]">{identityErrors.run_as_uid}</p>
+                        )}
+                      </div>
+                      <div>
+                        <Input
+                          type="number"
+                          value={createForm.run_as_gid}
+                          onChange={(e) => setCreateForm((f) => ({ ...f, run_as_gid: e.target.value }))}
+                          placeholder="GID（留空=UID）"
+                        />
+                        {identityErrors.run_as_gid && (
+                          <p className="mt-1 text-xs text-[var(--color-text-error)]">{identityErrors.run_as_gid}</p>
+                        )}
+                      </div>
+                      <div>
+                        <Input
+                          value={createForm.run_as_groups}
+                          onChange={(e) => setCreateForm((f) => ({ ...f, run_as_groups: e.target.value }))}
+                          placeholder="补充组（逗号分隔）"
+                        />
+                        {identityErrors.run_as_groups && (
+                          <p className="mt-1 text-xs text-[var(--color-text-error)]">{identityErrors.run_as_groups}</p>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -877,33 +1062,57 @@ export default function ExtensionsPage() {
                           添加
                         </Button>
                       </div>
-                      {createForm.cron_schedules.map((item, idx) => (
-                        <div key={idx} className="flex gap-2 items-center">
-                          <Input
-                            value={item.cron}
-                            onChange={(e) => updateCronSchedule(idx, 'cron', e.target.value)}
-                            placeholder="cron 表达式（5 段），如 */5 * * * *"
-                            className="flex-1"
-                          />
-                          <select
-                            value={item.action}
-                            onChange={(e) => updateCronSchedule(idx, 'action', e.target.value)}
-                            className="flex-1 rounded-md border border-[var(--color-border-primary)] bg-[var(--color-bg-primary)] px-2.5 py-1.5 text-sm text-[var(--color-text-primary)]"
-                          >
-                            <option value="">不指定 action（可选）</option>
-                            {createForm.actions
-                              .filter((a) => a.id.trim())
-                              .map((a) => (
-                                <option key={a.id} value={a.id}>
-                                  {a.label ? `${a.label} (${a.id})` : a.id}
-                                </option>
-                              ))}
-                          </select>
-                          <Button variant="danger" size="sm" onClick={() => removeCronSchedule(idx)}>
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                      {createForm.cron_schedules.map((item, idx) => {
+                        const cronTrimmed = item.cron.trim()
+                        const cronInvalid = cronTrimmed.length > 0 && !isValidFiveFieldCron(cronTrimmed)
+                        return (
+                        <div key={idx} className="space-y-1">
+                          <div className="flex gap-2 items-center">
+                            <Input
+                              value={item.cron}
+                              onChange={(e) => updateCronSchedule(idx, 'cron', e.target.value)}
+                              placeholder="cron 表达式（5 段），如 */5 * * * *"
+                              className="flex-1"
+                            />
+                            <select
+                              value={item.action}
+                              onChange={(e) => updateCronSchedule(idx, 'action', e.target.value)}
+                              className="flex-1 rounded-md border border-[var(--color-border-primary)] bg-[var(--color-bg-primary)] px-2.5 py-1.5 text-sm text-[var(--color-text-primary)]"
+                            >
+                              <option value="">不指定 action（可选）</option>
+                              {createForm.actions
+                                .filter((a) => a.id.trim())
+                                .map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.label ? `${a.label} (${a.id})` : a.id}
+                                  </option>
+                                ))}
+                            </select>
+                            <label className="flex items-center gap-1 whitespace-nowrap text-xs text-[var(--color-text-secondary)]" title="失败后自动重试">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(item.retry_on_failure)}
+                                onChange={(e) => updateCronSchedule(idx, 'retry_on_failure', e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-[var(--color-border-primary)]"
+                              />
+                              失败重试
+                            </label>
+                            <Button variant="danger" size="sm" onClick={() => removeCronSchedule(idx)}>
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                          {cronInvalid ? (
+                            <p className="text-[11px] text-[var(--color-text-error)]">
+                              Cron 表达式须为 5 段（分 时 日 月 周），如 <code>*/5 * * * *</code>
+                            </p>
+                          ) : cronTrimmed.length > 0 ? (
+                            <p className="text-[11px] text-[var(--color-text-tertiary)]">
+                              {previewCronSchedule(cronTrimmed)}
+                            </p>
+                          ) : null}
                         </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   )}
                 </div>
@@ -1022,6 +1231,42 @@ export default function ExtensionsPage() {
                 ))}
               </div>
 
+              {/* F-01-01: 隔离配置（可折叠） */}
+              <details className="rounded-md border border-[var(--color-border-secondary)] px-3 py-2">
+                <summary className="cursor-pointer text-sm font-medium text-[var(--color-text-primary)]">
+                  隔离配置（可选）
+                </summary>
+                <div className="mt-3 space-y-3">
+                  <label className="flex items-center gap-2 text-sm text-[var(--color-text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={createForm.inherit_service_env}
+                      onChange={(e) => setCreateForm((f) => ({ ...f, inherit_service_env: e.target.checked }))}
+                      className="h-4 w-4 rounded border-[var(--color-border-primary)]"
+                    />
+                    继承所属服务环境变量 (inherit_service_env)
+                  </label>
+                  <div>
+                    <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">绑定虚拟系统 (system)</label>
+                    <Input
+                      value={createForm.system}
+                      onChange={(e) => setCreateForm((f) => ({ ...f, system: e.target.value }))}
+                      placeholder="留空则跟随宿主或服务"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">额外挂载（每行一条 src:dst 或 src:dst:ro）</label>
+                    <textarea
+                      value={createForm.mounts_text}
+                      onChange={(e) => setCreateForm((f) => ({ ...f, mounts_text: e.target.value }))}
+                      placeholder={'data:/app/data\nconfig:/etc/app:ro'}
+                      rows={2}
+                      className="w-full rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-primary)] px-3 py-2 text-sm text-[var(--color-text-primary)] font-mono"
+                    />
+                  </div>
+                </div>
+              </details>
+
               {/* 环境变量 */}
               <div>
                 <label className="text-sm font-medium text-[var(--color-text-primary)]">环境变量（每行 KEY=VALUE）</label>
@@ -1037,7 +1282,17 @@ export default function ExtensionsPage() {
             <DialogFooter>
               <Button
                 variant="primary"
-                disabled={createMutation.isPending || !createForm.name || !/^[a-z][a-z0-9-]*$/.test(createForm.name) || !createForm.entry || versionError !== ''}
+                disabled={
+                  createMutation.isPending ||
+                  !createForm.name ||
+                  !/^[a-z][a-z0-9-]*$/.test(createForm.name) ||
+                  !createForm.entry ||
+                  versionError !== '' ||
+                  (createForm.on_schedule_enabled &&
+                    (!createForm.cron_schedules.some((c) => c.cron.trim() !== '') ||
+                      createForm.cron_schedules.some((c) => c.cron.trim() !== '' && !isValidFiveFieldCron(c.cron))))
+                  || Object.keys(identityErrors).length > 0
+                }
                 onClick={() => createMutation.mutate()}
               >
                 {createMutation.isPending ? '创建中...' : '创建'}
@@ -1251,7 +1506,6 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
     onSuccess: () => {
       toast.success('已删除此次运行的日志')
       resetRunLogsRef.current()
-      queryClient.invalidateQueries({ queryKey: ['ext-run-logs', currentRunId] })
     },
     onError: (err) => {
       toast.error(getErrorMessage(err, '删除日志失败'))
@@ -1372,15 +1626,14 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
                             <Loader2 className="h-2.5 w-2.5 animate-spin" />
                             {run.progress ?? 0}%
                           </span>
-                        ) : (
-                          <span className={`text-[10px] font-medium ${
-                            run.state === 'success' ? 'text-[var(--color-text-success)]'
-                              : run.state === 'failed' || run.state === 'killed' ? 'text-[var(--color-text-error)]'
-                              : 'text-[var(--color-text-tertiary)]'
-                          }`}>
-                            {run.state}
-                          </span>
-                        )}
+                        ) : (() => {
+                          const meta = getTaskStatusMeta(run.state)
+                          return (
+                            <span className={`text-[10px] font-medium ${meta.textClass}`}>
+                              {meta.label}
+                            </span>
+                          )
+                        })()}
                       </div>
                       <div className="text-[10px] text-[var(--color-text-tertiary)] mt-0.5 truncate" title={`${run.action_id ? run.action_id + ' · ' : ''}${run.started_at || '-'}`}>
                         {run.action_id ? `${run.action_id} · ` : ''}
@@ -1403,21 +1656,19 @@ function ExtensionLogDialog({ extName, serviceName, onClose }: { extName: string
             {/* 选中 run 的状态栏 */}
             {selectedRun && (
               <div className="flex items-center gap-2 px-4 py-2 border-b border-[var(--color-border-secondary)] bg-[var(--color-surface-primary)] shrink-0">
-                <Badge
-                  variant={
-                    selectedRun.state === 'success' ? 'success'
-                      : selectedRun.state === 'failed' || selectedRun.state === 'killed' ? 'danger'
-                      : selectedRun.state === 'running' || selectedRun.state === 'pending' ? 'info'
-                      : 'secondary'
-                  }
-                >
-                  {selectedRun.state === 'running' || selectedRun.state === 'pending' ? (
-                    <span className="flex items-center gap-1">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      {selectedRun.state} {selectedRun.progress ?? 0}%
-                    </span>
-                  ) : selectedRun.state}
-                </Badge>
+                {(() => {
+                  const meta = getTaskStatusMeta(selectedRun.state)
+                  return (
+                    <Badge variant={meta.variant}>
+                      {selectedRun.state === 'running' || selectedRun.state === 'pending' ? (
+                        <span className="flex items-center gap-1">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {meta.label} {selectedRun.progress ?? 0}%
+                        </span>
+                      ) : meta.label}
+                    </Badge>
+                  )
+                })()}
                 <span className="text-xs text-[var(--color-text-tertiary)] font-mono">
                   {selectedRun.action_id || 'default'}
                 </span>

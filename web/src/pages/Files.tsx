@@ -104,6 +104,7 @@ export default function FilesPage() {
       apiPost('/api/files?path=' + encodeURIComponent(path), { content: '', is_dir: isDir }, true),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+      queryClient.invalidateQueries({ queryKey: ['files-tree-search'] })
       setCreateMode(null)
       setCreateName('')
       toast.success('创建成功')
@@ -119,6 +120,7 @@ export default function FilesPage() {
     mutationFn: (path: string) => apiDelete('/api/files?path=' + encodeURIComponent(path), true),
     onSuccess: (_data, path) => {
       queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+      queryClient.invalidateQueries({ queryKey: ['files-tree-search'] })
       // E-03-05 修复：同步关闭对应已打开标签，防止保存复活已删文件
       useEditorStore.getState().closeTabsByPathPrefix(path)
       setConfirmingDelete(null)
@@ -137,6 +139,7 @@ export default function FilesPage() {
       apiPost('/api/files/move?path=' + encodeURIComponent(oldPath), { destination: newPath }, true),
     onSuccess: (_data, vars) => {
       queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+      queryClient.invalidateQueries({ queryKey: ['files-tree-search'] })
       // E-03-05 修复：同步重命名已打开标签路径
       useEditorStore.getState().renameTabsByPathPrefix(vars.oldPath, vars.newPath)
       setRenameNode(null)
@@ -158,6 +161,7 @@ export default function FilesPage() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+      queryClient.invalidateQueries({ queryKey: ['files-tree-search'] })
       toast.success('上传成功')
     },
     onError: (err: unknown) => toast.error(getErrorMessage(err, '上传失败')),
@@ -257,7 +261,10 @@ export default function FilesPage() {
               variant="default"
               size="sm"
               className="h-7 px-1.5"
-              onClick={() => queryClient.invalidateQueries({ queryKey: ['file-tree'] })}
+              onClick={() => {
+                queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+                queryClient.invalidateQueries({ queryKey: ['files-tree-search'] })
+              }}
               title="刷新"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -272,7 +279,10 @@ export default function FilesPage() {
                 加载失败: {error instanceof Error ? error.message : '未知错误'}
               </div>
               <button
-                onClick={() => queryClient.invalidateQueries({ queryKey: ['file-tree'] })}
+                onClick={() => {
+                queryClient.invalidateQueries({ queryKey: ['file-tree'] })
+                queryClient.invalidateQueries({ queryKey: ['files-tree-search'] })
+              }}
                 className="text-xs text-[var(--color-brand-primary)] underline hover:opacity-80"
               >
                 重试

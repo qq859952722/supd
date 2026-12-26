@@ -7,13 +7,13 @@ import { t } from '@/lib/i18n'
 
 export function NotificationBell() {
   const navigate = useNavigate()
-  const { hasUnread } = useNotificationChanges()
+  const { hasUnread, reconnecting } = useNotificationChanges()
 
   return (
     <button
       type="button"
       aria-label={t.nav.notifications}
-      title={t.nav.notifications}
+      title={reconnecting ? `${t.nav.notifications}（连接重连中…）` : t.nav.notifications}
       onClick={() => navigate('/notifications')}
       className="relative rounded-md p-2 text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-secondary)] transition-colors"
     >

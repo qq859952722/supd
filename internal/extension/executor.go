@@ -22,6 +22,7 @@ import (
 	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/notification"
 	"github.com/supdorg/supd/internal/nsenter"
+	"github.com/supdorg/supd/internal/safego"
 	"github.com/supdorg/supd/internal/stream"
 )
 
@@ -50,6 +51,25 @@ type Executor struct {
 	// activeProcs 追踪运行中扩展进程，供关机超时同步强杀（WP1-EX-02）。
 	activeProcsMu sync.Mutex
 	activeProcs   map[string]*core.Process
+
+	// svcLogHub / runLogHub 日志中心（经 SetLogHubs 注入，不破坏 NewExecutor 签名）。
+	svcLogHub *logging.ServiceLogHub
+	runLogHub *logging.RunLogHub
+}
+
+// SetLogHubs 注入共享服务日志中心与扩展任务日志唤醒中心（G-01-EX-01, G-02-01）。
+func (e *Executor) SetLogHubs(svcHub *logging.ServiceLogHub, runHub *logging.RunLogHub) {
+	e.mu.Lock()
+	e.svcLogHub = svcHub
+	e.runLogHub = runHub
+	e.mu.Unlock()
+}
+
+// RunLogHub 返回已注入的扩展任务日志唤醒中心。
+func (e *Executor) RunLogHub() *logging.RunLogHub {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.runLogHub
 }
 
 func (e *Executor) registerActiveProc(runID string, proc *core.Process) {
@@ -90,7 +110,7 @@ func (e *Executor) KillAllRunning() int {
 			slog.Warn("kill active extension process group failed", "pid", p.PID(), "error", err)
 		}
 		if pid := p.PID(); pid > 0 {
-			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			if err := p.KillPIDVerified(syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 				slog.Warn("kill active extension pid failed", "pid", pid, "error", err)
 			}
 		}
@@ -394,7 +414,8 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 			}
 			stdoutDone <- struct{}{}
 		}()
-		parser := NewProtocolParser()
+		safego.Run("ext-stdout-"+meta.Name+"-"+runID, func() {
+			parser := NewProtocolParser()
 		rerr := stream.ReadLines(process.StdoutPipe(), executorLineLimit, func(line string) {
 			// A-03-2 修复：超过 8KB 被截断的行按普通日志处理，不参与 ::progress::/::result::/::notify:: 协议解析（§2.2.6）
 			if !strings.HasSuffix(line, stream.TruncationMarker) {
@@ -461,9 +482,10 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 				}
 			}
 		})
-		if rerr != nil && !isBenignReadErr(rerr) {
-			slog.Warn("extension stdout read error", "extension", meta.Name, "run_id", runID, "error", rerr)
-		}
+			if rerr != nil && !isBenignReadErr(rerr) {
+				slog.Warn("extension stdout read error", "extension", meta.Name, "run_id", runID, "error", rerr)
+			}
+		})
 		close(protocolCh)
 	}()
 
@@ -475,20 +497,20 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 			}
 			stderrDone <- struct{}{}
 		}()
-		rerr := stream.ReadLines(process.StderrPipe(), executorLineLimit, func(line string) {
-			if extLogger != nil {
-				// C-01-006: 记录写入错误，不阻塞主流程
-				if _, werr := extLogger.Write([]byte(line)); werr != nil {
-					slog.Warn("extension log write failed", "extension", meta.Name, "run_id", runID, "log_dir", e.logDir, "stream", "stderr", "error", werr)
+		safego.Run("ext-stderr-"+meta.Name+"-"+runID, func() {
+			rerr := stream.ReadLines(process.StderrPipe(), executorLineLimit, func(line string) {
+				if extLogger != nil {
+					if _, werr := extLogger.Write([]byte(line)); werr != nil {
+						slog.Warn("extension log write failed", "extension", meta.Name, "run_id", runID, "log_dir", e.logDir, "stream", "stderr", "error", werr)
+					}
+				} else {
+					slog.Info("extension stderr (logger unavailable)", "extension", meta.Name, "run_id", runID, "line", line)
 				}
-			} else {
-				// C-05-002 兜底：extLogger 创建失败时，stderr 透传到 slog 便于诊断
-				slog.Info("extension stderr (logger unavailable)", "extension", meta.Name, "run_id", runID, "line", line)
+			})
+			if rerr != nil && !isBenignReadErr(rerr) {
+				slog.Warn("extension stderr read error", "extension", meta.Name, "run_id", runID, "error", rerr)
 			}
 		})
-		if rerr != nil && !isBenignReadErr(rerr) {
-			slog.Warn("extension stderr read error", "extension", meta.Name, "run_id", runID, "error", rerr)
-		}
 	}()
 
 	return stdoutDone, stderrDone, protocolCh
@@ -676,6 +698,10 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 	}
 
 	// Steps 7-8: 启动 stdout/stderr 读取 goroutine + 创建扩展日志器（dry_run 不落盘，WP2-03）
+	e.mu.RLock()
+	svcHub := e.svcLogHub
+	runHub := e.runLogHub
+	e.mu.RUnlock()
 	var extLogger *logging.ExtensionLogger
 	if !tc.DryRun {
 		extLogger, err = logging.NewExtensionLogger(logging.ExtensionLogConfig{
@@ -684,10 +710,16 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 			ServiceName:    tc.ServiceName,
 			RunID:          ec.runID,
 			LogRootDir:     e.logDir,
+			ServiceLogHub:  svcHub,
 		})
 		if err != nil {
 			// 日志器创建失败不影响主流程
 			extLogger = nil
+		} else if runHub != nil {
+			if lw := extLogger.LogWriter(); lw != nil {
+				runHub.RegisterRun(ec.runID, lw)
+				defer runHub.UnregisterRun(ec.runID)
+			}
 		}
 	}
 
@@ -717,10 +749,10 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 
 	// Step 10: 阻塞等待 cmd.Wait() 返回
 	waitCh := make(chan waitResult, 1)
-	go func() {
+	safego.Go("ext-wait-"+meta.Name+"-"+ec.runID, func() {
 		exitCode, signaled, sig := process.Wait()
 		waitCh <- waitResult{exitCode: exitCode, signaled: signaled, sig: sig}
-	}()
+	})
 
 	// 同时监听 context 取消和进程退出
 	var wr waitResult
@@ -749,10 +781,8 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 				if err := process.KillProcessGroup(); err != nil {
 					slog.Warn("failed to send SIGKILL after timeout+cancel", "extension", meta.Name, "run_id", ec.runID, "error", err)
 				}
-				if pid := process.PID(); pid > 0 {
-					if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-						slog.Warn("fallback PID SIGKILL after timeout+cancel failed", "pid", pid, "error", err)
-					}
+				if err := process.KillPIDVerified(syscall.SIGKILL); err != nil {
+					slog.Warn("fallback PID SIGKILL after timeout+cancel failed", "pid", process.PID(), "error", err)
 				}
 				select {
 				case wr = <-waitCh:
@@ -779,10 +809,8 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 				if err := process.KillProcessGroup(); err != nil {
 					slog.Warn("failed to send SIGKILL after context cancel", "extension", meta.Name, "run_id", ec.runID, "error", err)
 				}
-				if pid := process.PID(); pid > 0 {
-					if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-						slog.Warn("fallback PID SIGKILL after context cancel failed", "pid", pid, "error", err)
-					}
+				if err := process.KillPIDVerified(syscall.SIGKILL); err != nil {
+					slog.Warn("fallback PID SIGKILL after context cancel failed", "pid", process.PID(), "error", err)
 				}
 				select {
 				case wr = <-waitCh:
@@ -878,25 +906,28 @@ type waitResult struct {
 	sig      syscall.Signal
 }
 
-// GetResult 根据 runID 获取运行结果
-// REQ-F-016: 查询任务状态
+// GetResult 根据 runID 获取运行结果副本（B3-L1：避免并发读取与更新竞态）
 func (e *Executor) GetResult(runID string) *RunResult {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.runResults[runID]
+	r := e.runResults[runID]
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
 }
 
-// ListResults 列出所有运行结果
-// REQ-F-016: 列出所有任务状态
-// 退化为当前 maxRunResults 内的记录，按插入序从最旧到最新返回。
+// ListResults 列出所有运行结果副本（B3-L1：浅拷贝防止数据竞态）
 func (e *Executor) ListResults() []*RunResult {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	results := make([]*RunResult, 0, len(e.insertOrder))
 	for _, runID := range e.insertOrder {
-		if r, ok := e.runResults[runID]; ok {
-			results = append(results, r)
+		if r, ok := e.runResults[runID]; ok && r != nil {
+			cp := *r
+			results = append(results, &cp)
 		}
 	}
 	return results

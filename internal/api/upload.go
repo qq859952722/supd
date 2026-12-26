@@ -10,12 +10,13 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
 )
 
-// MaxUploadSize 上传大小限制 100MB（数值锁定）
+// MaxUploadSize 上传大小限制 100MB（数值锁定，复用 config.DefaultMaxUploadSizeMB，WP8GAP-06）
 // REQ-C-009: 上传大小限制100MB
-const MaxUploadSize = 100 * 1024 * 1024 // 100MB
+const MaxUploadSize = config.DefaultMaxUploadSizeMB * 1024 * 1024 // 100MB
 
 // UploadResult 上传校验结果
 type UploadResult struct {

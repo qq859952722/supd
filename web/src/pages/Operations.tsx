@@ -3,10 +3,11 @@
 // 卡片字段与 GET /api/operations 真实 JSON 对齐；时间戳为 epoch 毫秒 number。
 
 import { useState, useCallback, useEffect, Fragment } from 'react'
+import { getTaskStatusMeta } from '@/lib/task-status'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router'
 import {
-  PlaySquare, Settings2, Loader2, CheckCircle, XCircle, AlertTriangle,
+  PlaySquare, Settings2, Loader2, CheckCircle, XCircle, AlertTriangle, Clock, Ban, Zap,
   ChevronRight, ChevronDown, FileText, ExternalLink, Inbox, AlertOctagon,
   Trash2, Plus, Puzzle, SlidersHorizontal,
 } from 'lucide-react'
@@ -868,25 +869,27 @@ function RunGroup({ title, runs }: { title: string; runs: OperationRun[] }) {
   )
 }
 
-// 七种任务状态徽标（与既有页面语义一致）。
+// 七种任务状态徽标（共享 task-status.ts 映射，区分 killed/timeout/canceled/pending 语义）。
 function RunStateBadge({ state }: { state: string }) {
-  const map: Record<string, 'default' | 'success' | 'warning' | 'danger' | 'info' | 'secondary'> = {
-    success: 'success',
-    failed: 'danger',
-    killed: 'danger',
-    timeout: 'warning',
-    canceled: 'warning',
-    running: 'info',
-    pending: 'default',
-  }
+  const meta = getTaskStatusMeta(state)
   return (
-    <Badge variant={map[state] ?? 'default'}>
-      {state === 'running' || state === 'pending'
+    <Badge variant={meta.variant}>
+      {state === 'running'
         ? <Loader2 className="h-3 w-3 animate-spin" />
-        : state === 'success' ? <CheckCircle className="h-3 w-3" />
-          : state === 'failed' ? <XCircle className="h-3 w-3" />
-            : <Fragment>{null}</Fragment>}
-      {state}
+        : state === 'pending'
+          ? <Clock className="h-3 w-3" />
+          : state === 'success'
+            ? <CheckCircle className="h-3 w-3" />
+            : state === 'failed'
+              ? <XCircle className="h-3 w-3" />
+              : state === 'timeout'
+                ? <AlertTriangle className="h-3 w-3" />
+                : state === 'canceled'
+                  ? <Ban className="h-3 w-3" />
+                  : state === 'killed'
+                    ? <Zap className="h-3 w-3" />
+                    : <Fragment>{null}</Fragment>}
+      {meta.label}
     </Badge>
   )
 }

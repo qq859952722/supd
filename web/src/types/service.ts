@@ -25,6 +25,7 @@ export interface ServiceItem {
   ports?: Array<{ protocol: string; port: number; address: string; state: string; is_http: boolean }>
   config_errors?: string[]
   warnings?: string[]
+  pending_changes?: string[]
 }
 
 /** 服务列表响应（GET /api/services） */

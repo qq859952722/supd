@@ -10,6 +10,7 @@ import (
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
+	"github.com/supdorg/supd/internal/safego"
 )
 
 // OrphanRiskCategory 孤儿进程风险分类。
@@ -358,6 +359,12 @@ func (g *OrphanGuard) RegisterMountNSOwner(inode uint64, owner MountNSOwner) {
 	g.mu.Unlock()
 }
 
+// isOrphanCandidate 统一孤儿根进程候选判据（M6：消除 orphan_guard 与 orphan_reap 两处重复实现）。
+// 活跃 docker exec 会话根进程在容器 PID NS 内观测为 PPID==0，天然不命中 rp.PPID == supdPID（§2.17.1 / A-14-EX-01）。
+func isOrphanCandidate(rp *RawProc, supdPID int, managedSet map[int]bool) bool {
+	return rp != nil && rp.PID != supdPID && !managedSet[rp.PID] && rp.State != "Z" && rp.PPID == supdPID
+}
+
 func (g *OrphanGuard) runLoop(ctx context.Context) {
 	defer close(g.stopped)
 
@@ -403,7 +410,9 @@ func (g *OrphanGuard) runLoop(ctx context.Context) {
 			active := g.active
 			g.mu.Unlock()
 			if active {
-				g.ScanAndEnforce(ctx, false)
+				safego.Run("orphan-guard-scan", func() {
+					g.ScanAndEnforce(ctx, false)
+				})
 			}
 			next := g.nextScanInterval()
 			timer.Reset(next)
@@ -420,7 +429,9 @@ func (g *OrphanGuard) runBurstScan(ctx context.Context) {
 	g.burstWG.Add(1)
 	g.mu.Unlock()
 	defer g.burstWG.Done()
-	g.ScanAndEnforce(ctx, true)
+	safego.Run("orphan-guard-burst", func() {
+		g.ScanAndEnforce(ctx, true)
+	})
 }
 
 func (g *OrphanGuard) nextScanInterval() time.Duration {
@@ -541,18 +552,10 @@ func (g *OrphanGuard) scanInternal(ctx context.Context, forceSnap bool, enforce 
 		}
 	}
 
-	// 2. 识别归口至 supdPID 的非受管孤儿根进程（严格豁免 docker exec 的 PPID==0 外部根）
+	// 2. 识别直接归口至 supdPID 的非受管孤儿根进程（活跃 docker exec PPID==0 天然不命中 PPID==supdPID，§2.17.1）。
 	orphanRoots := make([]*RawProc, 0)
 	for _, rp := range snap.Procs {
-		if rp.PID == g.supdPID || managedSet[rp.PID] {
-			continue
-		}
-		// 跳过已死亡僵尸（由 ZombieReaper 处理）
-		if rp.State == "Z" {
-			continue
-		}
-		// 仅选取直接归口至 supdPID 的孤儿根（其子孙将聚合进同一棵 OrphanProcessTree）
-		if rp.PPID == g.supdPID {
+		if isOrphanCandidate(rp, g.supdPID, managedSet) {
 			orphanRoots = append(orphanRoots, rp)
 		}
 	}
@@ -793,7 +796,19 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 		}
 	}
 
-	// 豁免判定
+	// 服务策略快照必须无条件刷新（在任何豁免优先级判断之前）：
+	// 否则若本次先命中 temp/command_whitelist 分支就会跳过写入，导致首次访问不记录 policy
+	// （temp 解除后丢失服务豁免），或服务策略变更后不刷新（解除后沿用过期 ignore）。
+	if attr.originService != "" {
+		if g.lastServicePolicy == nil {
+			g.lastServicePolicy = make(map[string]string)
+		}
+		if sm, exists := services[attr.originService]; exists {
+			g.lastServicePolicy[attr.originService] = sm.OrphanPolicy
+		}
+	}
+
+	// 豁免判定：优先级 temp > command_whitelist > service_policy
 	ignored := false
 	ignoreReason := ""
 	if _, ok := g.tempIgnored[key]; ok {
@@ -806,17 +821,7 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 		// A-14-3 修复：对齐规格 §2.3.1「orphan_policy: ignore（豁免该服务）」，
 		// 同时豁免运行期 escaped_running 与停服后 residual_stopped（含 CleanupForService），
 		// 若服务已被删除则回退到 lastServicePolicy 快照，手动 orphans kill 仍可清理。
-		if g.lastServicePolicy == nil {
-			g.lastServicePolicy = make(map[string]string)
-		}
-		var policy string
-		if sm, exists := services[attr.originService]; exists {
-			policy = sm.OrphanPolicy
-			g.lastServicePolicy[attr.originService] = policy
-		} else {
-			policy = g.lastServicePolicy[attr.originService]
-		}
-		if policy == "ignore" {
+		if g.lastServicePolicy[attr.originService] == "ignore" {
 			ignored = true
 			ignoreReason = "service_policy"
 		}

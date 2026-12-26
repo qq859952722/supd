@@ -160,8 +160,11 @@ func TestStrictUnmarshalUnknownField(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for unknown field in strict mode, got nil")
 	}
-	if !strings.Contains(err.Error(), "strict decode") {
-		t.Errorf("expected strict decode error, got: %v", err)
+	if !strings.Contains(err.Error(), "unknown_field") || !strings.Contains(err.Error(), "line 3") {
+		t.Errorf("expected error with line number and field name, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "in type config.") || strings.Contains(err.Error(), "yaml strict decode:") {
+		t.Errorf("expected cleaned error without internal prefix/type leak, got: %v", err)
 	}
 }
 

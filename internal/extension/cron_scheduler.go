@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 	"github.com/supdorg/supd/internal/identity"
+	"github.com/supdorg/supd/internal/safego"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -89,9 +90,10 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 	// 读取 cronTrigger（在锁内读取，jobFunc 闭包使用快照）
 	cronTrigger := s.cronTrigger
 
-	// REQ-D-004: 创建 cron job，到期时触发扩展执行
+	// REQ-D-004: 创建 cron job，到期时触发扩展执行（经 safego.Run 隔离单次 panic）
 	jobFunc := func() {
-		slog.Info("cron trigger fired", "service", serviceName, "extension", extName, "action", actionID)
+		safego.Run("cron-"+serviceName+"-"+extName+"-"+actionID, func() {
+			slog.Info("cron trigger fired", "service", serviceName, "extension", extName, "action", actionID)
 
 		// P-03-001 + B-04-001 修复：通过持锁 getter 读取 eventPublisher
 		if pub := s.dispatcher.getEventPublisher(); pub != nil {
@@ -193,6 +195,7 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 				cronTrigger.HandleResult(ctx, result, retryCfg, discovery)
 			}
 		}
+		})
 	}
 
 	entryID, err := s.cron.AddFunc(schedule, jobFunc)

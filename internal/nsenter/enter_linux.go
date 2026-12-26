@@ -161,8 +161,11 @@ func readSpecFromEnv() (*IsolationSpec, error) {
 func setupVirtualSystemRoot(spec *IsolationSpec) error {
 	newRoot := filepath.Clean(spec.RootFS)
 	info, err := os.Stat(newRoot)
-	if err != nil || !info.IsDir() {
-		return fmt.Errorf("invalid rootfs %q: %v", newRoot, err)
+	if err != nil {
+		return fmt.Errorf("invalid rootfs %q: %w", newRoot, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("invalid rootfs %q: not a directory", newRoot)
 	}
 
 	// 使 newRoot 成为独立挂载点（pivot_root 前提）

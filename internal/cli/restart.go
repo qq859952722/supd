@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/spf13/cobra"
 )
@@ -27,7 +28,7 @@ func runRestart(cmd *cobra.Command, args []string) error {
 
 	name := args[0]
 	var result map[string]any
-	if err := client.PostJSON("/api/services/"+name+"/restart", nil, &result); err != nil {
+	if err := client.PostJSON("/api/services/"+url.PathEscape(name)+"/restart", nil, &result); err != nil {
 		return fmt.Errorf("重启服务 %s 失败: %w", name, err)
 	}
 	infof("服务 %s 已重启", name)

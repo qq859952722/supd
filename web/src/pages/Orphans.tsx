@@ -824,8 +824,8 @@ export default function OrphansPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>服务</TableHead>
-                  <TableHead>物理块占用</TableHead>
-                  <TableHead>配额</TableHead>
+                  <TableHead>物理块占用（含日志）</TableHead>
+                  <TableHead>配额（含日志）</TableHead>
                   <TableHead>Top 3 子目录</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>

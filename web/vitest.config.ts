@@ -1,9 +1,11 @@
 import { defineConfig } from 'vitest/config'
+import react from '@vitejs/plugin-react'
 import path from 'path'
 
-// L-04-001: 前端测试框架（Vitest，轻量，纯逻辑单测，不引 jsdom/Playwright）
-// environment=node：被测 util 均为纯函数；api-client 通过 stub global fetch/window 测试，无需 DOM。
+// L-04-001: 前端测试框架（Vitest）：默认 environment=node 保持纯逻辑单测零开销，
+// 交互组件测试文件（*.test.tsx）通过文件顶部的 `// @vitest-environment jsdom` 按需启用 jsdom。
 export default defineConfig({
+  plugins: [react()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
@@ -11,7 +13,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    include: ['src/**/*.test.ts'],
+    include: ['src/**/*.test.{ts,tsx}'],
     // api-client 等模块含 token/toast 副作用，单测以纯逻辑为主，禁止输出噪声
     silent: false,
     coverage: {

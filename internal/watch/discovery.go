@@ -82,6 +82,21 @@ func (r *DiscoveryResult) SetSystems(next map[string]*SystemEntry) {
 	r.systemsMu.Unlock()
 }
 
+// UsableServices 返回所有配置有效的服务条目（过滤 nil 与 ParseError/Config==nil 损坏条目，R-01-01）。
+func (r *DiscoveryResult) UsableServices() map[string]*ServiceEntry {
+	if r == nil || len(r.Services) == 0 {
+		return nil
+	}
+	out := make(map[string]*ServiceEntry, len(r.Services))
+	for name, entry := range r.Services {
+		if entry == nil || entry.Config == nil {
+			continue
+		}
+		out[name] = entry
+	}
+	return out
+}
+
 // REQ-F-025: 文件发现器
 type Discovery struct {
 	baseDir       string   // /etc/supd/
@@ -102,16 +117,20 @@ func NewDiscovery(baseDir, logDir string, extensionDirs ...string) *Discovery {
 	}
 }
 
-// isBackupDir 判断目录名是否为删除扩展/服务时生成的备份目录。
+// IsBackupDir 判断目录名是否为删除扩展/服务时生成的备份目录。
 // DeleteExtension 会将目录 rename 为 <name>.bak.<timestamp>，这类目录不应被扫描为有效扩展/服务，
 // 否则会出现"删除扩展后列表里还有"的现象。
 // 合法服务/扩展名只含 [a-z0-9-]（不含点），故含 ".bak" 的目录名一定是备份。
-func isBackupDir(name string) bool {
+func IsBackupDir(name string) bool {
 	return strings.Contains(name, ".bak")
 }
 
-// isPreservedDataOnlyDir 判断服务目录是否仅包含删除服务后保留的 data/ 目录。
-func isPreservedDataOnlyDir(svcDir string) bool {
+func isBackupDir(name string) bool {
+	return IsBackupDir(name)
+}
+
+// IsPreservedDataOnlyDir 判断服务目录是否仅包含删除服务后保留的 data/ 目录。
+func IsPreservedDataOnlyDir(svcDir string) bool {
 	entries, err := os.ReadDir(svcDir)
 	if err != nil || len(entries) == 0 {
 		return false
@@ -125,6 +144,10 @@ func isPreservedDataOnlyDir(svcDir string) bool {
 		return false
 	}
 	return hasData
+}
+
+func isPreservedDataOnlyDir(svcDir string) bool {
+	return IsPreservedDataOnlyDir(svcDir)
 }
 
 // Scan 执行全部5种发现规则
@@ -163,38 +186,33 @@ func (d *Discovery) warnMissingDependencies(result *DiscoveryResult) {
 }
 
 // discoverSystems 扫描 baseDir/systems/ 发现虚拟系统。
-// resolveEntryDir 检查目录项是否为实体目录或工作区内的合法目录 symlink（A-08-1）。
-// 悬空/循环/越界 symlink 记入 result.Errors；指向普通文件的 symlink 静默跳过。
-func (d *Discovery) resolveEntryDir(parentDir string, entry os.DirEntry, result *DiscoveryResult) (string, bool) {
+// ResolveEntryDir 检查目录项是否为实体目录或工作区内的合法目录 symlink（A-08-1）。
+// 返回 (resolvedPath, ok, err)：
+// - ok == true: 可继续扫描的有效目录（实体目录或工作区/父扫描根内的目录 symlink）；
+// - ok == false && err != nil: 悬空/循环/越界 symlink（调用方应记录错误）；
+// - ok == false && err == nil: 普通文件或指向普通文件的 symlink（静默跳过）。
+func ResolveEntryDir(baseDir, parentDir string, entry os.DirEntry) (string, bool, error) {
 	if entry.IsDir() {
-		return filepath.Join(parentDir, entry.Name()), true
+		return filepath.Join(parentDir, entry.Name()), true, nil
 	}
 	if entry.Type()&os.ModeSymlink == 0 {
-		return "", false
+		return "", false, nil
 	}
 	fullPath := filepath.Join(parentDir, entry.Name())
 	resolved, err := filepath.EvalSymlinks(fullPath)
 	if err != nil {
-		result.Errors = append(result.Errors, DiscoveryError{
-			Path:    fullPath,
-			Message: fmt.Sprintf("invalid symlink directory: %v", err),
-		})
-		return "", false
+		return "", false, fmt.Errorf("invalid symlink directory: %v", err)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		result.Errors = append(result.Errors, DiscoveryError{
-			Path:    fullPath,
-			Message: fmt.Sprintf("stat symlink target failed: %v", err),
-		})
-		return "", false
+		return "", false, fmt.Errorf("stat symlink target failed: %v", err)
 	}
 	if !info.IsDir() {
-		return "", false
+		return "", false, nil
 	}
 	// 安全边界：仅允许跟随指向工作区或父扫描根内的目录 symlink，阻止逃逸
-	allowedRoot := d.baseDir
-	if baseAbs, bErr := filepath.EvalSymlinks(d.baseDir); bErr == nil && baseAbs != "" {
+	allowedRoot := baseDir
+	if baseAbs, bErr := filepath.EvalSymlinks(baseDir); bErr == nil && baseAbs != "" {
 		allowedRoot = baseAbs
 	}
 	parentAbs := parentDir
@@ -209,13 +227,22 @@ func (d *Discovery) resolveEntryDir(parentDir string, entry os.DirEntry, result 
 		return rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 	}
 	if !within(allowedRoot, resolved) && !within(parentAbs, resolved) {
-		result.Errors = append(result.Errors, DiscoveryError{
-			Path:    fullPath,
-			Message: "symlink target escapes allowed workspace directory",
-		})
-		return "", false
+		return "", false, fmt.Errorf("symlink target escapes allowed workspace directory")
 	}
-	return fullPath, true
+	return fullPath, true, nil
+}
+
+// resolveEntryDir 检查目录项是否为实体目录或工作区内的合法目录 symlink（A-08-1）。
+// 悬空/循环/越界 symlink 记入 result.Errors；指向普通文件的 symlink 静默跳过。
+func (d *Discovery) resolveEntryDir(parentDir string, entry os.DirEntry, result *DiscoveryResult) (string, bool) {
+	p, ok, err := ResolveEntryDir(d.baseDir, parentDir, entry)
+	if err != nil {
+		result.Errors = append(result.Errors, DiscoveryError{
+			Path:    filepath.Join(parentDir, entry.Name()),
+			Message: err.Error(),
+		})
+	}
+	return p, ok
 }
 
 func (d *Discovery) discoverSystems(result *DiscoveryResult) {
@@ -252,6 +279,15 @@ func (d *Discovery) discoverSystems(result *DiscoveryResult) {
 
 		if info, err := os.Stat(rootfsPath); err != nil || !info.IsDir() {
 			se.ParseError = "missing rootfs directory"
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    rootfsPath,
+				Message: se.ParseError,
+			})
+			result.Systems[sysName] = se
+			continue
+		}
+		if err := config.ValidateRootFSSymlink(rootfsPath); err != nil {
+			se.ParseError = err.Error()
 			result.Errors = append(result.Errors, DiscoveryError{
 				Path:    rootfsPath,
 				Message: se.ParseError,
@@ -351,11 +387,10 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 			continue
 		}
 
-		// REQ-F-025: 调用 config.LoadService() 解析
+		// REQ-F-025: 调用 config.LoadService() 解析并经单一真相源 ValidateServiceInDir 强校验
 		cfg, err := config.LoadService(configPath)
-		if err == nil && cfg.Name != "" && cfg.Name != svcName {
-			// K-01-1 裁决 3A：service.yaml name 与目录名强校验一致（对齐 system.yaml）
-			err = fmt.Errorf("service.yaml name %q does not match directory name %q", cfg.Name, svcName)
+		if err == nil {
+			err = config.ValidateServiceInDir(cfg, svcName)
 		}
 		if err != nil {
 			result.Errors = append(result.Errors, DiscoveryError{

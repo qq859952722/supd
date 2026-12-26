@@ -264,8 +264,8 @@ func validateServiceImport(stagingDir, expectedName string) error {
 	if err != nil {
 		return err
 	}
-	if svc.Name != expectedName {
-		return fmt.Errorf("service name mismatch: archive=%s request=%s", svc.Name, expectedName)
+	if err := config.ValidateServiceInDir(svc, expectedName); err != nil {
+		return err
 	}
 	entries, err := os.ReadDir(filepath.Join(stagingDir, "extensions"))
 	if err != nil {
@@ -571,6 +571,9 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if entries == nil {
+		entries = []string{}
+	}
 	resp := ImportPreviewResponse{Entries: entries}
 
 	// 解析 service.yaml 获取服务名和版本

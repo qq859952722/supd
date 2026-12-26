@@ -97,9 +97,15 @@ func writePIDFile(baseDir, name string, proc *Process) error {
 		return fmt.Errorf("create pidfile dir: %w", err)
 	}
 
-	ticks, _ := readProcStartTimeTicks(proc.PID())
+	ticks, ok := readProcStartTimeTicks(proc.PID())
+	if !ok {
+		slog.Warn("pidfile: failed to read process starttime ticks", "service", name, "pid", proc.PID())
+	}
 	supdPID := os.Getpid()
-	supdTicks, _ := readProcStartTimeTicks(supdPID)
+	supdTicks, ok := readProcStartTimeTicks(supdPID)
+	if !ok {
+		slog.Warn("pidfile: failed to read supd starttime ticks", "pid", supdPID)
+	}
 	rec := pidFileRecord{
 		Name:               name,
 		PID:                proc.PID(),

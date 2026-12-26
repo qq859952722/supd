@@ -116,6 +116,72 @@ async function safeFetch(input: RequestInfo | URL, init?: RequestInit, silent = 
   }
 }
 
+/** 单条逐行校验错误（与后端 ValidationError JSON 对齐）。 */
+export interface FileValidationIssue {
+  line?: number
+  column?: number
+  message: string
+}
+
+/** 从未知数组归一化逐行校验错误（过滤无 message 的脏数据，与 file-validation.ts 单一真相源）。 */
+export function normalizeFileValidationIssues(raw: unknown): FileValidationIssue[] {
+  if (!Array.isArray(raw)) return []
+  const out: FileValidationIssue[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const e = item as Record<string, unknown>
+    if (typeof e.message !== 'string' || e.message === '') continue
+    out.push({
+      line: typeof e.line === 'number' ? e.line : undefined,
+      column: typeof e.column === 'number' ? e.column : undefined,
+      message: e.message,
+    })
+  }
+  return out
+}
+
+/** 将逐行校验错误格式化为含行号的中文摘要（最多展示前 3 条，超出附总数）。 */
+export function formatFileValidationSummary(issues: FileValidationIssue[], emptyFallback = '文件内容校验失败'): string {
+  if (issues.length === 0) return emptyFallback
+  const head = issues
+    .slice(0, 3)
+    .map((e) => (e.line && e.line > 0 ? `第 ${e.line} 行：${e.message}` : e.message))
+    .join('；')
+  const more = issues.length > 3 ? `（共 ${issues.length} 处）` : ''
+  return `${head}${more}`
+}
+
+/**
+ * 识别 PUT /api/files 的 422 FileWriteResponse 形态并归一化为逐行错误数组。
+ * 返回 null 表示该响应体不是文件校验失败形态（走通用错误分支）。
+ */
+function extractFileValidationPayload(body: unknown): FileValidationIssue[] | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null
+  const rec = body as Record<string, unknown>
+  // 顶层必须声明 saved:false 且带 errors 数组（区别于 {"error":{...}} 通用错误形态）
+  if (rec.saved !== false || !Array.isArray(rec.errors)) return null
+  // saved:false 且 errors 为空也视为校验失败（避免静默成功）
+  return normalizeFileValidationIssues(rec.errors)
+}
+
+/** 保存文件（PUT /api/files）的统一入口：422 校验失败时抛出携带 errors 的 ApiException。 */
+export async function apiPutFile(
+  path: string,
+  content: string,
+  silent = false,
+): Promise<FileWriteResponse> {
+  return apiPut<FileWriteResponse>('/api/files?path=' + encodeURIComponent(path), { content }, silent)
+}
+
+/** PUT /api/files 成功响应（也与 422 FileWriteResponse 同构，仅 saved 不同）。 */
+export interface FileWriteResponse {
+  saved: boolean
+  reload_state: string
+  requires_restart?: string
+  warnings: string[]
+  errors: Array<{ line?: number; column?: number; message: string }>
+}
+
 async function handleResponse<T>(response: Response, silent = false): Promise<T> {
   if (response.status === 204) {
     return undefined as T
@@ -136,6 +202,29 @@ async function handleResponse<T>(response: Response, silent = false): Promise<T>
     if (response.status === 401) {
       // token失效，清除认证状态
       useAuthStore.getState().logout()
+    }
+    // PUT /api/files 422 契约特例：后端返回顶层 FileWriteResponse
+    //   { saved:false, errors:[{line,column,message}], warnings:[] }，没有 error/code/message。
+    //   若不在此显式识别，ApiException 会拿到空 message 且 details 丢失逐行错误，
+    //   导致 EditorTabs 的行内标红与保存失败原因全部失效（跨层契约断裂）。
+    //   仅限 422：其他状态码即便碰巧含 saved/errors 字段也走通用错误分支，杜绝误判。
+    if (response.status === 422) {
+      const fileValidationErrors = extractFileValidationPayload(body)
+      if (fileValidationErrors) {
+        const err = new ApiException(response.status, {
+          code: 'FILE_VALIDATION_FAILED',
+          message: formatFileValidationSummary(fileValidationErrors),
+          details: {
+            saved: (body as { saved?: unknown }).saved,
+            errors: fileValidationErrors,
+            warnings: (body as { warnings?: unknown }).warnings,
+          },
+        })
+        if (!silent) {
+          toast.error(err.message)
+        }
+        throw err
+      }
     }
     // P-01-01: 后端错误响应格式为 {"error": {"code":..., "message":..., "details":...}}
     // 兼容直接返回错误对象的场景
@@ -294,11 +383,6 @@ export interface ResponderRef {
   service_name: string
   extension_name: string
   action_id: string
-}
-
-/** 单操作详情。 */
-export interface OperationDetail extends OperationCard {
-  responders: ResponderRef[]
 }
 
 /** 操作执行中的 Run 快照（state 沿用七种任务状态）。 */

@@ -65,6 +65,61 @@ func TestStorageGuard_BaselineScanAndNoIdlePeriodicScan(t *testing.T) {
 	if ov2.Services[0].LastScannedAt != firstScanAt {
 		t.Fatalf("expected idle service not to be rescanned periodically (first=%s second=%s)", firstScanAt, ov2.Services[0].LastScannedAt)
 	}
+
+	// P3 回归：连续 3 个空闲 tick 不得清空活跃服务的缓存（lastScanTime 保持不变），
+	// 而从 Discovery 中移除的服务必须从 5 张持久 map 中清理。
+	activeServices := map[string]ServiceMeta{
+		"bigdir": {
+			Name:           "bigdir",
+			ServiceDir:     filepath.Join(baseDir, "services", "bigdir"),
+			State:          "up",
+			PID:            os.Getpid(),
+			MaxDirSizeMB:   1,
+			OnDiskExceeded: "alert",
+		},
+		"gone": {
+			Name:           "gone",
+			ServiceDir:     filepath.Join(baseDir, "services", "gone"),
+			State:          "down",
+			MaxDirSizeMB:   1,
+			OnDiskExceeded: "alert",
+		},
+	}
+	sg.hooks.GetServices = func() map[string]ServiceMeta { return activeServices }
+	sg.tickCheck(context.Background())
+	// 显式确保 5 张持久 map 在删除前均有 "gone" 条目，避免恒真断言
+	sg.mu.Lock()
+	sg.lastWriteBytes["gone"] = 4096
+	sg.accumWriteBytes["gone"] = 8192
+	sg.quotaAlerted["gone"] = true
+	sg.mu.Unlock()
+	if _, ok := sg.entries["gone"]; !ok {
+		t.Fatal("precondition failed: expected entries[gone] populated before prune")
+	}
+	// 记住 bigdir 扫描时间，再连续跑 3 个 tick
+	before := sg.lastScanTime["bigdir"]
+	delete(activeServices, "gone")
+	for i := 0; i < 3; i++ {
+		sg.tickCheck(context.Background())
+	}
+	if !sg.lastScanTime["bigdir"].Equal(before) {
+		t.Fatalf("expected bigdir lastScanTime unchanged across 3 idle ticks (before=%v after=%v)", before, sg.lastScanTime["bigdir"])
+	}
+	if _, exists := sg.entries["gone"]; exists {
+		t.Fatal("expected deleted service 'gone' pruned from entries")
+	}
+	if _, exists := sg.lastWriteBytes["gone"]; exists {
+		t.Fatal("expected deleted service 'gone' pruned from lastWriteBytes")
+	}
+	if _, exists := sg.accumWriteBytes["gone"]; exists {
+		t.Fatal("expected deleted service 'gone' pruned from accumWriteBytes")
+	}
+	if _, exists := sg.lastScanTime["gone"]; exists {
+		t.Fatal("expected deleted service 'gone' pruned from lastScanTime")
+	}
+	if _, exists := sg.quotaAlerted["gone"]; exists {
+		t.Fatal("expected deleted service 'gone' pruned from quotaAlerted")
+	}
 }
 
 func TestStorageGuard_CrossRestartAccumAndAdaptiveTrigger(t *testing.T) {
@@ -73,13 +128,23 @@ func TestStorageGuard_CrossRestartAccumAndAdaptiveTrigger(t *testing.T) {
 	if err := os.MkdirAll(svcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(svcDir, "data.bin"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	sg := NewStorageGuard(baseDir, "", config.StorageGuardConfig{
 		Enabled:          boolPtr(true),
-		WriteTriggerMB:   100,
+		WriteTriggerMB:   1,
 		MinRescanMinutes: 1,
-	}, NewProcessSnapshotEngine(), StorageGuardHooks{})
+	}, NewProcessSnapshotEngine(), StorageGuardHooks{
+		GetServices: func() map[string]ServiceMeta {
+			return map[string]ServiceMeta{
+				"small": {Name: "small", ServiceDir: svcDir, State: "up", PID: os.Getpid()},
+			}
+		},
+	})
 
-	// 验证跨服务重启累计写增量：pre-seed 已扫描态与上次写字节 600KB
+	// 预置上次扫描已超过 MinRescanMinutes 且跨重启前已累计 1.2MB，调用真实 tickCheck 触发扫描
+	sg.mu.Lock()
 	sg.entries["small"] = ServiceStorageEntry{
 		ServiceName:  "small",
 		DirPath:      svcDir,
@@ -87,25 +152,43 @@ func TestStorageGuard_CrossRestartAccumAndAdaptiveTrigger(t *testing.T) {
 	}
 	sg.lastScanTime["small"] = time.Now().Add(-5 * time.Minute)
 	sg.lastWriteBytes["small"] = 600 * 1024
-	sg.accumWriteBytes["small"] = 600 * 1024
-
-	// 模拟重启归零后新进程写入 500KB → 总累计 1.1MB >= 自适应下限 1MB → 应触发扫描
-	sg.mu.Lock()
-	curWrite := uint64(500 * 1024)
-	prevWrite := sg.lastWriteBytes["small"]
-	stepDelta := curWrite
-	if curWrite >= prevWrite {
-		stepDelta = curWrite - prevWrite
-	}
-	accum := sg.accumWriteBytes["small"] + stepDelta
+	sg.accumWriteBytes["small"] = 1200 * 1024
 	sg.mu.Unlock()
-	if accum < 1<<20 {
-		t.Fatalf("expected cross-restart accum >= 1MB, got %d", accum)
+
+	sg.tickCheck(context.Background())
+
+	sg.mu.Lock()
+	entry := sg.entries["small"]
+	sg.mu.Unlock()
+	if entry.FileCount < 1 {
+		t.Fatalf("expected tickCheck to scan svcDir and find data.bin, got FileCount=%d", entry.FileCount)
+	}
+}
+
+func TestStorageGuard_RefreshServiceCtxFullRefreshReturnsCanceled(t *testing.T) {
+	baseDir := t.TempDir()
+	sg := NewStorageGuard(baseDir, "", config.StorageGuardConfig{
+		Enabled: boolPtr(true),
+	}, NewProcessSnapshotEngine(), StorageGuardHooks{
+		GetServices: func() map[string]ServiceMeta {
+			return map[string]ServiceMeta{
+				"svc-a": {Name: "svc-a", ServiceDir: filepath.Join(baseDir, "services", "svc-a")},
+			}
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := sg.RefreshServiceCtx(ctx, "")
+	if err == nil {
+		t.Fatal("expected full RefreshServiceCtx with canceled ctx to return error, got nil")
 	}
 }
 
 func TestOrphanGuard_ShutdownSweepRespectsCanceledCtx(t *testing.T) {
 	g := NewOrphanGuard(t.TempDir(), config.OrphanGuardConfig{Mode: "enabled"}, NewProcessSnapshotEngine(), OrphanGuardHooks{})
+	g.mu.Lock()
+	g.active = true
+	g.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()

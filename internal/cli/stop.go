@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/spf13/cobra"
 )
@@ -14,7 +15,7 @@ var (
 var stopCmd = &cobra.Command{
 	Use:   "stop <name>",
 	Short: "停止服务",
-	Long:  "停止指定服务或所有服务。通过 HTTP API 与运行中的 supd 通信。",
+	Long:  "停止指定服务或所有服务。通过 HTTP API 与运行中的 supd 通信。\n副作用：向服务进程组发送 SIGTERM（超时后升级 SIGKILL），使用 --all 会停止所有运行中服务并跳过 down/failed/pending 状态。",
 	Example: `  # 停止单个服务
   supd stop web-demo
 
@@ -48,7 +49,7 @@ func runStop(cmd *cobra.Command, args []string) error {
 
 func stopService(client *APIClient, name string) error {
 	var result map[string]any
-	if err := client.PostJSON("/api/services/"+name+"/stop", nil, &result); err != nil {
+	if err := client.PostJSON("/api/services/"+url.PathEscape(name)+"/stop", nil, &result); err != nil {
 		return fmt.Errorf("停止服务 %s 失败: %w", name, err)
 	}
 	infof("服务 %s 已停止", name)
@@ -70,9 +71,9 @@ func stopAllServices(client *APIClient) error {
 		if name == "" {
 			continue
 		}
-		// N-02-01 / HD-11：API 维持 400，CLI stop --all 过滤已停止状态跳过
-		if state, _ := svc["state"].(string); state == "down" || state == "failed" || state == "pending" {
-			infof("  服务 %s 已停止（状态: %s），跳过", name, state)
+		// N-02-01 / F-07-01：API 返回 status 字段（而非 state），CLI stop --all 过滤已停止状态跳过
+		if status, _ := svc["status"].(string); status == "down" || status == "failed" || status == "pending" {
+			infof("  服务 %s 已停止（状态: %s），跳过", name, status)
 			continue
 		}
 		if err := stopService(client, name); err != nil {

@@ -89,6 +89,17 @@ func ValidateService(sc *ServiceConfig) error {
 	return validateService(sc)
 }
 
+// ValidateServiceInDir 统一校验服务配置且强校验 name == dirName（S-01 收口 4 处重复校验）。
+func ValidateServiceInDir(sc *ServiceConfig, dirName string) error {
+	if err := ValidateService(sc); err != nil {
+		return err
+	}
+	if dirName != "" && sc.Name != dirName {
+		return fmt.Errorf("name: service name %q must match directory name %q", sc.Name, dirName)
+	}
+	return nil
+}
+
 // validateService 校验服务配置的合法性
 func validateService(sc *ServiceConfig) error {
 	// name 必填

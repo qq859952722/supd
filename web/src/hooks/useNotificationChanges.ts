@@ -8,8 +8,9 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getNotificationTopics, pollNotificationChanges } from '@/lib/api-client'
 
-export function useNotificationChanges(): { hasUnread: boolean } {
+export function useNotificationChanges(): { hasUnread: boolean; reconnecting: boolean } {
   const [hasUnread, setHasUnread] = useState(false)
+  const [reconnecting, setReconnecting] = useState(false)
   const [topicVersion, setTopicVersion] = useState(0)
   // J-03-02 修复：epoch/seq 仅作请求游标使用，不再冗余存 useState 避免每次长轮询触发无效重渲染
   const epochRef = useRef('')
@@ -50,6 +51,7 @@ export function useNotificationChanges(): { hasUnread: boolean } {
         const res = await pollNotificationChanges(epochRef.current, seqRef.current, 30, abort.signal)
         if (cancelled) return
         delayMs = 1000
+        setReconnecting(false)
         const prevSeq = seqRef.current
         if (res.epoch) {
           epochRef.current = res.epoch
@@ -73,6 +75,7 @@ export function useNotificationChanges(): { hasUnread: boolean } {
         if (cancelled) return
         if (err instanceof Error && err.name === 'AbortError') return
         // 429 / 网络错误等 → 静默指数退避，红点保持最后已知值，不弹 toast
+        setReconnecting(true)
         clearTimer()
         timer = setTimeout(run, delayMs)
         delayMs = Math.min(delayMs * 2, 30_000)
@@ -99,5 +102,5 @@ export function useNotificationChanges(): { hasUnread: boolean } {
     }
   }, [queryClient])
 
-  return { hasUnread }
+  return { hasUnread, reconnecting }
 }

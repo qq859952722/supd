@@ -319,11 +319,15 @@ func TestSupdLog_NilLogger(t *testing.T) {
 func TestExtensionLogger_ServiceLevelPrefix(t *testing.T) {
 	dir := t.TempDir()
 
+	hub := NewServiceLogHub(filepath.Join(dir, "services"))
+	defer hub.CloseAll()
+
 	cfg := ExtensionLogConfig{
-		ExtName:       "pre-start",
+		ExtName:        "pre-start",
 		IsServiceLevel: true,
-		ServiceName:   "myservice",
-		LogRootDir:    dir,
+		ServiceName:    "myservice",
+		LogRootDir:     dir,
+		ServiceLogHub:  hub,
 	}
 
 	logger, err := NewExtensionLogger(cfg)

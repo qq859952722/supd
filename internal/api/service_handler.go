@@ -1,7 +1,11 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
+	stderrors "errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,6 +18,7 @@ import (
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
 	"github.com/supdorg/supd/internal/errors"
+	"github.com/supdorg/supd/internal/guard"
 )
 
 // MaxConfigSize 配置文件请求体大小上限（1MB）
@@ -28,21 +33,61 @@ func (s *Server) stripWorkdirPrefix(p string) string {
 		return p
 	}
 	base := s.pathValidator.baseDir
-	// 尝试去掉 baseDir 前缀
-	rel, err := filepath.Rel(base, p)
-	if err == nil && !strings.HasPrefix(rel, "..") {
-		return rel
+	candidates := []string{p}
+	if realP, rerr := filepath.EvalSymlinks(p); rerr == nil && realP != p {
+		candidates = append(candidates, realP)
 	}
-	// baseDir 可能不带尾斜杠，尝试直接 TrimPrefix
-	trimmed := strings.TrimPrefix(p, base)
-	if trimmed != p {
-		return trimmed
-	}
-	trimmed = strings.TrimPrefix(p, strings.TrimSuffix(base, "/"))
-	if trimmed != p {
-		return strings.TrimPrefix(trimmed, "/")
+	for _, c := range candidates {
+		rel, err := filepath.Rel(base, c)
+		if err == nil && !strings.HasPrefix(rel, "..") {
+			return rel
+		}
+		trimmed := strings.TrimPrefix(c, base)
+		if trimmed != c {
+			return strings.TrimPrefix(trimmed, "/")
+		}
+		trimmed = strings.TrimPrefix(c, strings.TrimSuffix(base, "/"))
+		if trimmed != c {
+			return strings.TrimPrefix(trimmed, "/")
+		}
 	}
 	return p
+}
+
+// collectPendingChanges 汇总指定服务的待生效变更说明（F-03-01，供列表与详情共享）。
+func (s *Server) collectPendingChanges(name string) []string {
+	if s.reloadManager == nil {
+		return nil
+	}
+	pcs := s.reloadManager.GetPendingChanges(name)
+	if len(pcs) == 0 {
+		return nil
+	}
+	var msgs []string
+	for _, pc := range pcs {
+		for _, ch := range pc.Changes {
+			if ch.Detail != "" {
+				msgs = append(msgs, ch.Detail)
+			} else if len(ch.Fields) > 0 {
+				msgs = append(msgs, fmt.Sprintf("%s (%v)", ch.Category, ch.Fields))
+			}
+		}
+	}
+	return msgs
+}
+
+// checkRuntimeWarning 检测非空 runtime 别名是否当前可解析（N-02-01 软警告，不阻断分步部署）。
+func (s *Server) checkRuntimeWarning(runtimeAlias string) []string {
+	alias := strings.TrimSpace(runtimeAlias)
+	if alias == "" || s.runtimeProvider == nil {
+		return nil
+	}
+	for _, rt := range s.runtimeProvider.ListRuntimes() {
+		if rt.Alias == alias {
+			return nil
+		}
+	}
+	return []string{fmt.Sprintf("运行时别名 %q 当前未注册或不可用", alias)}
 }
 
 // REQ-I-006: 服务管理 API 数据结构
@@ -75,6 +120,7 @@ type ServiceSummary struct {
 	Ports              []PortInfo `json:"ports,omitempty"` // 服务监听端口（含 HTTP 判定）
 	ConfigErrors       []string   `json:"config_errors,omitempty"`
 	Warnings           []string   `json:"warnings,omitempty"`
+	PendingChanges     []string   `json:"pending_changes,omitempty"` // F-03-01 / §9 #6
 }
 
 // ServiceDetail GET /api/services/{name} 响应
@@ -205,6 +251,10 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	}
 
 	states := s.stateProvider.ListServiceStates()
+	var storageEntries map[string]guard.ServiceStorageEntry
+	if s.storageGuard != nil {
+		storageEntries = s.storageGuard.GetServiceEntries()
+	}
 
 	services := make([]ServiceSummary, 0, len(states))
 	for name, info := range states {
@@ -260,11 +310,14 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if s.storageGuard != nil {
-			if se := s.storageGuard.GetServiceEntry(name); se != nil && !se.NeverScanned {
+			if se, ok := storageEntries[name]; ok && !se.NeverScanned {
 				summary.DirAllocatedMB = se.AllocatedMB
 				summary.DirQuotaMB = se.QuotaMB
 				summary.DirQuotaExceeded = se.QuotaExceeded
 			}
+		}
+		if pending := s.collectPendingChanges(name); len(pending) > 0 {
+			summary.PendingChanges = pending
 		}
 
 		services = append(services, summary)
@@ -378,23 +431,9 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// A-06-2 修复：接入 ReloadManager 待生效变更，供服务详情页提示“配置已更新，重启服务后生效”
-	if s.reloadManager != nil {
-		if pcs := s.reloadManager.GetPendingChanges(name); len(pcs) > 0 {
-			var pendingMsgs []string
-			for _, pc := range pcs {
-				for _, ch := range pc.Changes {
-					if ch.Detail != "" {
-						pendingMsgs = append(pendingMsgs, ch.Detail)
-					} else if len(ch.Fields) > 0 {
-						pendingMsgs = append(pendingMsgs, fmt.Sprintf("%s (%v)", ch.Category, ch.Fields))
-					}
-				}
-			}
-			if len(pendingMsgs) > 0 {
-				detail.PendingChanges = pendingMsgs
-			}
-		}
+	// A-06-2 / F-03-01 修复：复用共享 collectPendingChanges(name)
+	if pending := s.collectPendingChanges(name); len(pending) > 0 {
+		detail.PendingChanges = pending
 	}
 
 	// 采集运行中服务的 CPU/内存/端口（G-06-2：优先复用 snapEngine，与列表接口一致）
@@ -461,22 +500,16 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// N-01-I2 修复：校验 depends_on 引用是否存在（仅校验当前已注册的服务）
+	// K-01 / §5.4 修复：缺失 depends_on 不再 400 硬拒，改为 201 + warnings（与磁盘加载语义对齐，前端 toast 提示）
+	var warnings []string
 	if s.stateProvider != nil && len(req.DependsOn) > 0 {
-		var missingDeps []errors.FieldError
 		for _, dep := range req.DependsOn {
 			if _, exists := s.stateProvider.GetServiceState(dep); !exists {
-				missingDeps = append(missingDeps, errors.FieldError{
-					Field:   "depends_on",
-					Message: fmt.Sprintf("dependency %q is not registered", dep),
-				})
+				warnings = append(warnings, fmt.Sprintf("依赖的服务 %q 当前不存在", dep))
 			}
 		}
-		if len(missingDeps) > 0 {
-			respondFieldErrors(w, errors.ErrInvalidRequest, "service config validation failed", missingDeps...)
-			return
-		}
 	}
+	warnings = append(warnings, s.checkRuntimeWarning(req.Runtime)...)
 
 	// 生成服务目录路径
 	var svcDir string
@@ -537,10 +570,14 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	respondJSON(w, http.StatusCreated, map[string]string{
+	resp := map[string]any{
 		"name":    req.Name,
 		"message": "service created",
-	})
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	respondJSON(w, http.StatusCreated, resp)
 }
 
 // handleUpdateService PUT /api/services/{name}
@@ -568,9 +605,32 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, MaxConfigSize+1))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", MaxConfigSize))
+			return
+		}
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if len(rawBody) > MaxConfigSize {
+		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", MaxConfigSize))
+		return
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		respondError(w, errors.ErrInvalidRequest, "请求体不能为空")
+		return
+	}
 	var req CreateServiceRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return
+	}
+	rawFields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(rawBody, &rawFields); err != nil {
+		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
 		return
 	}
 
@@ -590,32 +650,25 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	configPath := filepath.Join(svcDir, "service.yaml")
-
-	// F-07-2 修复：若请求未显式传 package，保留磁盘原 service.yaml 中的 package 块，防止结构化更新抹除导出规则
-	if req.Package == nil {
-		if existingCfg, loadErr := config.LoadService(configPath); loadErr == nil && existingCfg.Package != nil {
-			req.Package = existingCfg.Package
-		}
-	}
-
-	if err := validateServiceIsolationRequest(req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	existingYAML, rerr := os.ReadFile(configPath)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to read existing service config: %v", rerr))
 		return
 	}
 
-	svcConfig := serviceRequestToConfig(req)
-	data, err := yaml.Marshal(svcConfig)
+	// M1 / N-EX-01：按 JSON 字段存在性合并 YAML AST，保留省略顶层键与注释；嵌套块整块替换；6 组互斥清理
+	data, err := mergeServiceYAMLAST(existingYAML, req, rawFields)
 	if err != nil {
-		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to marshal service config: %v", err))
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid service config merge: %v", err))
 		return
 	}
-	// D-07-01 修复：PUT 更新服务同样执行完整 config.ValidateService 校验
+	// D-07-01 / S-01 修复：对合并后的最终 ServiceConfig 执行严格解析与目录一致校验
 	var parsedSvc config.ServiceConfig
-	if err := config.SafeUnmarshal(data, &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
+	if err := config.StrictUnmarshal(data, &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
 		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid service config: %v", err))
 		return
 	}
-	if err := config.ValidateService(&parsedSvc); err != nil {
+	if err := config.ValidateServiceInDir(&parsedSvc, name); err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
@@ -624,11 +677,16 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to write service config: %v", err))
 		return
 	}
-
-	respondJSON(w, http.StatusOK, map[string]string{
+	s.triggerReload()
+	warnings := s.checkRuntimeWarning(parsedSvc.Runtime)
+	resp := map[string]any{
 		"name":    name,
 		"message": "service updated",
-	})
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 // handleDeleteService DELETE /api/services/{name}
@@ -654,6 +712,22 @@ func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 	info, exists := s.stateProvider.GetServiceState(name)
 	if !exists {
 		respondError(w, errors.ErrServiceNotFound, fmt.Sprintf("service %s not found", name))
+		return
+	}
+
+	if d, ok := s.serviceOperator.(serviceDirDeleter); ok {
+		if derr := d.DeleteServiceDirPreservingData(name); derr != nil {
+			respondProviderError(w, derr)
+			return
+		}
+		if s.storageGuard != nil {
+			s.storageGuard.ForgetService(name)
+		}
+		s.triggerReload()
+		respondJSON(w, http.StatusOK, map[string]string{
+			"name":    name,
+			"message": "service deleted",
+		})
 		return
 	}
 

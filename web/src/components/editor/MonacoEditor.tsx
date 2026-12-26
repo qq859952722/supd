@@ -117,6 +117,12 @@ function formatYaml(text: string): string {
   return doc.toString({ indent: 2 })
 }
 
+export interface EditorMarker {
+  line: number
+  column?: number
+  message: string
+}
+
 interface MonacoEditorProps {
   value: string
   onChange?: (value: string) => void
@@ -124,6 +130,7 @@ interface MonacoEditorProps {
   readOnly?: boolean
   filename?: string
   height?: string | number
+  markers?: EditorMarker[]
 }
 
 const TOOLBAR_BTN_CLASS =
@@ -136,6 +143,7 @@ export function MonacoEditor({
   readOnly = false,
   filename,
   height = '100%',
+  markers,
 }: MonacoEditorProps) {
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null)
   const monacoRef = useRef<Monaco | null>(null)
@@ -163,6 +171,42 @@ export function MonacoEditor({
 
   const onSaveRef = useRef(onSave)
   onSaveRef.current = onSave
+  const readOnlyRef = useRef(readOnly)
+  readOnlyRef.current = readOnly
+  const markersRef = useRef(markers)
+  markersRef.current = markers
+
+  const applyMarkers = useCallback((ed: Parameters<OnMount>[0], monaco: Parameters<OnMount>[1], list?: EditorMarker[]) => {
+    const model = ed.getModel()
+    if (!model) return
+    const lineCount = Math.max(1, model.getLineCount())
+    const lineMarkers = (list ?? []).filter((m) => m.line > 0)
+    if (lineMarkers.length === 0) {
+      monaco.editor.setModelMarkers(model, 'supd-validate', [])
+      return
+    }
+    monaco.editor.setModelMarkers(
+      model,
+      'supd-validate',
+      lineMarkers.map((m) => {
+        const clampedLine = Math.min(Math.max(1, m.line), lineCount)
+        const lineMaxCol = model.getLineMaxColumn(clampedLine)
+        const startCol = Math.min(Math.max(1, m.column && m.column > 0 ? m.column : 1), lineMaxCol)
+        return {
+          severity: monaco.MarkerSeverity.Error,
+          message: m.message,
+          startLineNumber: clampedLine,
+          startColumn: startCol,
+          endLineNumber: clampedLine,
+          endColumn: Math.max(startCol, lineMaxCol),
+        }
+      }),
+    )
+    const firstMarker = lineMarkers[0]
+    if (firstMarker) {
+      ed.revealLineInCenter(Math.min(Math.max(1, firstMarker.line), lineCount))
+    }
+  }, [])
 
   const handleMount: OnMount = useCallback((editor, monaco) => {
     editorRef.current = editor
@@ -197,7 +241,7 @@ export function MonacoEditor({
       renderWhitespace: 'selection',
       lineNumbers: 'on',
       folding: true,
-      readOnly,
+      readOnly: readOnlyRef.current,
       multiCursorModifier: 'ctrlCmd',
       formatOnPaste: true,
       formatOnType: true,
@@ -207,7 +251,16 @@ export function MonacoEditor({
         seedSearchStringFromSelection: 'always',
       },
     })
-  }, [onSave, readOnly])
+    applyMarkers(editor, monaco, markersRef.current)
+  }, [applyMarkers])
+
+  // E-04-01: 应用/清除后端校验行级 markers 并滚动至首个错误行（依赖 filename 防止关闭重开 Tab 后残留旧 model markers）
+  useEffect(() => {
+    const editor = editorRef.current
+    const monaco = monacoRef.current
+    if (!editor || !monaco) return
+    applyMarkers(editor, monaco, markers)
+  }, [markers, filename, applyMarkers])
 
   // readOnly变化时更新选项
   useEffect(() => {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -45,9 +46,9 @@ func runExport(cmd *cobra.Command, args []string) error {
 	name := args[0]
 	var apiPath string
 	if exportExtension {
-		apiPath = fmt.Sprintf("/api/extensions/%s/export", name)
+		apiPath = fmt.Sprintf("/api/extensions/%s/export", url.PathEscape(name))
 	} else {
-		apiPath = fmt.Sprintf("/api/services/%s/export", name)
+		apiPath = fmt.Sprintf("/api/services/%s/export", url.PathEscape(name))
 	}
 
 	resp, err := client.Get(apiPath)

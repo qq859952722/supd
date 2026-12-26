@@ -127,16 +127,33 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		defer s.longPollLimiter.Release(clientKey)
 
 		longPollTimeout := time.Duration(waitSeconds) * time.Second
-		const pollInterval = 200 * time.Millisecond
+		const fallbackInterval = 200 * time.Millisecond
 		deadline := time.Now().Add(longPollTimeout)
 		for time.Now().Before(deadline) {
-			// 客户端断开时立即退出，避免 goroutine 泄漏
+			var notifyCh <-chan struct{}
+			var cancelSub func()
+			if s.serviceLogHub != nil {
+				notifyCh, cancelSub = s.serviceLogHub.Subscribe(name)
+			}
+			waitDur := time.Until(deadline)
+			if waitDur > fallbackInterval {
+				waitDur = fallbackInterval
+			}
+			timer := time.NewTimer(waitDur)
 			select {
 			case <-r.Context().Done():
+				timer.Stop()
+				if cancelSub != nil {
+					cancelSub()
+				}
 				return
-			default:
+			case <-notifyCh:
+				timer.Stop()
+			case <-timer.C:
 			}
-			time.Sleep(pollInterval)
+			if cancelSub != nil {
+				cancelSub()
+			}
 			if lp, ok := s.logProvider.(limitedLogProvider); ok {
 				lines, newPos, hasMore, err = lp.GetServiceLogsLimited(name, sincePos, limit)
 			} else {

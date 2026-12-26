@@ -15,6 +15,7 @@ import (
 	"github.com/supdorg/supd/internal/extension"
 	"github.com/supdorg/supd/internal/guard"
 	"github.com/supdorg/supd/internal/logging"
+	"github.com/supdorg/supd/internal/safego"
 	"github.com/supdorg/supd/internal/system"
 	"github.com/supdorg/supd/internal/watch"
 )
@@ -70,6 +71,9 @@ func handleWatcherEvents(
 	shutdownCoord *core.ShutdownCoordinator,
 	orphanGuard *guard.OrphanGuard,
 	reaper *system.ZombieReaper,
+	rt *core.ServiceRuntime,
+	storageGuard *guard.StorageGuard,
+	evWriter *logging.RotatingLogWriter,
 ) {
 	if watcher == nil {
 		return
@@ -78,7 +82,7 @@ func handleWatcherEvents(
 	for range eventCh {
 		applyReload(result, baseDir, logDir, reloadMgr,
 			serviceLifecycleTrigger, supdLifecycleTrigger,
-			cronScheduler, eventRing, "watcher", apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper)
+			cronScheduler, eventRing, "watcher", apiServer, dispatcher, taskMgr, svcOperator, opRegistry, opGateway, shutdownCoord, orphanGuard, reaper, rt, storageGuard, evWriter)
 	}
 }
 
@@ -127,58 +131,120 @@ func applyReload(
 	shutdownCoord *core.ShutdownCoordinator,
 	orphanGuard *guard.OrphanGuard,
 	reaper *system.ZombieReaper,
+	rt *core.ServiceRuntime,
+	storageGuard *guard.StorageGuard,
+	evWriter *logging.RotatingLogWriter,
 ) *api.ReloadCallbackResult {
 	applyReloadMu.Lock()
 	defer applyReloadMu.Unlock()
 
-	slog.Info("检测到配置变更，执行热重载", "source", source)
-	oldDiscovery := result.Discovery
-	var newCfg *config.Config
-	var cfgLoadErr error
-	extensionDirs := []string(nil)
-	if result.Config != nil {
-		extensionDirs = result.Config.ExtensionDirs
-		cfgPath := filepath.Join(baseDir, "config.yaml")
-		loaded, cfgErr := config.LoadConfig(cfgPath)
-		if cfgErr != nil {
-			cfgLoadErr = cfgErr
-			slog.Warn("config.yaml 加载失败，保留当前全局配置", "error", cfgErr)
-		} else {
-			newCfg = loaded
-			extensionDirs = newCfg.ExtensionDirs
-		}
-	}
-	disc := watch.NewDiscovery(baseDir, logDir, extensionDirs...)
-	newDiscovery := disc.Scan()
-
-	// B-05-002: 清理被删除扩展的 ConcurrencyManager tracker，避免内存泄漏
-	if dispatcher != nil {
-		dispatcher.CleanupRemovedExtensions(oldDiscovery, newDiscovery)
-	}
-
-	reloadResult := reloadMgr.Reload(oldDiscovery, newDiscovery)
-
-	// A-06-001 修复：config.yaml 变更分类
-	// DiscoveryResult 不携带 *config.Config，ReloadManager.compareConfig 无法在此路径分类；
-	// 由调用方独立加载 baseDir/config.yaml，复用 ReloadConfig() 完成分类并合并到主结果
-	if result.Config != nil {
-		cfgPath := filepath.Join(baseDir, "config.yaml")
-		if newCfg == nil {
-			if cfgLoadErr != nil {
-				reloadResult.Errors = append(reloadResult.Errors, fmt.Errorf("config.yaml load failed: %w", cfgLoadErr))
-			} else {
-				reloadResult.Errors = append(reloadResult.Errors, fmt.Errorf("config.yaml load failed"))
+	var ret *api.ReloadCallbackResult
+	if rec := safego.Run("apply-reload-"+source, func() {
+		slog.Info("检测到配置变更，执行热重载", "source", source)
+		// --- Phase A：纯计算、零副作用 ---
+		var oldCfg *config.Config
+		var oldDiscovery *watch.DiscoveryResult
+		var oldReg *config.RuntimeRegistry
+		if rt != nil {
+			if snap := rt.Snapshot(); snap != nil {
+				oldCfg = snap.Config
+				oldDiscovery = snap.Discovery
+				oldReg = snap.RuntimeRegistry
 			}
-		} else {
-			cfgResult := reloadMgr.ReloadConfig(cfgPath, result.Config, newCfg)
-			reloadResult.ImmediateChanges = append(reloadResult.ImmediateChanges, cfgResult.ImmediateChanges...)
-			reloadResult.PendingChanges = append(reloadResult.PendingChanges, cfgResult.PendingChanges...)
-			// B-06-002 修复：替换新 Config 指针并通知 API providers 锁内刷新，禁止无锁原地覆写共享结构体
+		}
+		if oldDiscovery == nil {
+			oldDiscovery = result.Discovery
+		}
+		if oldCfg == nil {
+			oldCfg = result.Config
+		}
+		if oldReg == nil {
+			oldReg = result.RuntimeRegistry
+		}
+
+		var newCfg *config.Config
+		var cfgLoadErr error
+		extensionDirs := []string(nil)
+		if oldCfg != nil {
+			extensionDirs = oldCfg.ExtensionDirs
+			cfgPath := filepath.Join(baseDir, "config.yaml")
+			loaded, cfgErr := config.LoadConfig(cfgPath)
+			if cfgErr != nil {
+				cfgLoadErr = cfgErr
+				slog.Warn("config.yaml 加载失败，保留当前全局配置", "error", cfgErr)
+			} else {
+				newCfg = loaded
+				extensionDirs = newCfg.ExtensionDirs
+			}
+		}
+		disc := watch.NewDiscovery(baseDir, logDir, extensionDirs...)
+		newDiscovery := disc.Scan()
+
+		reloadResult, pendingDisc := reloadMgr.ComputeReload(oldDiscovery, newDiscovery)
+		var pendingCfg []watch.PendingChange
+		var supdRestartFields []string
+		nextCfg := oldCfg
+		nextReg := oldReg
+		if oldCfg != nil {
+			cfgPath := filepath.Join(baseDir, "config.yaml")
+			if newCfg == nil {
+				if cfgLoadErr != nil {
+					reloadResult.Errors = append(reloadResult.Errors, fmt.Errorf("config.yaml load failed: %w", cfgLoadErr))
+				} else {
+					reloadResult.Errors = append(reloadResult.Errors, fmt.Errorf("config.yaml load failed"))
+				}
+			} else {
+				cfgResult, pCfg, sFields := reloadMgr.ComputeConfigReload(cfgPath, oldCfg, newCfg)
+				reloadResult.ImmediateChanges = append(reloadResult.ImmediateChanges, cfgResult.ImmediateChanges...)
+				reloadResult.PendingChanges = append(reloadResult.PendingChanges, cfgResult.PendingChanges...)
+				pendingCfg = pCfg
+				supdRestartFields = sFields
+				nextCfg = newCfg
+				nextReg = config.BuildRegistryAt(baseDir, newCfg.Runtimes, newDiscovery.Runtimes)
+			}
+		}
+
+		// 预构建依赖图与停止配置（Phase A 纯计算）
+		var dg *core.DependencyGraph
+		var stopCfgs map[string]core.StopConfig
+		if shutdownCoord != nil {
+			dg = core.NewDependencyGraph()
+			stopCfgs = make(map[string]core.StopConfig, len(newDiscovery.Services))
+			for name, svcEntry := range newDiscovery.Services {
+				if svcEntry == nil || svcEntry.Config == nil {
+					continue
+				}
+				dg.AddService(name, svcEntry.Config.DependsOn)
+				scfg := core.DefaultStopConfig()
+				if svcEntry.Config.Stop != nil {
+					if svcEntry.Config.Stop.GraceSeconds > 0 {
+						scfg.GraceSeconds = svcEntry.Config.Stop.GraceSeconds
+					}
+					if svcEntry.Config.Stop.TimeoutSeconds > 0 {
+						scfg.TimeoutSeconds = svcEntry.Config.Stop.TimeoutSeconds
+					}
+				}
+				stopCfgs[name] = scfg
+			}
+		}
+
+		// --- Phase B：一次性原子提交 ---
+		allPending := append(pendingDisc, pendingCfg...)
+		reloadMgr.CommitPendingChanges(allPending, supdRestartFields)
+
+		if rt != nil {
+			rt.CommitSnapshot(&core.RuntimeSnapshot{
+				Config:          nextCfg,
+				Discovery:       newDiscovery,
+				RuntimeRegistry: nextReg,
+			})
+		}
+		if newCfg != nil {
 			result.Config = newCfg
-			// K-03-1 修复：同步刷新 RuntimeRegistry，避免后续重启服务仍引用旧运行时路径
-			result.RuntimeRegistry = config.BuildRegistryAt(baseDir, newCfg.Runtimes, newDiscovery.Runtimes)
-			// K-04-1 / R-2 修复：日志级别/轮转、关机预算、扩展超时与保留期由 apiServer.UpdateConfig + configUpdatedHook 统一同步；
-			// 此处仅补充更新依赖 newDiscovery 的 RuntimeRegistry 与 dispatcher runtimes 映射。
+			result.RuntimeRegistry = nextReg
+			if evWriter != nil {
+				evWriter.SetRotation(newCfg.Settings.LogMaxSizeMB, newCfg.Settings.LogMaxFiles)
+			}
 			if apiServer != nil {
 				apiServer.UpdateConfig(newCfg)
 			} else {
@@ -192,7 +258,6 @@ func applyReload(
 					taskMgr.SetRetentionDuration(time.Duration(newCfg.Settings.RunHistoryRetentionSeconds) * time.Second)
 				}
 			}
-			// A-13-2 修复：若热重载启用了孤儿治理，幂等启动 ZombieReaper（切回 disabled 不可 Stop，Linux subreaper 不可逆）
 			if reaper != nil && orphanGuard != nil && orphanGuard.IsActive() {
 				reaper.Start()
 			}
@@ -203,134 +268,115 @@ func applyReload(
 				dispatcher.SetDefaultTimeoutSeconds(newCfg.Settings.ExtensionDefaultTimeoutSeconds)
 			}
 		}
-	}
 
-	for _, imm := range reloadResult.ImmediateChanges {
-		slog.Info("立即生效变更", "file", imm.File, "fields", imm.Fields)
-	}
-	for _, pending := range reloadResult.PendingChanges {
-		slog.Info("待生效变更", "service", pending.ServiceName, "fields", pending.Changes)
-	}
-	for _, e := range reloadResult.Errors {
-		slog.Warn("热重载错误", "error", e)
-	}
+		// B-05-002 / V2-2 修复：CleanupRemovedExtensions 移入 Phase B，避免 Phase A panic 误取消排队任务
+		if dispatcher != nil {
+			dispatcher.CleanupRemovedExtensions(oldDiscovery, newDiscovery)
+		}
 
-	// N-04-01: 更新 DiscoveryResult 引用，并同步刷新 lifecycle triggers 和 cron scheduler
-	result.Discovery = newDiscovery
-	if serviceLifecycleTrigger != nil {
-		serviceLifecycleTrigger.SetDiscovery(newDiscovery)
-	}
-	if supdLifecycleTrigger != nil {
-		supdLifecycleTrigger.SetDiscovery(newDiscovery)
-	}
-	// 热重载重建操作注册表（新 Execution 用新快照）；更新 RunGateway 的 Discovery 引用。
-	if opRegistry != nil {
-		opRegistry.Rebuild(newDiscovery)
-	}
-	if gw, ok := opGateway.(interface{ SetDiscovery(*watch.DiscoveryResult) }); ok {
-		gw.SetDiscovery(newDiscovery)
-	}
-	if cronScheduler != nil {
-		// 先清除所有旧 jobs（闭包可能捕获旧 discovery），再用新 discovery 重新注册
-		cronScheduler.ClearAllJobs()
-		registerCronJobs(cronScheduler, newDiscovery)
-	}
+		for _, imm := range reloadResult.ImmediateChanges {
+			slog.Info("立即生效变更", "file", imm.File, "fields", imm.Fields)
+		}
+		for _, pending := range reloadResult.PendingChanges {
+			slog.Info("待生效变更", "service", pending.ServiceName, "fields", pending.Changes)
+		}
+		for _, e := range reloadResult.Errors {
+			slog.Warn("热重载错误", "error", e)
+		}
 
-	// 规格 §2.4.3: restart 配置变更"立即生效"，原地更新所有 RestartEngine 的配置字段。
-	// 使正在重试循环中的服务下次 ShouldRestart/MaxRetriesReached 决策使用最新配置，
-	// 例如 max_retries 从 0（无限）改为 5 后，重试中的服务达到上限即停止。
-	if svcOperator != nil {
-		svcOperator.UpdateRestartEngines(result.Config, newDiscovery)
-		svcOperator.UpdateServiceLoggers(newDiscovery)
-	}
-
-	// N-04-001 修复：更新 API Server 中各 provider 的 Discovery 引用
-	// providers 持有 Discovery 指针值拷贝，reload 后需要显式更新，否则 API 响应仍使用旧 Discovery
-	if apiServer != nil {
-		apiServer.UpdateDiscovery(newDiscovery)
-	}
-
-	// R-01-001 修复：同步更新 ShutdownCoordinator 的依赖图、状态机与停止配置，防止运行期新增服务在关机时漏停
-	if shutdownCoord != nil {
-		dg := core.NewDependencyGraph()
-		stopCfgs := make(map[string]core.StopConfig, len(newDiscovery.Services))
-		for name, svcEntry := range newDiscovery.Services {
-			if svcEntry.Config == nil {
-				continue
+		result.Discovery = newDiscovery
+		if serviceLifecycleTrigger != nil {
+			serviceLifecycleTrigger.SetDiscovery(newDiscovery)
+		}
+		if supdLifecycleTrigger != nil {
+			supdLifecycleTrigger.SetDiscovery(newDiscovery)
+		}
+		if opRegistry != nil {
+			opRegistry.Rebuild(newDiscovery)
+		}
+		if gw, ok := opGateway.(interface{ SetDiscovery(*watch.DiscoveryResult) }); ok {
+			gw.SetDiscovery(newDiscovery)
+		}
+		if cronScheduler != nil {
+			cronScheduler.ClearAllJobs()
+			registerCronJobs(cronScheduler, newDiscovery)
+		}
+		if svcOperator != nil {
+			svcOperator.UpdateRestartEngines(nextCfg, newDiscovery)
+			svcOperator.UpdateServiceLoggers(newDiscovery)
+		}
+		if apiServer != nil {
+			apiServer.UpdateDiscovery(newDiscovery)
+		}
+		if shutdownCoord != nil {
+			if svcOperator != nil && svcOperator.DependencyCoordinator != nil {
+				svcOperator.DependencyCoordinator.UpdateGraph(dg)
 			}
-			dg.AddService(name, svcEntry.Config.DependsOn)
-			scfg := core.DefaultStopConfig()
-			if svcEntry.Config.Stop != nil {
-				if svcEntry.Config.Stop.GraceSeconds > 0 {
-					scfg.GraceSeconds = svcEntry.Config.Stop.GraceSeconds
-				}
-				if svcEntry.Config.Stop.TimeoutSeconds > 0 {
-					scfg.TimeoutSeconds = svcEntry.Config.Stop.TimeoutSeconds
-				}
+			if svcOperator != nil && svcOperator.SharedMu != nil {
+				shutdownCoord.UpdateServices(dg, nil, stopCfgs)
+			} else {
+				shutdownCoord.UpdateServices(dg, result.StateMachines, stopCfgs)
 			}
-			stopCfgs[name] = scfg
 		}
-		// G-05-1 修复：同步更新 DependencyCoordinator 的依赖图，使热重载新增依赖立即参与自动恢复
-		if svcOperator != nil && svcOperator.DependencyCoordinator != nil {
-			svcOperator.DependencyCoordinator.UpdateGraph(dg)
+		// A-15-01：service.yaml 配额变更也唤醒 StorageGuard 重评
+		if storageGuard != nil {
+			storageGuard.NotifyPolicyChanged()
 		}
-		// EX-2 修复：若已注入 SharedMu，ShutdownCoordinator 共享同一 stateMachines map 指针，
-		// 无需用静态快照覆盖（避免此后新增服务对关机不可见）。
-		if svcOperator != nil && svcOperator.SharedMu != nil {
-			shutdownCoord.UpdateServices(dg, nil, stopCfgs)
-		} else {
-			shutdownCoord.UpdateServices(dg, result.StateMachines, stopCfgs)
-		}
-	}
 
-	// N-04-02: 发送 config_reloaded 事件（规格 §2.9.7）
-	if eventRing != nil {
-		eventRing.Publish("config_reloaded", map[string]any{
-			"source":            source,
-			"immediate_changes": len(reloadResult.ImmediateChanges),
-			"pending_changes":   len(reloadResult.PendingChanges),
-			"errors":            len(reloadResult.Errors),
-		})
-		// P-03-001 修复：重载有错误时发布 config_reload_failed 事件
-		// N-04-001/P-01-001 修复：reloadResult.Errors 是 []error 接口，
-		// encoding/json 对 error 接口序列化时仅输出 {}（无导出字段），
-		// 导致事件流 UI 看到 errors: [{}]，无法定位具体配置错误。
-		// 修复：发布前转换为 []string（调用 .Error()），并附加 path 信息（如有）。
+		if eventRing != nil {
+			eventRing.Publish("config_reloaded", map[string]any{
+				"source":            source,
+				"immediate_changes": len(reloadResult.ImmediateChanges),
+				"pending_changes":   len(reloadResult.PendingChanges),
+				"errors":            len(reloadResult.Errors),
+			})
+			if len(reloadResult.Errors) > 0 {
+				errMsgs := make([]string, 0, len(reloadResult.Errors))
+				for _, e := range reloadResult.Errors {
+					errMsgs = append(errMsgs, e.Error())
+				}
+				eventRing.Publish("config_reload_failed", map[string]any{
+					"source": source,
+					"errors": errMsgs,
+				})
+			}
+		}
+
+		errDetails := make([]map[string]string, 0, len(newDiscovery.Errors)+len(reloadResult.Errors))
+		for _, de := range newDiscovery.Errors {
+			errDetails = append(errDetails, map[string]string{
+				"path":    de.Path,
+				"message": de.Message,
+			})
+		}
 		if len(reloadResult.Errors) > 0 {
-			errMsgs := make([]string, 0, len(reloadResult.Errors))
-			for _, e := range reloadResult.Errors {
-				errMsgs = append(errMsgs, e.Error())
+			for _, re := range reloadResult.Errors {
+				errDetails = append(errDetails, map[string]string{
+					"path":    "config.yaml",
+					"message": re.Error(),
+				})
 			}
+		}
+		ret = &api.ReloadCallbackResult{
+			Discovery:        newDiscovery,
+			ImmediateChanges: len(reloadResult.ImmediateChanges),
+			PendingChanges:   len(reloadResult.PendingChanges),
+			ErrorCount:       len(errDetails),
+			ErrorDetails:     errDetails,
+		}
+	}); rec != nil {
+		if eventRing != nil {
 			eventRing.Publish("config_reload_failed", map[string]any{
 				"source": source,
-				"errors": errMsgs,
+				"errors": []string{fmt.Sprintf("reload panic recovered: %v", rec)},
 			})
 		}
-	}
-
-	errDetails := make([]map[string]string, 0, len(newDiscovery.Errors)+len(reloadResult.Errors))
-	for _, de := range newDiscovery.Errors {
-		errDetails = append(errDetails, map[string]string{
-			"path":    de.Path,
-			"message": de.Message,
-		})
-	}
-	// C-01-001 修复：无论 newDiscovery.Errors 是否为空，均合并 config.yaml 加载错误到 errDetails
-	if len(reloadResult.Errors) > 0 {
-		for _, re := range reloadResult.Errors {
-			errDetails = append(errDetails, map[string]string{
-				"path":    "config.yaml",
-				"message": re.Error(),
-			})
+		return &api.ReloadCallbackResult{
+			ErrorCount:   1,
+			ErrorDetails: []map[string]string{{"path": "reload", "message": fmt.Sprintf("panic recovered: %v", rec)}},
 		}
 	}
-	return &api.ReloadCallbackResult{
-		Discovery:        newDiscovery,
-		ImmediateChanges: len(reloadResult.ImmediateChanges),
-		PendingChanges:   len(reloadResult.PendingChanges),
-		ErrorCount:       len(errDetails),
-		ErrorDetails:     errDetails,
-	}
+	return ret
 }
 
 // registerCronJobs 将发现的 on_schedule 扩展注册到 CronScheduler

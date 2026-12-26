@@ -2,6 +2,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { apiGet } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
+import { getTaskStatusMeta } from '@/lib/task-status'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Badge } from '@/components/ui/Badge'
 import { Skeleton } from '@/components/ui/Skeleton'
@@ -107,7 +108,10 @@ export function ExtensionTasks() {
                     {run.extension_name}
                     {run.action_id ? ` / ${run.action_id}` : ''}
                   </span>
-                  <Badge variant="info">运行中</Badge>
+                  {(() => {
+                    const meta = getTaskStatusMeta(run.state)
+                    return <Badge variant={meta.variant}>{meta.label}</Badge>
+                  })()}
                 </Link>
               ))}
             </div>
@@ -138,9 +142,10 @@ export function ExtensionTasks() {
                     {run.finished_at && (
                       <span className="text-xs text-[var(--color-text-tertiary)]">{formatTime(run.finished_at)}</span>
                     )}
-                    <Badge variant={run.state === 'success' ? 'success' : run.state === 'timeout' || run.state === 'canceled' ? 'warning' : 'danger'}>
-                      {run.state === 'success' ? '成功' : run.state === 'failed' ? '失败' : run.state === 'timeout' ? '超时' : run.state === 'canceled' ? '已取消' : run.state === 'killed' ? '已终止' : run.state}
-                    </Badge>
+                    {(() => {
+                      const meta = getTaskStatusMeta(run.state)
+                      return <Badge variant={meta.variant}>{meta.label}</Badge>
+                    })()}
                   </div>
                 </Link>
               ))}

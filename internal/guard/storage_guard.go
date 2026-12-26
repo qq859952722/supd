@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/safego"
 )
 
 const (
@@ -108,6 +109,7 @@ type StorageGuard struct {
 	partAlertLevel   string
 
 	stopCh   chan struct{}
+	wakeCh   chan struct{} // A-15-01: 配置/配额变更即时唤醒（容量 1，永不阻塞）
 	stopped  chan struct{}
 	stopOnce sync.Once
 	started  bool
@@ -116,23 +118,35 @@ type StorageGuard struct {
 // NewStorageGuard 创建低唤醒目录空间防爆盘引擎（启动时仅加载持久化缓存，0 次全盘扫描）。
 func NewStorageGuard(baseDir, logDir string, cfg config.StorageGuardConfig, snapEngine *ProcessSnapshotEngine, hooks StorageGuardHooks) *StorageGuard {
 	sg := &StorageGuard{
-		baseDir:        baseDir,
-		logDir:         logDir,
-		cfg:            cfg,
-		snapEngine:     snapEngine,
-		hooks:          hooks,
-		entries:        make(map[string]ServiceStorageEntry),
-		lastWriteBytes: make(map[string]uint64),
+		baseDir:         baseDir,
+		logDir:          logDir,
+		cfg:             cfg,
+		snapEngine:      snapEngine,
+		hooks:           hooks,
+		entries:         make(map[string]ServiceStorageEntry),
+		lastWriteBytes:  make(map[string]uint64),
 		accumWriteBytes: make(map[string]uint64),
-		lastScanTime:   make(map[string]time.Time),
-		quotaAlerted:   make(map[string]bool),
-		stopping:       make(map[string]bool),
-		partAlertLevel: "ok",
-		stopCh:         make(chan struct{}),
-		stopped:        make(chan struct{}),
+		lastScanTime:    make(map[string]time.Time),
+		quotaAlerted:    make(map[string]bool),
+		stopping:        make(map[string]bool),
+		partAlertLevel:  "ok",
+		stopCh:          make(chan struct{}),
+		wakeCh:          make(chan struct{}, 1),
+		stopped:         make(chan struct{}),
 	}
 	sg.loadCacheFromDisk()
 	return sg
+}
+
+// NotifyPolicyChanged 非阻塞唤醒 runLoop 即时重评策略/配额变更（A-15-01）。
+func (sg *StorageGuard) NotifyPolicyChanged() {
+	if sg == nil || sg.wakeCh == nil {
+		return
+	}
+	select {
+	case sg.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 // Start 启动 60s 零磁盘 I/O 水位哨兵。
@@ -162,10 +176,25 @@ func (sg *StorageGuard) Stop() {
 	<-sg.stopped
 }
 
-// UpdateConfig 运行期热更新配置。
+// UpdateConfig 运行期热更新配置并唤醒策略重评（A-15-01）。
 func (sg *StorageGuard) UpdateConfig(cfg config.StorageGuardConfig) {
 	sg.mu.Lock()
 	sg.cfg = cfg
+	sg.mu.Unlock()
+	sg.NotifyPolicyChanged()
+}
+
+// ForgetService 删除服务后精准清理 5 张持久 map（绝不动在途防重入标记 sg.stopping，A-15-02）。
+func (sg *StorageGuard) ForgetService(name string) {
+	if sg == nil || name == "" {
+		return
+	}
+	sg.mu.Lock()
+	delete(sg.entries, name)
+	delete(sg.lastWriteBytes, name)
+	delete(sg.accumWriteBytes, name)
+	delete(sg.lastScanTime, name)
+	delete(sg.quotaAlerted, name)
 	sg.mu.Unlock()
 }
 
@@ -180,6 +209,10 @@ func (sg *StorageGuard) runLoop(ctx context.Context) {
 			return
 		case <-sg.stopCh:
 			return
+		case <-sg.wakeCh:
+			safego.Run("storage-guard-wake", func() {
+				sg.reevaluatePoliciesOnWake(ctx)
+			})
 		case <-ticker.C:
 			sg.mu.Lock()
 			enabled := sg.cfg.EffectiveEnabled()
@@ -187,8 +220,75 @@ func (sg *StorageGuard) runLoop(ctx context.Context) {
 			if !enabled {
 				continue
 			}
-			sg.tickCheck(ctx)
+			safego.Run("storage-guard-tick", func() {
+				sg.tickCheck(ctx)
+			})
 		}
+	}
+}
+
+// reevaluatePoliciesOnWake 在单次 sg.mu 临界区内零 I/O 重评缓存，仅对拟停服或未首扫服务定向重扫（A-15-01 / DEV-011）。
+func (sg *StorageGuard) reevaluatePoliciesOnWake(ctx context.Context) {
+	sg.mu.Lock()
+	cfg := sg.cfg
+	enabled := cfg.EffectiveEnabled()
+	sg.mu.Unlock()
+	if !enabled || sg.hooks.GetServices == nil {
+		return
+	}
+	services := sg.hooks.GetServices()
+
+	type alertItem struct {
+		msg   string
+		level string
+	}
+	var toScan []ServiceMeta
+	var alerts []alertItem
+
+	sg.mu.Lock()
+	for name, sm := range services {
+		entry, exists := sg.entries[name]
+		projected := projectServiceEntry(name, sm, entry, exists, sg.baseDir, sg.cfg)
+		if projected.QuotaMB > 0 && projected.NeverScanned {
+			toScan = append(toScan, sm)
+			continue
+		}
+		if exists {
+			entry.QuotaMB = projected.QuotaMB
+			entry.OnDiskExceeded = projected.OnDiskExceeded
+			entry.QuotaPercent = projected.QuotaPercent
+			entry.QuotaExceeded = projected.QuotaExceeded
+			if !projected.QuotaExceeded {
+				delete(sg.quotaAlerted, name)
+				sg.entries[name] = entry
+				continue
+			}
+			sg.entries[name] = entry
+			isRunning := sm.PID > 0 || sm.State == "starting" || sm.State == "up" || sm.State == "ready"
+			if projected.OnDiskExceeded == "stop" && isRunning {
+				toScan = append(toScan, sm)
+				continue
+			}
+			if !sg.quotaAlerted[name] {
+				sg.quotaAlerted[name] = true
+				msg := fmt.Sprintf("服务 %s 目录占用 %.1f MB 已超配额 %d MB（策略：%s）",
+					name, projected.AllocatedMB, projected.QuotaMB, projected.OnDiskExceeded)
+				alerts = append(alerts, alertItem{level: "warning", msg: msg})
+			}
+		}
+	}
+	sg.mu.Unlock()
+
+	for _, a := range alerts {
+		if sg.hooks.OnNotify != nil {
+			sg.hooks.OnNotify(a.level, a.msg)
+		}
+	}
+	for _, sm := range toScan {
+		if ctx.Err() != nil {
+			return
+		}
+		sg.scanAndEvaluateServiceCtx(ctx, sm, true)
 	}
 }
 
@@ -307,13 +407,50 @@ func (sg *StorageGuard) tickCheck(ctx context.Context) {
 			sg.accumWriteBytes[name] = 0
 		}
 	}
+	// P3 / A-15-02：仅清理不在当前 GetServices() 返回集合中的已删除服务的 5 张持久 map，
+	// 绝不触碰活跃服务缓存（守住 DEV-011 低唤醒）且绝不清理在途 sg.stopping。
+	for name := range sg.entries {
+		if _, alive := services[name]; !alive {
+			delete(sg.entries, name)
+			delete(sg.lastWriteBytes, name)
+			delete(sg.accumWriteBytes, name)
+			delete(sg.lastScanTime, name)
+			delete(sg.quotaAlerted, name)
+		}
+	}
+	for name := range sg.lastWriteBytes {
+		if _, alive := services[name]; !alive {
+			delete(sg.lastWriteBytes, name)
+			delete(sg.accumWriteBytes, name)
+			delete(sg.lastScanTime, name)
+			delete(sg.quotaAlerted, name)
+		}
+	}
+	for name := range sg.accumWriteBytes {
+		if _, alive := services[name]; !alive {
+			delete(sg.accumWriteBytes, name)
+			delete(sg.lastScanTime, name)
+			delete(sg.quotaAlerted, name)
+		}
+	}
+	for name := range sg.lastScanTime {
+		if _, alive := services[name]; !alive {
+			delete(sg.lastScanTime, name)
+			delete(sg.quotaAlerted, name)
+		}
+	}
+	for name := range sg.quotaAlerted {
+		if _, alive := services[name]; !alive {
+			delete(sg.quotaAlerted, name)
+		}
+	}
 	sg.mu.Unlock()
 
 	for _, sm := range toScan {
 		if ctx.Err() != nil {
 			return
 		}
-		sg.scanAndEvaluateService(sm, true)
+		sg.scanAndEvaluateServiceCtx(ctx, sm, true)
 	}
 }
 
@@ -360,6 +497,54 @@ func (sg *StorageGuard) ReadPartitionStatus() PartitionStorageStatus {
 	return st
 }
 
+func projectServiceEntry(name string, sm ServiceMeta, entry ServiceStorageEntry, exists bool, baseDir string, cfg config.StorageGuardConfig) ServiceStorageEntry {
+	if !exists {
+		dir := sm.ServiceDir
+		if dir == "" {
+			dir = filepath.Join(baseDir, "services", name)
+		}
+		entry = ServiceStorageEntry{
+			ServiceName:  name,
+			DirPath:      dir,
+			TopSubdirs:   []SubdirUsage{},
+			NeverScanned: true,
+		}
+	}
+	quota := sm.MaxDirSizeMB
+	if quota == 0 {
+		quota = cfg.DefaultServiceQuotaMB
+	}
+	entry.QuotaMB = quota
+	entry.OnDiskExceeded = sm.OnDiskExceeded
+	if entry.OnDiskExceeded == "" {
+		entry.OnDiskExceeded = "alert"
+	}
+	if quota > 0 && !entry.NeverScanned {
+		entry.QuotaPercent = (entry.AllocatedMB / float64(quota)) * 100
+		entry.QuotaExceeded = entry.AllocatedMB >= float64(quota)
+	} else {
+		entry.QuotaPercent = 0
+		entry.QuotaExceeded = false
+	}
+	return entry
+}
+
+// GetServiceEntries 批量返回所有服务实时投影视图（锁外仅调 1 次 GetServices，消除 O(N²) 与锁序倒置）。
+func (sg *StorageGuard) GetServiceEntries() map[string]ServiceStorageEntry {
+	services := map[string]ServiceMeta{}
+	if sg.hooks.GetServices != nil {
+		services = sg.hooks.GetServices()
+	}
+	sg.mu.Lock()
+	defer sg.mu.Unlock()
+	out := make(map[string]ServiceStorageEntry, len(services))
+	for name, sm := range services {
+		entry, exists := sg.entries[name]
+		out[name] = projectServiceEntry(name, sm, entry, exists, sg.baseDir, sg.cfg)
+	}
+	return out
+}
+
 // GetOverview 返回所有服务的目录空间占用缓存快照（绝不触发隐式磁盘遍历）。
 func (sg *StorageGuard) GetOverview() StorageOverviewResponse {
 	part := sg.ReadPartitionStatus()
@@ -374,34 +559,7 @@ func (sg *StorageGuard) GetOverview() StorageOverviewResponse {
 	var totalMB float64
 	for name, sm := range services {
 		entry, ok := sg.entries[name]
-		if !ok {
-			dir := sm.ServiceDir
-			if dir == "" {
-				dir = filepath.Join(sg.baseDir, "services", name)
-			}
-			entry = ServiceStorageEntry{
-				ServiceName:  name,
-				DirPath:      dir,
-				TopSubdirs:   []SubdirUsage{},
-				NeverScanned: true,
-			}
-		}
-		quota := sm.MaxDirSizeMB
-		if quota == 0 {
-			quota = cfg.DefaultServiceQuotaMB
-		}
-		entry.QuotaMB = quota
-		entry.OnDiskExceeded = sm.OnDiskExceeded
-		if entry.OnDiskExceeded == "" {
-			entry.OnDiskExceeded = "alert"
-		}
-		if quota > 0 && !entry.NeverScanned {
-			entry.QuotaPercent = (entry.AllocatedMB / float64(quota)) * 100
-			entry.QuotaExceeded = entry.AllocatedMB >= float64(quota)
-		} else {
-			entry.QuotaPercent = 0
-			entry.QuotaExceeded = false
-		}
+		entry = projectServiceEntry(name, sm, entry, ok, sg.baseDir, cfg)
 		totalMB += entry.AllocatedMB
 		out = append(out, entry)
 	}
@@ -423,40 +581,81 @@ func (sg *StorageGuard) GetOverview() StorageOverviewResponse {
 	}
 }
 
-// GetServiceEntry 获取单个服务的最新空间缓存（供服务详情页直接复用，0 磁盘读取）。
+// GetServiceEntry 获取单个服务的最新实时投影（先在 sg.mu 外读取 hooks.GetServices，杜绝锁序倒置）。
 func (sg *StorageGuard) GetServiceEntry(serviceName string) *ServiceStorageEntry {
+	var sm ServiceMeta
+	var hasSM bool
+	if sg.hooks.GetServices != nil {
+		services := sg.hooks.GetServices()
+		sm, hasSM = services[serviceName]
+	}
 	sg.mu.Lock()
 	defer sg.mu.Unlock()
-	if e, ok := sg.entries[serviceName]; ok {
+	e, ok := sg.entries[serviceName]
+	if !ok && !hasSM {
+		return nil
+	}
+	if !hasSM {
 		cp := e
 		return &cp
 	}
-	return nil
+	projected := projectServiceEntry(serviceName, sm, e, ok, sg.baseDir, sg.cfg)
+	return &projected
 }
 
 // RefreshService 用户手动点击刷新指定服务目录占用（或全部服务当 serviceName == ""）。
 func (sg *StorageGuard) RefreshService(serviceName string) ([]ServiceStorageEntry, error) {
+	return sg.RefreshServiceCtx(context.Background(), serviceName)
+}
+
+// RefreshServiceCtx 支持上下文取消与全量刷新预算（A-15-03）。
+func (sg *StorageGuard) RefreshServiceCtx(ctx context.Context, serviceName string) ([]ServiceStorageEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if sg.hooks.GetServices == nil {
 		return nil, fmt.Errorf("services provider unavailable")
 	}
 	services := sg.hooks.GetServices()
 	if serviceName != "" {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		sm, ok := services[serviceName]
 		if !ok {
 			return nil, fmt.Errorf("service %q not found", serviceName)
 		}
-		entry := sg.scanAndEvaluateService(sm, true)
+		entry := sg.scanAndEvaluateServiceCtx(ctx, sm, true)
+		// 中途取消：scanAndEvaluateServiceCtx 已确保不提交残缺结果；此处不落盘直接返回错误。
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return []ServiceStorageEntry{entry}, nil
 	}
 	res := make([]ServiceStorageEntry, 0, len(services))
 	for _, sm := range services {
-		res = append(res, sg.scanAndEvaluateService(sm, false))
+		if ctx.Err() != nil {
+			// 取消路径不写盘：避免把部分服务的残缺扫描结果覆盖到持久化缓存
+			return nil, ctx.Err()
+		}
+		entry := sg.scanAndEvaluateServiceCtx(ctx, sm, false)
+		if ctx.Err() != nil {
+			// 单个服务扫描中途被取消：丢弃该服务结果且不落盘
+			return nil, ctx.Err()
+		}
+		res = append(res, entry)
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// 全部服务均完整扫描成功后才落盘（单次写入，避免逐服务重复 I/O）
 	sg.saveCacheToDisk()
 	return res, nil
 }
 
-func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta, persist bool) ServiceStorageEntry {
+// scanAndEvaluateServiceCtx 在时间与 inode 双预算内扫描服务目录及日志目录占用并评估配额策略（alert/stop）。
+// ctx 取消时绝不提交残缺扫描结果（不写 sg.entries/quotaAlerted、不落盘、不停服）。
+func (sg *StorageGuard) scanAndEvaluateServiceCtx(ctx context.Context, sm ServiceMeta, persist bool) ServiceStorageEntry {
 	sg.scanMu.Lock()
 
 	dir := sm.ServiceDir
@@ -465,14 +664,14 @@ func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta, persist bool) Ser
 	}
 
 	start := time.Now()
-	// A-15-4 修复：服务目录与日志目录共享同一时间/inode 预算并合并 truncated 标志。
+	// A-15-4 修复：服务目录与日志目录共享同一时间/inode 预算并合并 truncated 标志，同时尊重调用方 ctx 取消。
 	deadline := start.Add(maxDirScanDuration)
 	remainInodes := maxDirScanInodes
-	allocBytes, logicalBytes, fileCount, truncated, topSubdirs := boundedScanDirWithBudget(dir, deadline, &remainInodes)
+	allocBytes, logicalBytes, fileCount, truncated, topSubdirs := boundedScanDirWithBudgetCtx(ctx, dir, deadline, &remainInodes)
 	// 同时统计该服务在 logDir 下的日志占用
-	if sg.logDir != "" && remainInodes > 0 && time.Now().Before(deadline) {
+	if sg.logDir != "" && remainInodes > 0 && time.Now().Before(deadline) && (ctx == nil || ctx.Err() == nil) {
 		svcLogDir := filepath.Join(sg.logDir, "services", sm.Name)
-		lAlloc, lLogical, lFiles, lTrunc, _ := boundedScanDirWithBudget(svcLogDir, deadline, &remainInodes)
+		lAlloc, lLogical, lFiles, lTrunc, _ := boundedScanDirWithBudgetCtx(ctx, svcLogDir, deadline, &remainInodes)
 		if lTrunc {
 			truncated = true
 		}
@@ -494,6 +693,14 @@ func (sg *StorageGuard) scanAndEvaluateService(sm ServiceMeta, persist bool) Ser
 	}
 
 	sg.mu.Lock()
+	// 中途取消（扫描被 ctx 打断）时，dir/log 统计是残缺的：绝不能写入 sg.entries、
+	// 清零/置位 quotaAlerted、落盘缓存或触发 OnStopService，否则会污染内存与磁盘缓存
+	// 并可能基于错误数据误停服务。此处直接返回空 entry（调用方会转成 ctx.Err()）。
+	if ctx != nil && ctx.Err() != nil {
+		sg.mu.Unlock()
+		sg.scanMu.Unlock()
+		return ServiceStorageEntry{ServiceName: sm.Name, DirPath: dir, NeverScanned: true}
+	}
 	quota := sm.MaxDirSizeMB
 	if quota == 0 {
 		quota = sg.cfg.DefaultServiceQuotaMB
@@ -603,6 +810,13 @@ func boundedScanDir(root string) (allocBytes, logicalBytes int64, fileCount int,
 }
 
 func boundedScanDirWithBudget(root string, deadline time.Time, remainInodes *int) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage) {
+	return boundedScanDirWithBudgetCtx(context.Background(), root, deadline, remainInodes)
+}
+
+func boundedScanDirWithBudgetCtx(ctx context.Context, root string, deadline time.Time, remainInodes *int) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, 0, 0, true, []SubdirUsage{}
+	}
 	rootInfo, err := os.Lstat(root)
 	if err != nil || !rootInfo.IsDir() {
 		return 0, 0, 0, false, []SubdirUsage{}
@@ -631,9 +845,9 @@ func boundedScanDirWithBudget(root string, deadline time.Time, remainInodes *int
 				return errStop
 			}
 		}
-		if inodes%256 == 0 {
+		if inodes%64 == 0 {
 			runtime.Gosched()
-			if time.Now().After(deadline) {
+			if (ctx != nil && ctx.Err() != nil) || time.Now().After(deadline) {
 				truncated = true
 				return errStop
 			}
@@ -824,10 +1038,15 @@ func (sg *StorageGuard) saveCacheToDisk() {
 		return
 	}
 	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		slog.Warn("fsync storage cache tmp failed", "path", tmp, "error", err)
+		return
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		slog.Warn("close storage cache tmp failed", "path", tmp, "error", err)
+		return
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)

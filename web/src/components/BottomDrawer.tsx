@@ -8,8 +8,9 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router'
-import { ChevronUp, X, Loader2, CheckCircle2, AlertCircle, AlertTriangle, Ban, Clock, XCircle } from 'lucide-react'
+import { ChevronUp, X, Loader2, CheckCircle2, AlertTriangle, Ban, Clock, XCircle, Zap } from 'lucide-react'
 import { t } from '@/lib/i18n'
+import { getTaskStatusMeta } from '@/lib/task-status'
 
 interface RunningTask {
   id: string
@@ -53,14 +54,17 @@ function TaskItem({
 
   return (
     <div className="flex items-center gap-3 rounded-md border border-[var(--color-border-primary)] bg-[var(--color-surface-primary)] px-3 py-2">
-      {/* 状态图标 — F-04-002 修复：区分 failed/killed，与 CronTasks 视觉映射一致 */}
-      {isRunning && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--color-brand-primary)]" />}
-      {task.status === 'pending' && <Clock className="h-4 w-4 shrink-0 text-[var(--color-text-tertiary)]" />}
-      {task.status === 'success' && <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--color-text-success)]" />}
-      {task.status === 'failed' && <XCircle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />}
-      {task.status === 'killed' && <AlertCircle className="h-4 w-4 shrink-0 text-[var(--color-accent-warning)]" />}
-      {task.status === 'timeout' && <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-warning)]" />}
-      {task.status === 'canceled' && <Ban className="h-4 w-4 shrink-0 text-[var(--color-text-tertiary)]" />}
+      {/* 状态图标 — 统一使用共享 task-status.ts 映射（F-04-01） */}
+      {(() => {
+        const meta = getTaskStatusMeta(task.status)
+        if (meta.icon === 'loader') return <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--color-brand-primary)]" />
+        if (meta.icon === 'clock') return <Clock className="h-4 w-4 shrink-0 text-[var(--color-text-tertiary)]" />
+        if (meta.icon === 'check') return <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--color-text-success)]" />
+        if (meta.icon === 'x') return <XCircle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
+        if (meta.icon === 'zap') return <Zap className="h-4 w-4 shrink-0 text-[var(--color-text-warning)]" />
+        if (meta.icon === 'timer') return <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-warning)]" />
+        return <Ban className="h-4 w-4 shrink-0 text-[var(--color-text-tertiary)]" />
+      })()}
 
       {/* 信息 */}
       <div className="flex-1 min-w-0">
@@ -68,6 +72,7 @@ function TaskItem({
           <Link
             to={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
             className="text-sm font-medium text-[var(--color-text-primary)] hover:text-[var(--color-brand-primary)] truncate"
+            title={task.extensionName}
           >
             {task.extensionName}
           </Link>
@@ -178,9 +183,14 @@ export function BottomDrawer({ tasks = [], onCancelTask }: BottomDrawerProps) {
       {isExpanded && (
         <div className="max-h-[50vh] overflow-y-auto border-t border-[var(--color-border-primary)] bg-[var(--color-surface-primary)] p-4">
           <div className="mx-auto max-w-7xl space-y-2">
-            {visibleTasks.map((task) => (
+            {visibleTasks.slice(0, 50).map((task) => (
               <TaskItem key={task.id} task={task} onCancel={handleCancel} />
             ))}
+            {visibleTasks.length > 50 && (
+              <p className="text-center text-xs text-[var(--color-text-tertiary)] pt-1">
+                还有 {visibleTasks.length - 50} 条任务未展开
+              </p>
+            )}
           </div>
         </div>
       )}

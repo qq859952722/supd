@@ -485,19 +485,14 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// D-07-001 / D-07-002 修复：写入 service.yaml 前执行严格 YAML 解析（拒绝未知字段）与 ValidateService 校验
+	// D-07-001 / D-07-002 / S-01 修复：写入 service.yaml 前执行严格 YAML 解析与 ValidateServiceInDir 校验
 	var parsedSvc config.ServiceConfig
 	if err := config.StrictUnmarshal([]byte(req.Content), &parsedSvc, config.DefaultSafeYAMLOptions); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("invalid service.yaml syntax: %v", err))
 		return
 	}
-	if err := config.ValidateService(&parsedSvc); err != nil {
+	if err := config.ValidateServiceInDir(&parsedSvc, name); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("service config validation failed: %v", err))
-		return
-	}
-	// D-07-01 修复：确保 service.yaml 内 name 与 URL 路径/目录名一致
-	if parsedSvc.Name != name {
-		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("service name %q must match directory name %q", parsedSvc.Name, name))
 		return
 	}
 
@@ -521,11 +516,16 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		respondError(w, errors.ErrInternal, fmt.Sprintf("failed to write config: %v", err))
 		return
 	}
-
-	respondJSON(w, http.StatusOK, map[string]string{
+	s.triggerReload()
+	warnings := s.checkRuntimeWarning(parsedSvc.Runtime)
+	resp := map[string]any{
 		"name":    name,
 		"message": "config updated",
-	})
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 // handleSaveServiceEnv PUT /api/services/{name}/env

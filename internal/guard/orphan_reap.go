@@ -182,7 +182,7 @@ func (g *OrphanGuard) CleanupForService(ctx context.Context, serviceName string)
 	trees := g.findImmediateOrphans(func(t OrphanProcessTree) bool {
 		return t.OriginService == serviceName && !t.Ignored
 	})
-	return g.executeBatchKill(trees, false, killTimeout, "service_stop_cleanup", fmt.Sprintf("服务 %s 停止连带清扫", serviceName))
+	return g.executeBatchKillCtx(ctx, trees, false, killTimeout, "service_stop_cleanup", fmt.Sprintf("服务 %s 停止连带清扫", serviceName))
 }
 
 // CleanupForSystem 删除/重导虚拟系统前清扫驻留在该虚拟系统内的孤儿进程。
@@ -200,7 +200,7 @@ func (g *OrphanGuard) CleanupForSystem(ctx context.Context, systemName string) K
 	trees := g.findImmediateOrphans(func(t OrphanProcessTree) bool {
 		return t.VirtualSystem == systemName && !t.Ignored
 	})
-	return g.executeBatchKill(trees, false, killTimeout, "system_cleanup", fmt.Sprintf("虚拟系统 %s 变更前清扫", systemName))
+	return g.executeBatchKillCtx(ctx, trees, false, killTimeout, "system_cleanup", fmt.Sprintf("虚拟系统 %s 变更前清扫", systemName))
 }
 
 // ShutdownSweep supd 关机最后阶段清扫容器内残留孤儿，避免 docker stop 干等 30s 超时。
@@ -279,7 +279,7 @@ func (g *OrphanGuard) findImmediateOrphans(match func(OrphanProcessTree) bool) [
 	var matched []OrphanProcessTree
 	g.mu.Lock()
 	for _, rp := range snap.Procs {
-		if rp.PID == g.supdPID || managedSet[rp.PID] || rp.State == "Z" || rp.PPID != g.supdPID {
+		if !isOrphanCandidate(rp, g.supdPID, managedSet) {
 			continue
 		}
 		tree := g.buildOrphanTreeLocked(snap, rp, services, now, now)
@@ -481,8 +481,64 @@ func (g *OrphanGuard) IgnoreOrphan(pid int, startTicks int64, command string, te
 			return err
 		}
 	}
-	g.ScanAndEnforce(context.Background(), false)
+	g.recomputeIgnored(cmd, true)
 	return nil
+}
+
+const ignoreReasonCommandWhitelist = "command_whitelist"
+
+// recomputeTreeIgnoreStateLocked 按统一优先级刷新单棵 confirmed 孤儿树的豁免状态。
+// 优先级：temp > command_whitelist > service_policy > 未豁免。
+func (g *OrphanGuard) recomputeTreeIgnoreStateLocked(k ProcKey, st *trackedOrphanState) {
+	if _, tmp := g.tempIgnored[k]; tmp {
+		st.tree.Ignored = true
+		st.tree.IgnoreReason = "temp"
+		st.tree.AutoReapInSeconds = nil
+		return
+	}
+	if matchesIgnoreCommand(st.tree.Comm, st.tree.Command, g.cfg.IgnoreCommands) {
+		st.tree.Ignored = true
+		st.tree.IgnoreReason = ignoreReasonCommandWhitelist
+		st.tree.AutoReapInSeconds = nil
+		return
+	}
+	if st.tree.OriginService != "" && g.lastServicePolicy[st.tree.OriginService] == "ignore" {
+		st.tree.Ignored = true
+		st.tree.IgnoreReason = "service_policy"
+		st.tree.AutoReapInSeconds = nil
+		return
+	}
+	st.tree.Ignored = false
+	st.tree.IgnoreReason = ""
+}
+
+// recomputeIgnored 在内存中即时刷新 confirmed 孤儿树的白名单豁免状态（A-14-02：避免全盘 ScanAndEnforce）。
+func (g *OrphanGuard) recomputeIgnored(cmd string, add bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if add {
+		found := false
+		for _, c := range g.cfg.IgnoreCommands {
+			if c == cmd {
+				found = true
+				break
+			}
+		}
+		if !found {
+			g.cfg.IgnoreCommands = append(g.cfg.IgnoreCommands, cmd)
+		}
+	} else {
+		next := make([]string, 0, len(g.cfg.IgnoreCommands))
+		for _, c := range g.cfg.IgnoreCommands {
+			if c != cmd {
+				next = append(next, c)
+			}
+		}
+		g.cfg.IgnoreCommands = next
+	}
+	for k, st := range g.confirmed {
+		g.recomputeTreeIgnoreStateLocked(k, st)
+	}
 }
 
 // UnignoreOrphan 移除临时忽略或永久命令白名单。
@@ -492,8 +548,7 @@ func (g *OrphanGuard) UnignoreOrphan(pid int, startTicks int64, command string) 
 		for k, st := range g.confirmed {
 			if k.PID == pid && (startTicks == 0 || k.StartTimeTicks == startTicks) {
 				delete(g.tempIgnored, k)
-				st.tree.Ignored = false
-				st.tree.IgnoreReason = ""
+				g.recomputeTreeIgnoreStateLocked(k, st)
 			}
 		}
 		g.mu.Unlock()
@@ -508,7 +563,7 @@ func (g *OrphanGuard) UnignoreOrphan(pid int, startTicks int64, command string) 
 			return err
 		}
 	}
-	g.ScanAndEnforce(context.Background(), false)
+	g.recomputeIgnored(cmd, false)
 	return nil
 }
 

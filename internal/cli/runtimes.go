@@ -31,6 +31,7 @@ var runtimesInstallCmd = &cobra.Command{
 var runtimesRemoveCmd = &cobra.Command{
 	Use:   "remove <name>",
 	Short: "移除运行时",
+	Long:  "从运行时注册表中移除指定别名；依赖该别名的服务或扩展在下次启动/重检时将不可用。",
 	Args:  exactArgs(1),
 	RunE:  runRuntimesRemove,
 }

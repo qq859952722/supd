@@ -235,7 +235,7 @@ func TestRunStatus_SingleSuccess(t *testing.T) {
 	_, mux := newCLITestServer(t)
 	mux.HandleFunc("/api/services/svc1", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"name":"svc1","state":"up"}`))
+		_, _ = w.Write([]byte(`{"name":"svc1","status":"up"}`))
 	})
 
 	if err := runStatus(nil, []string{"svc1"}); err != nil {
@@ -249,7 +249,7 @@ func TestRunStatus_SingleJSONSuccess(t *testing.T) {
 	_, mux := newCLITestServer(t)
 	mux.HandleFunc("/api/services/svc1", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"name":"svc1","state":"up"}`))
+		_, _ = w.Write([]byte(`{"name":"svc1","status":"up"}`))
 	})
 
 	if err := runStatus(nil, []string{"svc1"}); err != nil {
@@ -262,7 +262,7 @@ func TestRunStatus_AllSuccess(t *testing.T) {
 	_, mux := newCLITestServer(t)
 	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"services":[{"name":"a","state":"up"},{"name":"b","state":"down"}]}`))
+		_, _ = w.Write([]byte(`{"services":[{"name":"a","status":"up"},{"name":"b","status":"down"}]}`))
 	})
 
 	if err := runStatus(nil, []string{}); err != nil {

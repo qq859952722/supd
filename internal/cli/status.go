@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -76,7 +77,7 @@ func showServiceStatus(client *APIClient, name string) error {
 
 func showServiceStatusWithFormat(client *APIClient, name string, format OutputFormat, cmd *cobra.Command) error {
 	var result map[string]any
-	if err := client.GetJSON("/api/services/"+name, &result); err != nil {
+	if err := client.GetJSON("/api/services/"+url.PathEscape(name), &result); err != nil {
 		return fmt.Errorf("查询服务 %s 状态失败: %w", name, err)
 	}
 
@@ -142,6 +143,8 @@ func printServiceStatusDetail(svc map[string]any) {
 	}
 	if uptime, ok := svc["uptime"].(string); ok && uptime != "" {
 		fmt.Printf("  uptime=%s", uptime)
+	} else if uptimeSec, ok := svc["uptime"].(float64); ok && uptimeSec > 0 {
+		fmt.Printf("  uptime=%.0fs", uptimeSec)
 	} else if uptimeSec, ok := svc["uptime_seconds"].(float64); ok && uptimeSec > 0 {
 		fmt.Printf("  uptime=%.0fs", uptimeSec)
 	}

@@ -112,7 +112,7 @@ func cleanupProcCache() {
 // REQ-I-006: 使用gopsutil采集数据
 // G-06-003 修复：添加 5 秒 context 超时保护，避免 /proc 读取阻塞
 // G-06-001 修复：调用前清理失效缓存条目，防止 PID 复用数据混淆
-// CPU 首次采样补偿：新建立的基线后立即采样值接近 0，等待 200ms 后重采以获得真实值
+// CPU 冷采样说明（G-06-EX-01）：不阻塞等待 200ms，首次请求建立基线，后续轮询返回真实差值
 func collectProcessResources(pid int) (*ResourceResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -564,7 +564,7 @@ func selectCommandProcessCandidate(candidates []commandProcessCandidate, namespa
 }
 
 // collectProcessTreeByCommand 通过命令行匹配 /proc 查找进程（PID命名空间降级方案）
-// 当 gopsutil 因 PID 命名空间不一致无法找到进程时使用
+// 当 gopsutil 因 PID 命名空间不一致无法找到进程时使用；仅在唯一候选匹配时返回（G-06-EX-01）
 func collectProcessTreeByCommand(namespacePID int, cmdPattern string) []ProcessInfo {
 	// 提取命令的基础名（如 ./bin/qbittorrent-nox → qbittorrent-nox）
 	cmdBase := filepath.Base(cmdPattern)
