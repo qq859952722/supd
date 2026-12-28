@@ -67,10 +67,16 @@ func NewTaskHistory(retentionDays int) *TaskHistory {
 // REQ-F-020: 记录任务历史
 // DEC-001: 惰性清理 — 每次记录新任务时顺带删除超期记录
 func (h *TaskHistory) Add(result *RunResult) {
+	if result == nil {
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.runs[result.RunID] = result
+	// B-03-01: 值拷贝入库，确立 TaskHistory 为 RunResult 唯一所有者，
+	// 防止调用方持有同一指针进行 HTTP json.Marshal 与 UpdateProgress 并发写触发 DATA RACE。
+	cp := *result
+	h.runs[result.RunID] = &cp
 
 	// DEC-001: 惰性清理
 	h.lazyCleanupLocked()
@@ -222,7 +228,11 @@ func (h *TaskHistory) matchFilter(r *RunResult, filter RunFilter) bool {
 	if filter.ExtensionName != "" && r.ExtensionName != filter.ExtensionName {
 		return false
 	}
-	if filter.ServiceName != "" && r.ServiceName != filter.ServiceName {
+	if filter.GlobalOnly {
+		if r.ServiceName != "" {
+			return false
+		}
+	} else if filter.ServiceName != "" && r.ServiceName != filter.ServiceName {
 		return false
 	}
 	if filter.State != "" && r.State != filter.State {

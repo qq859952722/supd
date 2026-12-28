@@ -30,7 +30,6 @@ import {
   parseEnvYaml,
   serializeEnvYaml,
   validateEnvEntries,
-  yamlStr,
   isSensitiveKey,
 } from '@/lib/env-yaml'
 import { useState, useMemo, useEffect } from 'react'
@@ -599,15 +598,10 @@ export function serializeExtConfig(form: ExtConfigForm, baseYaml?: string): stri
     }
     doc.set('triggers', trigObj)
     return doc.toString()
-  } catch {
-    const lines: string[] = []
-    lines.push(`name: ${yamlStr(form.name)}`)
-    if (form.version) lines.push(`version: ${yamlStr(form.version)}`)
-    if (form.description) lines.push(`description: ${yamlStr(form.description)}`)
-    lines.push(`enabled: ${form.enabled}`)
-    if (form.runtime) lines.push(`runtime: ${yamlStr(form.runtime)}`)
-    lines.push(`entry: ${yamlStr(form.entry)}`)
-    return lines.join('\n') + '\n'
+  } catch (err) {
+    // E-EX-01: 序列化失败严禁回退为缺失 actions/triggers/run_as/mounts 的精简 YAML 覆盖写盘。
+    const reason = err instanceof Error ? err.message : String(err)
+    throw new Error(`配置序列化失败，已阻止保存以避免丢失字段：${reason}`)
   }
 }
 
@@ -817,7 +811,13 @@ export function ConfigTab({
                 toast.error(`身份参数无效：${firstErr}`)
                 return
               }
-              const serialized = serializeExtConfig(form, yamlContent)
+              let serialized: string
+              try {
+                serialized = serializeExtConfig(form, yamlContent)
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : '配置序列化失败，已阻止保存')
+                return
+              }
               setYamlContent(serialized)
               saveMutation.mutate(serialized)
               return

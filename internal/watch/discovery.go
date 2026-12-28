@@ -416,13 +416,17 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 			Extensions: make(map[string]*ExtensionEntry),
 		}
 
-		// REQ-F-025: 检查 env.yaml 是否存在，存在则记录路径
+		// REQ-F-025: 检查 env.yaml 是否存在，区分 ENOENT 与真实读取错误（A-06-2）
 		envPath := filepath.Join(svcDir, "env.yaml")
-		if _, err := os.Stat(envPath); err == nil {
+		if content, rerr := os.ReadFile(envPath); rerr == nil {
 			svcEntry.EnvPath = envPath
-			if content, rerr := os.ReadFile(envPath); rerr == nil {
-				svcEntry.EnvContent = content
-			}
+			svcEntry.EnvContent = content
+		} else if !os.IsNotExist(rerr) {
+			svcEntry.EnvPath = envPath
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    envPath,
+				Message: fmt.Sprintf("read env.yaml failed: %v", rerr),
+			})
 		}
 
 		// REQ-F-025: 服务级扩展发现
@@ -519,13 +523,17 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 			Meta:       meta,
 		}
 
-		// REQ-F-025: 检查 env.yaml 是否存在
+		// REQ-F-025: 检查 env.yaml 是否存在，区分 ENOENT 与真实读取错误（A-06-2）
 		envPath := filepath.Join(extSubDir, "env.yaml")
-		if _, err := os.Stat(envPath); err == nil {
+		if content, rerr := os.ReadFile(envPath); rerr == nil {
 			extEntry.EnvPath = envPath
-			if content, rerr := os.ReadFile(envPath); rerr == nil {
-				extEntry.EnvContent = content
-			}
+			extEntry.EnvContent = content
+		} else if !os.IsNotExist(rerr) {
+			extEntry.EnvPath = envPath
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    envPath,
+				Message: fmt.Sprintf("read env.yaml failed: %v", rerr),
+			})
 		}
 
 		result.GlobalExts[extName] = extEntry
@@ -650,13 +658,17 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 			ServiceName: svcEntry.Name,
 		}
 
-		// REQ-F-025: 检查 env.yaml 是否存在
+		// REQ-F-025: 检查 env.yaml 是否存在，区分 ENOENT 与真实读取错误（A-06-2）
 		envPath := filepath.Join(extSubDir, "env.yaml")
-		if _, err := os.Stat(envPath); err == nil {
+		if content, rerr := os.ReadFile(envPath); rerr == nil {
 			extEntry.EnvPath = envPath
-			if content, rerr := os.ReadFile(envPath); rerr == nil {
-				extEntry.EnvContent = content
-			}
+			extEntry.EnvContent = content
+		} else if !os.IsNotExist(rerr) {
+			extEntry.EnvPath = envPath
+			result.Errors = append(result.Errors, DiscoveryError{
+				Path:    envPath,
+				Message: fmt.Sprintf("read env.yaml failed: %v", rerr),
+			})
 		}
 
 		svcEntry.Extensions[extName] = extEntry

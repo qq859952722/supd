@@ -68,6 +68,10 @@ func TestStorageGuard_BaselineScanAndNoIdlePeriodicScan(t *testing.T) {
 
 	// P3 回归：连续 3 个空闲 tick 不得清空活跃服务的缓存（lastScanTime 保持不变），
 	// 而从 Discovery 中移除的服务必须从 5 张持久 map 中清理。
+	goneDir := filepath.Join(baseDir, "services", "gone")
+	if err := os.MkdirAll(goneDir, 0755); err != nil {
+		t.Fatal(err)
+	}
 	activeServices := map[string]ServiceMeta{
 		"bigdir": {
 			Name:           "bigdir",
@@ -119,6 +123,109 @@ func TestStorageGuard_BaselineScanAndNoIdlePeriodicScan(t *testing.T) {
 	}
 	if _, exists := sg.quotaAlerted["gone"]; exists {
 		t.Fatal("expected deleted service 'gone' pruned from quotaAlerted")
+	}
+}
+
+func TestStorageGuard_SymlinkRootAndTreeSymlink_A15_01(t *testing.T) {
+	baseDir := t.TempDir()
+	realSvcDir := filepath.Join(t.TempDir(), "real-svc")
+	if err := os.MkdirAll(realSvcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, 2*1024*1024)
+	if err := os.WriteFile(filepath.Join(realSvcDir, "data.bin"), big, 0644); err != nil {
+		t.Fatal(err)
+	}
+	extBig := filepath.Join(t.TempDir(), "ext.bin")
+	if err := os.WriteFile(extBig, make([]byte, 4*1024*1024), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(extBig, filepath.Join(realSvcDir, "link.bin"))
+
+	svcDir := filepath.Join(baseDir, "services", "symsvc")
+	if err := os.MkdirAll(filepath.Dir(svcDir), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realSvcDir, svcDir); err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := false
+	sg := NewStorageGuard(baseDir, "", config.StorageGuardConfig{Enabled: boolPtr(true), DefaultServiceQuotaMB: 1}, nil, StorageGuardHooks{
+		OnStopService: func(name string) error {
+			if name == "symsvc" {
+				stopped = true
+			}
+			return nil
+		},
+	})
+	entry := sg.scanAndEvaluateServiceCtx(context.Background(), ServiceMeta{
+		Name:           "symsvc",
+		ServiceDir:     svcDir,
+		State:          "up",
+		PID:            os.Getpid(),
+		MaxDirSizeMB:   1,
+		OnDiskExceeded: "stop",
+	}, true)
+	if entry.NeverScanned || entry.AllocatedBytes < 1024*1024 {
+		t.Fatalf("expected symlink service root scanned >=1MB, got %+v", entry)
+	}
+	if entry.AllocatedBytes >= 5*1024*1024 {
+		t.Fatalf("tree-internal symlink must not be followed, got allocated=%d", entry.AllocatedBytes)
+	}
+	if !stopped {
+		t.Fatalf("expected on_disk_exceeded: stop triggered for symlink service root")
+	}
+}
+
+func TestStorageGuard_ScanErrorPreservesPreviousAndNeverWritesZero_A15_01(t *testing.T) {
+	baseDir := t.TempDir()
+	missingDir := filepath.Join(baseDir, "services", "missing")
+	sg := NewStorageGuard(baseDir, "", config.StorageGuardConfig{Enabled: boolPtr(true), DefaultServiceQuotaMB: 1}, nil, StorageGuardHooks{})
+	entry := sg.scanAndEvaluateServiceCtx(context.Background(), ServiceMeta{
+		Name:       "missing",
+		ServiceDir: missingDir,
+		State:      "down",
+	}, true)
+	if !entry.NeverScanned {
+		t.Fatalf("expected NeverScanned=true on missing root, got %+v", entry)
+	}
+	if _, ok := sg.entries["missing"]; ok {
+		t.Fatalf("scan error must not insert zero entry into sg.entries")
+	}
+	prev := ServiceStorageEntry{ServiceName: "missing", DirPath: missingDir, AllocatedBytes: 4096, NeverScanned: false}
+	sg.entries["missing"] = prev
+	got := sg.scanAndEvaluateServiceCtx(context.Background(), ServiceMeta{
+		Name:       "missing",
+		ServiceDir: missingDir,
+		State:      "down",
+	}, true)
+	if got.AllocatedBytes != 4096 || sg.entries["missing"].AllocatedBytes != 4096 {
+		t.Fatalf("expected previous entry preserved, got %+v", got)
+	}
+}
+
+func TestStorageGuard_LoadCacheDropsStaleWorkdir_R04_01(t *testing.T) {
+	baseDir := t.TempDir()
+	goodDir := filepath.Join(baseDir, "services", "good")
+	if err := os.MkdirAll(goodDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(baseDir, ".supd")
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"version":1,"services":{"good":{"service_name":"good","dir_path":` + `"` + filepath.ToSlash(goodDir) + `"` + `,"allocated_bytes":1024},"stale":{"service_name":"stale","dir_path":"/other/workdir/services/stale","allocated_bytes":2048}}}`
+	if err := os.WriteFile(filepath.Join(cacheDir, "storage_cache.json"), []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sg := NewStorageGuard(baseDir, "", config.StorageGuardConfig{Enabled: boolPtr(true)}, nil, StorageGuardHooks{})
+	sg.loadCacheFromDisk()
+	if _, ok := sg.entries["good"]; !ok {
+		t.Fatalf("expected matching workdir cache entry kept")
+	}
+	if _, ok := sg.entries["stale"]; ok {
+		t.Fatalf("expected stale workdir cache entry dropped")
 	}
 }
 

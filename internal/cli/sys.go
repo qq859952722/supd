@@ -334,6 +334,7 @@ func runSysShell(cmd *cobra.Command, args []string) error {
 		RootFS:              rootfsDir,
 		ReadOnlyRoot:        false, // 维护模式强制可写
 		InheritHostNetFiles: sysCfg.EffectiveInheritHostNetFiles(),
+		TmpfsSizeMB:         sysCfg.EffectiveTmpfsSizeMB(), // A-11-02: 透传 system.yaml 配置的 tmpfs 大小
 		Mounts:              mounts,
 		Workdir:             "/root",
 		Command:             []string{shellBin, "-l"},

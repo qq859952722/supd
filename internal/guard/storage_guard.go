@@ -671,27 +671,48 @@ func (sg *StorageGuard) scanAndEvaluateServiceCtx(ctx context.Context, sm Servic
 	// A-15-4 修复：服务目录与日志目录共享同一时间/inode 预算并合并 truncated 标志，同时尊重调用方 ctx 取消。
 	deadline := start.Add(maxDirScanDuration)
 	remainInodes := maxDirScanInodes
-	allocBytes, logicalBytes, fileCount, truncated, topSubdirs := boundedScanDirWithBudgetCtx(ctx, dir, deadline, &remainInodes)
-	// 同时统计该服务在 logDir 下的日志占用
+	allocBytes, logicalBytes, fileCount, truncated, topSubdirs, scanErr := boundedScanDirWithBudgetCtx(ctx, dir, deadline, &remainInodes)
+	if scanErr != nil {
+		// A-15-01: 扫描根不可用（权限不足/IO 错误/无效链接等）时严禁把 0 当成合法结果
+		// 写入 sg.entries 或 storage_cache.json，也绝不触发 OnStopService。
+		slog.Warn("service directory scan failed, preserving previous cache entry",
+			"service", sm.Name, "dir", dir, "error", scanErr)
+		sg.mu.Lock()
+		prev, hasPrev := sg.entries[sm.Name]
+		sg.mu.Unlock()
+		sg.scanMu.Unlock()
+		if hasPrev {
+			return prev
+		}
+		return ServiceStorageEntry{ServiceName: sm.Name, DirPath: dir, NeverScanned: true}
+	}
+	// 同时统计该服务在 logDir 下的日志占用（日志目录不存在属正常情况）
 	if sg.logDir != "" && remainInodes > 0 && time.Now().Before(deadline) && (ctx == nil || ctx.Err() == nil) {
 		svcLogDir := filepath.Join(sg.logDir, "services", sm.Name)
-		lAlloc, lLogical, lFiles, lTrunc, _ := boundedScanDirWithBudgetCtx(ctx, svcLogDir, deadline, &remainInodes)
-		if lTrunc {
-			truncated = true
-		}
-		if lAlloc > 0 {
-			allocBytes += lAlloc
-			logicalBytes += lLogical
-			fileCount += lFiles
-			topSubdirs = append(topSubdirs, SubdirUsage{
-				Name:      "(logs)",
-				SizeBytes: lAlloc,
-				SizeMB:    float64(lAlloc) / (1024 * 1024),
-				FileCount: lFiles,
-			})
-			sort.Slice(topSubdirs, func(i, j int) bool { return topSubdirs[i].SizeBytes > topSubdirs[j].SizeBytes })
-			if len(topSubdirs) > 3 {
-				topSubdirs = topSubdirs[:3]
+		lAlloc, lLogical, lFiles, lTrunc, _, lErr := boundedScanDirWithBudgetCtx(ctx, svcLogDir, deadline, &remainInodes)
+		if lErr != nil {
+			if !os.IsNotExist(lErr) {
+				truncated = true
+				slog.Warn("service log directory scan failed", "service", sm.Name, "dir", svcLogDir, "error", lErr)
+			}
+		} else {
+			if lTrunc {
+				truncated = true
+			}
+			if lAlloc > 0 {
+				allocBytes += lAlloc
+				logicalBytes += lLogical
+				fileCount += lFiles
+				topSubdirs = append(topSubdirs, SubdirUsage{
+					Name:      "(logs)",
+					SizeBytes: lAlloc,
+					SizeMB:    float64(lAlloc) / (1024 * 1024),
+					FileCount: lFiles,
+				})
+				sort.Slice(topSubdirs, func(i, j int) bool { return topSubdirs[i].SizeBytes > topSubdirs[j].SizeBytes })
+				if len(topSubdirs) > 3 {
+					topSubdirs = topSubdirs[:3]
+				}
 			}
 		}
 	}
@@ -814,31 +835,47 @@ func boundedScanDir(root string) (allocBytes, logicalBytes int64, fileCount int,
 }
 
 func boundedScanDirWithBudget(root string, deadline time.Time, remainInodes *int) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage) {
-	return boundedScanDirWithBudgetCtx(context.Background(), root, deadline, remainInodes)
+	allocBytes, logicalBytes, fileCount, truncated, topSubdirs, _ = boundedScanDirWithBudgetCtx(context.Background(), root, deadline, remainInodes)
+	return
 }
 
-func boundedScanDirWithBudgetCtx(ctx context.Context, root string, deadline time.Time, remainInodes *int) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage) {
+func boundedScanDirWithBudgetCtx(ctx context.Context, root string, deadline time.Time, remainInodes *int) (allocBytes, logicalBytes int64, fileCount int, truncated bool, topSubdirs []SubdirUsage, err error) {
 	if ctx != nil && ctx.Err() != nil {
-		return 0, 0, 0, true, []SubdirUsage{}
+		return 0, 0, 0, true, []SubdirUsage{}, ctx.Err()
 	}
-	rootInfo, err := os.Lstat(root)
-	if err != nil || !rootInfo.IsDir() {
-		return 0, 0, 0, false, []SubdirUsage{}
+	// A-15-01: 解析顶层服务目录（支持合法 symlink 服务目录），树内仍保持不跟随 symlink（§2.17.3 Blocks*512）。
+	resolvedRoot, evalErr := filepath.EvalSymlinks(root)
+	if evalErr != nil {
+		return 0, 0, 0, false, []SubdirUsage{}, evalErr
+	}
+	rootInfo, statErr := os.Stat(resolvedRoot)
+	if statErr != nil {
+		return 0, 0, 0, false, []SubdirUsage{}, statErr
+	}
+	if !rootInfo.IsDir() {
+		return 0, 0, 0, false, []SubdirUsage{}, fmt.Errorf("scan root is not a directory: %s", root)
 	}
 	var rootDev uint64
 	if st, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
 		rootDev = uint64(st.Dev)
 	}
 	// A-15-3 修复：收集 root 下子挂载点（防同设备 bind mount 被跨入扫描）
-	subMounts := listChildMountPoints(root)
+	subMounts := listChildMountPoints(resolvedRoot)
 
 	subdirSizes := make(map[string]*SubdirUsage)
 	seenHardlinks := make(map[[2]uint64]struct{})
 	inodes := 0
 	errStop := fmt.Errorf("bounded_stop")
+	var rootWalkErr error
 
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
+	_ = filepath.WalkDir(resolvedRoot, func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil {
+			if path == resolvedRoot {
+				rootWalkErr = werr
+				return werr
+			}
+			truncated = true
+			slog.Warn("storage scan skipped unreadable entry", "path", path, "error", werr)
 			return nil
 		}
 		inodes++
@@ -856,7 +893,7 @@ func boundedScanDirWithBudgetCtx(ctx context.Context, root string, deadline time
 				return errStop
 			}
 		}
-		if d.IsDir() && path != root {
+		if d.IsDir() && path != resolvedRoot {
 			if _, isMount := subMounts[filepath.Clean(path)]; isMount {
 				return filepath.SkipDir
 			}
@@ -866,6 +903,8 @@ func boundedScanDirWithBudgetCtx(ctx context.Context, root string, deadline time
 		}
 		info, ierr := d.Info()
 		if ierr != nil {
+			truncated = true
+			slog.Warn("storage scan failed to stat entry", "path", path, "error", ierr)
 			return nil
 		}
 		if st, ok := info.Sys().(*syscall.Stat_t); ok && rootDev != 0 && uint64(st.Dev) != rootDev {
@@ -898,7 +937,7 @@ func boundedScanDirWithBudgetCtx(ctx context.Context, root string, deadline time
 		logicalBytes += info.Size()
 		fileCount++
 
-		if rel, rerr := filepath.Rel(root, path); rerr == nil && rel != "." {
+		if rel, rerr := filepath.Rel(resolvedRoot, path); rerr == nil && rel != "." {
 			topName := rel
 			if idx := indexSep(rel); idx > 0 {
 				topName = rel[:idx]
@@ -925,7 +964,7 @@ func boundedScanDirWithBudgetCtx(ctx context.Context, root string, deadline time
 	if len(topSubdirs) > 3 {
 		topSubdirs = topSubdirs[:3]
 	}
-	return allocBytes, logicalBytes, fileCount, truncated, topSubdirs
+	return allocBytes, logicalBytes, fileCount, truncated, topSubdirs, rootWalkErr
 }
 
 func indexSep(s string) int {
@@ -993,6 +1032,19 @@ func (sg *StorageGuard) loadCacheFromDisk() {
 		return
 	}
 	for k, v := range c.Services {
+		// R-04-01: 校验缓存条目 DirPath 属于当前 baseDir/services/<k>，丢弃跨 workdir 拷贝的过期条目
+		if v.DirPath != "" {
+			expected := filepath.Clean(filepath.Join(sg.baseDir, "services", k))
+			gotClean := filepath.Clean(v.DirPath)
+			resolvedExpected, errE := filepath.EvalSymlinks(expected)
+			resolvedGot, errG := filepath.EvalSymlinks(gotClean)
+			match := gotClean == expected || (errE == nil && errG == nil && resolvedGot == resolvedExpected)
+			if !match {
+				slog.Warn("ignoring stale storage cache entry from different workdir",
+					"service", k, "cached_dir", v.DirPath, "expected_dir", expected)
+				continue
+			}
+		}
 		sg.entries[k] = v
 		if t, err := time.Parse(time.RFC3339, v.LastScannedAt); err == nil {
 			sg.lastScanTime[k] = t

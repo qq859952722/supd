@@ -84,7 +84,7 @@ restart:
 
 // TestRestartOnFailure_ExitCodeZero_NoRestart 验证 on-failure 策略在退出码 0 时不重启。
 // A-02-002: 端到端测试 — 构造 `true` 命令服务（退出码 0），配置 on-failure 策略，
-// 验证进程退出后不触发重启，状态进入 down（规格 DEV-010：on-failure+exit 0 → down）。
+// 验证进程退出后不触发重启，状态进入 down（I-04-EX-1：依据规格 §2.1.1 规则 11 / §2.1.5）。
 //
 // 规格 §2.1.5：on-failure 触发条件：退出码非 0 或被信号杀死（非 SIGTERM/SIGINT）
 // 规格 §2.1.1 状态机：up/ready/starting + 正常退出（不应重启）→ EventNormalExit → down（规则11）

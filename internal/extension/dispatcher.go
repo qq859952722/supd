@@ -679,11 +679,12 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 			eventType = "extension_timeout"
 		}
 		payload := map[string]any{
-			"run_id":    result.RunID,
-			"extension": result.ExtensionName,
-			"action":    result.ActionID,
-			"state":     string(result.State),
-			"exit_code": result.ExitCode,
+			"run_id":         result.RunID,
+			"extension":      result.ExtensionName,
+			"action":         result.ActionID,
+			"state":          string(result.State),
+			"terminal_state": string(result.State), // C-05-02: 保持 14 种事件不变，通过 terminal_state 区分 killed/canceled
+			"exit_code":      result.ExitCode,
 		}
 		if !result.StartedAt.IsZero() && !result.FinishedAt.IsZero() {
 			payload["duration_ms"] = result.FinishedAt.Sub(result.StartedAt).Milliseconds()

@@ -1242,8 +1242,14 @@ type triggerMeta struct {
 }
 
 // withTriggerMetaFromRequest 从 HTTP 请求头提取触发来源与用户（A-05-1 修复：支持 CLI 传递 cli + 系统用户名）。
+// A-03-02: 校验 X-Supd-Trigger-Source 白名单，非法值回落为空（由下游取默认来源）。
 func withTriggerMetaFromRequest(r *http.Request) context.Context {
 	src := strings.TrimSpace(r.Header.Get("X-Supd-Trigger-Source"))
+	switch src {
+	case "", "api", "cli", "web", "ui", "operation":
+	default:
+		src = ""
+	}
 	usr := strings.TrimSpace(r.Header.Get("X-Supd-Trigger-User"))
 	if src == "" && usr == "" {
 		return r.Context()

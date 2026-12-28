@@ -145,3 +145,45 @@ func TestBuildServiceIsolationSpec_HostMountsOnly(t *testing.T) {
 		t.Fatalf("unexpected mounts: %+v", spec.Mounts)
 	}
 }
+
+func TestBuildServiceIsolationSpec_RelativeRwMountWithDotAndExt_A11_01(t *testing.T) {
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "dotsvc")
+	rootfsDir := filepath.Join(baseDir, "systems", "deb12", "rootfs")
+	_ = os.MkdirAll(svcDir, 0755)
+	_ = os.MkdirAll(rootfsDir, 0755)
+	// rootfs 内存在常规文件，应跳过 MkdirAll
+	_ = os.MkdirAll(filepath.Join(rootfsDir, "etc"), 0755)
+	_ = os.WriteFile(filepath.Join(rootfsDir, "etc", "app.conf"), []byte("x"), 0644)
+
+	entry := &watch.ServiceEntry{
+		Name:       "dotsvc",
+		ConfigPath: filepath.Join(svcDir, "service.yaml"),
+		Config: &config.ServiceConfig{
+			Name:    "dotsvc",
+			Command: config.CommandArgs{"/bin/true"},
+			System:  "deb12",
+			Mounts: []string{
+				"./data.v2:/var/lib/data.v2:rw",
+				"./.config:/var/lib/dotcfg:rw",
+				"./app.conf:/etc/app.conf:rw",
+			},
+		},
+	}
+	sysEntry := &watch.SystemEntry{Name: "deb12", RootFSPath: rootfsDir, Config: &config.SystemConfig{Name: "deb12"}}
+	if _, _, err := BuildServiceIsolationSpec(ServiceLaunchOptions{
+		BaseDir:      baseDir,
+		ServiceEntry: entry,
+		Systems:      map[string]*watch.SystemEntry{"deb12": sysEntry},
+	}); err != nil {
+		t.Fatalf("BuildServiceIsolationSpec failed: %v", err)
+	}
+	for _, rel := range []string{"data.v2", ".config"} {
+		if fi, err := os.Stat(filepath.Join(svcDir, rel)); err != nil || !fi.IsDir() {
+			t.Fatalf("expected %q auto-created as dir, got err=%v", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(svcDir, "app.conf")); !os.IsNotExist(err) {
+		t.Fatalf("expected app.conf skipped when target is regular file, got err=%v", err)
+	}
+}

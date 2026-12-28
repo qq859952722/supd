@@ -128,6 +128,7 @@ func (p *CoreExtensionProvider) extEntryToInfo(name string, extEntry *watch.Exte
 		runs := p.TaskMgr.ListRuns(extension.RunFilter{
 			ExtensionName: name,
 			ServiceName:   serviceName,
+			GlobalOnly:    serviceName == "",
 		})
 		info.RunCount = len(runs)
 		var lastRun *extension.RunResult
@@ -579,7 +580,10 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 		// 之前直接调用 p.Executor.Execute 绕过了 ConcurrencyManager，导致并发策略和 env 合并失效
 		var result *extension.RunResult
 		var err error
-		if p.Dispatcher != nil {
+		if dryRun {
+			// A-03-03: dry_run 绕过生产 ConcurrencyManager，避免 replace 策略误杀正在运行的生产任务。
+			result, err = p.Executor.Execute(bgCtx, info.Meta, tc, nil, config.ExtensionHardLimitSeconds, onProgress)
+		} else if p.Dispatcher != nil {
 			result, err = p.Dispatcher.ExecuteOnDemand(bgCtx, info.Meta, tc, resolvedActionID, onProgress)
 		} else {
 			// 兼容路径：Dispatcher 未注入时回退到直接执行（不应用并发策略）

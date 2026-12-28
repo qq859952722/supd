@@ -171,12 +171,18 @@ func TestTaskHistory_LazyCleanup_WithinRetention(t *testing.T) {
 func TestTaskHistory_LazyCleanup_AtDay7Boundary(t *testing.T) {
 	h := NewTaskHistory(7)
 
-	// 第7天边界：7天前减1秒（仍在保留期内）
-	day7Boundary := time.Now().AddDate(0, 0, -7).Add(time.Second)
+	// 第7天边界（L-02-01 双边界）：7天前+1s（未到期，保留）与 7天前-1s（已到期，清理）
+	day7Retain := time.Now().AddDate(0, 0, -7).Add(time.Second)
+	day7Evict := time.Now().AddDate(0, 0, -7).Add(-time.Second)
 	h.Add(&RunResult{
 		RunID:     "day7-run",
 		State:     TaskSuccess,
-		StartedAt: day7Boundary,
+		StartedAt: day7Retain,
+	})
+	h.Add(&RunResult{
+		RunID:     "day7-expired-run",
+		State:     TaskSuccess,
+		StartedAt: day7Evict,
 	})
 
 	// 添加新记录触发惰性清理
@@ -186,9 +192,13 @@ func TestTaskHistory_LazyCleanup_AtDay7Boundary(t *testing.T) {
 		StartedAt: time.Now(),
 	})
 
-	// 第7天边界的记录不应被清理（Before 是严格小于）
+	// 第7天边界内记录不应被清理（Before 是严格小于）
 	if h.Get("day7-run") == nil {
-		t.Error("task at day 7 boundary should be retained (Before is strict)")
+		t.Error("task at day 7 boundary (+1s) should be retained (Before is strict)")
+	}
+	// 超过7天边界记录必须被清理
+	if h.Get("day7-expired-run") != nil {
+		t.Error("task past day 7 boundary (-1s) should be evicted")
 	}
 }
 
@@ -321,6 +331,43 @@ func TestTaskHistory_MaxLogSize(t *testing.T) {
 // 与 Get/List（API 查询同时读取）并发时是否安全。
 // DEV-003 偏差：TaskHistory 使用 sync.RWMutex 是可接受的（已在 Get/List 返回拷贝避免竞态）。
 // 本测试若用 -race 重跑应零竞态警告；若移除 Get/List 的拷贝逻辑则会触发 DATA RACE。
+func TestTaskHistory_Add_IsolatesCallerPointer(t *testing.T) {
+	h := NewTaskHistory(7)
+	prelim := &RunResult{
+		RunID:     "race-run-1",
+		State:     TaskRunning,
+		Progress:  0,
+		ResultMsg: "init",
+		StartedAt: time.Now(),
+	}
+	h.Add(prelim)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			h.UpdateProgress(prelim.RunID, i, "step")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = prelim.Progress
+			_ = prelim.ResultMsg
+		}
+	}()
+	wg.Wait()
+
+	if prelim.Progress != 0 || prelim.ResultMsg != "init" {
+		t.Fatalf("caller pointer mutated: progress=%d msg=%q", prelim.Progress, prelim.ResultMsg)
+	}
+	got := h.Get(prelim.RunID)
+	if got == nil || got.Progress != 199 || got.ResultMsg != "step" {
+		t.Fatalf("stored result unexpected: %+v", got)
+	}
+}
+
 func TestTaskHistory_UpdateProgress_Concurrent(t *testing.T) {
 	h := NewTaskHistory(7)
 

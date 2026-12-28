@@ -122,8 +122,8 @@ func validateLogAndTimeoutSettings(s *Settings) error {
 	if s.ExtensionHardLimitSeconds <= s.ExtensionDefaultTimeoutSeconds {
 		return fmt.Errorf("settings.extension_hard_limit_seconds (%d) must be greater than extension_default_timeout_seconds (%d)", s.ExtensionHardLimitSeconds, s.ExtensionDefaultTimeoutSeconds)
 	}
-	if s.ExtensionHardLimitSeconds > 1800 {
-		return fmt.Errorf("settings.extension_hard_limit_seconds (%d) must not exceed spec hard limit 1800", s.ExtensionHardLimitSeconds)
+	if s.ExtensionHardLimitSeconds > ExtensionHardLimitSeconds {
+		return fmt.Errorf("settings.extension_hard_limit_seconds (%d) must not exceed spec hard limit %d", s.ExtensionHardLimitSeconds, ExtensionHardLimitSeconds)
 	}
 	if s.RunHistoryRetentionSeconds <= 0 {
 		return fmt.Errorf("settings.run_history_retention_seconds: must be positive, got %d", s.RunHistoryRetentionSeconds)
@@ -131,8 +131,9 @@ func validateLogAndTimeoutSettings(s *Settings) error {
 	if s.FileHistoryVersions <= 0 {
 		return fmt.Errorf("settings.file_history_versions: must be positive, got %d", s.FileHistoryVersions)
 	}
-	if s.MaxUploadSizeMB <= 0 {
-		return fmt.Errorf("settings.max_upload_size_mb: must be positive, got %d", s.MaxUploadSizeMB)
+	// O-05-01: 限制上传上限 <= 1024MB，防止误配超大值引发内存放大
+	if s.MaxUploadSizeMB <= 0 || s.MaxUploadSizeMB > 1024 {
+		return fmt.Errorf("settings.max_upload_size_mb: must be between 1 and 1024, got %d", s.MaxUploadSizeMB)
 	}
 	return nil
 }

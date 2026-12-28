@@ -761,10 +761,12 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 		// 支持任意字段顺序（即使 file 排在 name/description 之前）：流式落盘临时文件后统一校验导入
 		name = strings.TrimSpace(r.URL.Query().Get("name"))
 		description = strings.TrimSpace(r.URL.Query().Get("description"))
+		// D-06-01: 使用切片追踪全部已创建临时文件并在 defer 全量清理；重复 file 分部直接 400 拒绝。
 		var tmpPath string
+		var tmpPaths []string
 		defer func() {
-			if tmpPath != "" {
-				_ = os.Remove(tmpPath)
+			for _, tp := range tmpPaths {
+				_ = os.Remove(tp)
 			}
 		}()
 
@@ -794,6 +796,11 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 				description = strings.TrimSpace(string(b))
 				_ = part.Close()
 			case "file":
+				if tmpPath != "" {
+					_ = part.Close()
+					respondError(w, errors.ErrInvalidRequest, "multiple file parts are not allowed")
+					return
+				}
 				filename = part.FileName()
 				tmpFile, cerr := os.CreateTemp("", "supd-rootfs-*"+detectArchiveExt(filename))
 				if cerr != nil {
@@ -802,6 +809,7 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 					return
 				}
 				tmpPath = tmpFile.Name()
+				tmpPaths = append(tmpPaths, tmpPath)
 				_, copyErr := io.Copy(tmpFile, part)
 				_ = part.Close()
 				closeErr := tmpFile.Close()

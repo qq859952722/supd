@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -145,6 +146,10 @@ func (s *Store) StoreError() *StoreError {
 
 // recordFailure 由 writer goroutine 调用：写命令失败，连续计数 +1。
 func (s *Store) recordFailure(err error) {
+	// A-10-02: 预期业务错误 errRunNotFound 不应计入 store_unavailable 连续失败
+	if errors.Is(err, errRunNotFound) {
+		return
+	}
 	s.failMu.Lock()
 	defer s.failMu.Unlock()
 	s.failures++

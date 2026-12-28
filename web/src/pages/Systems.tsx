@@ -7,6 +7,7 @@ import { useAuthStore } from '@/stores/auth'
 import { toast } from '@/components/ui/Toast'
 import { Card, CardContent } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/Dialog'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { MountListEditor } from '@/components/common/MountListEditor'
@@ -97,6 +98,8 @@ export default function SystemsPage() {
 
   // 编辑抽屉状态
   const [editingSystem, setEditingSystem] = useState<VirtualSystemItem | null>(null)
+  // E-09-01: 删除确认弹窗状态（替代原生 window.confirm）
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
 
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['virtual-systems'],
@@ -442,11 +445,7 @@ export default function SystemsPage() {
                           ? `仍有 ${boundServices.length} 个服务引用此虚拟系统，请先解除绑定`
                           : '删除虚拟系统'
                       }
-                      onClick={() => {
-                        if (window.confirm(`确认删除虚拟系统 "${sys.name}" 及其 rootfs 目录？此操作不可恢复。`)) {
-                          deleteMutation.mutate(sys.name)
-                        }
-                      }}
+                      onClick={() => setDeleteTarget(sys.name)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
@@ -457,6 +456,36 @@ export default function SystemsPage() {
           })}
         </div>
       )}
+
+      {/* 删除确认弹窗（E-09-01） */}
+      <Dialog open={deleteTarget !== null} onOpenChange={(open) => { if (!open) setDeleteTarget(null) }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>删除虚拟系统</DialogTitle>
+            <DialogDescription>
+              确认删除虚拟系统 &ldquo;{deleteTarget}&rdquo; 及其 rootfs 目录？此操作不可恢复。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="default" size="sm" onClick={() => setDeleteTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deleteMutation.isPending}
+              onClick={() => {
+                if (deleteTarget) {
+                  deleteMutation.mutate(deleteTarget)
+                  setDeleteTarget(null)
+                }
+              }}
+            >
+              确认删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 创建虚拟系统弹窗（上传压缩包 / 复制已有系统） */}
       {createOpen && (

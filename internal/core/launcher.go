@@ -172,11 +172,11 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 		if err != nil {
 			return nil, nil, fmt.Errorf("service %s mounts: %w", name, err)
 		}
-		// 对相对服务目录的可写目录源路径（如 ./config、./data），若尚未创建则自动创建目录，避免首次启动 ENOENT；
-		// X-3 / A-11-001 修复：若源或目标含文件扩展名，或 rootfs 内目标已为常规文件，不盲目 MkdirAll
+		// 对相对服务目录的可写目录源路径（如 ./config、./data.v2、./.config），若尚未创建则自动创建目录，避免首次启动 ENOENT；
+		// A-11-01: 移除 filepath.Ext 猜测，仅在 rootfs 内目标已为常规文件时跳过 MkdirAll。
 		for i, raw := range svcConfig.Mounts {
 			if parsed, perr := config.ParseMountSpec(raw); perr == nil && !filepath.IsAbs(parsed.Source) && !svcMounts[i].ReadOnly {
-				if _, serr := os.Stat(svcMounts[i].Source); os.IsNotExist(serr) && filepath.Ext(parsed.Source) == "" && filepath.Ext(parsed.Target) == "" {
+				if _, serr := os.Stat(svcMounts[i].Source); os.IsNotExist(serr) {
 					skipMkdir := false
 					if sysEntry != nil && sysEntry.RootFSPath != "" {
 						targetInRoot := filepath.Join(sysEntry.RootFSPath, strings.TrimPrefix(parsed.Target, "/"))

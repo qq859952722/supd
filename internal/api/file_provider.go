@@ -69,8 +69,16 @@ func (p *OsFileProvider) buildTree(dir string) ([]FileTreeNode, error) {
 	nodes := make([]FileTreeNode, 0, len(entries))
 	for _, entry := range entries {
 		entryPath := filepath.Join(dir, entry.Name())
-		if p.PathValidator != nil && p.PathValidator.tierOf(entryPath) == tierForbidden {
-			continue
+		if p.PathValidator != nil {
+			if p.PathValidator.tierOf(entryPath) == tierForbidden {
+				continue
+			}
+			// D-07-01: 对 symlink 条目校验解析后的目标路径，落在禁止区的条目不展示
+			if entry.Type()&os.ModeSymlink != 0 {
+				if resolved, err := filepath.EvalSymlinks(entryPath); err == nil && p.PathValidator.tierOf(resolved) == tierForbidden {
+					continue
+				}
+			}
 		}
 		node := FileTreeNode{
 			Name:  entry.Name(),

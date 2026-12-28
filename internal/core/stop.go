@@ -87,14 +87,14 @@ func StopServiceWithPreStopCtx(ctx context.Context, process *Process, config Sto
 			if err := process.KillProcessGroup(); err != nil {
 				slog.Warn("KillProcessGroup failed on pre_stop total timeout", "error", err)
 			}
-			// A-07-2 修复：SIGKILL 后使用有界等待（5s），避免 D 状态进程配合 Background ctx 无限阻塞。
-			killWaitTimer := time.NewTimer(5 * time.Second)
+			// A-07-1: 总超时触发 SIGKILL 后仅做极短有界收尾（500ms），不突破 stop.timeout_seconds。
+			killWaitTimer := time.NewTimer(500 * time.Millisecond)
 			defer killWaitTimer.Stop()
 			select {
 			case r := <-waitCh:
 				return r, nil
 			case <-killWaitTimer.C:
-				return StopResult{}, fmt.Errorf("stop service: process did not exit within 5s after SIGKILL")
+				return StopResult{}, fmt.Errorf("stop service: process did not exit within 500ms after SIGKILL on total timeout")
 			case <-ctx.Done():
 				return StopResult{}, ctx.Err()
 			}
@@ -142,14 +142,14 @@ func StopServiceWithPreStopCtx(ctx context.Context, process *Process, config Sto
 		if err := process.KillProcessGroup(); err != nil {
 			slog.Debug("KillProcessGroup failed on total timeout", "error", err)
 		}
-		// A-07-2 修复：SIGKILL 后使用有界等待（5s），避免 D 状态进程配合 Background ctx 无限阻塞。
-		killWaitTimer := time.NewTimer(5 * time.Second)
+		// A-07-1: 总超时触发 SIGKILL 后仅做极短有界收尾（500ms），不突破 stop.timeout_seconds。
+		killWaitTimer := time.NewTimer(500 * time.Millisecond)
 		defer killWaitTimer.Stop()
 		select {
 		case r := <-waitCh:
 			return r, nil
 		case <-killWaitTimer.C:
-			return StopResult{}, fmt.Errorf("stop service: process did not exit within 5s after SIGKILL")
+			return StopResult{}, fmt.Errorf("stop service: process did not exit within 500ms after SIGKILL on total timeout")
 		case <-ctx.Done():
 			return StopResult{}, ctx.Err()
 		}

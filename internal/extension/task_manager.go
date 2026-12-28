@@ -7,6 +7,8 @@ import "time"
 type RunFilter struct {
 	// ExtensionName 按扩展名过滤
 	ExtensionName string
+	// A-05-02: 为 true 时仅匹配全局扩展（ServiceName == ""），区分「通配」与「仅全局」。
+	GlobalOnly bool
 	// ServiceName 按服务名过滤
 	ServiceName string
 	// State 按任务状态过滤

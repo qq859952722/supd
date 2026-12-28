@@ -41,13 +41,72 @@ function relOf(full: string): string {
   return full.slice(SRC_ROOT.length + 1).replace(/\\/g, '/')
 }
 
-/** catch 块内「直接 return 中性默认值」的出现点（按文件计数，含单行与前导日志语句）。 */
+/**
+ * catch 块内「return 中性默认值且未 rethrow」的出现点（E-EX-01 升级版）：
+ * 基于大括号深度配对扫描完整 catch 块，检出单行与多语句块内任意 return 降级路径。
+ */
 function catchReturnDefaults(content: string): string[] {
   const found: string[] = []
-  // 匹配单行 catch { return ... } 或多行（允许中间含注释/console 语句，但不含条件判断 if）
-  const re = /catch\s*(?:\([^)]*\))?\s*\{\s*(?:(?:\/\/[^\n]*|console\.[a-z]+\([^)]*\);?)\s*)*return\s+([^\n}]+)/g
+  const re = /\bcatch\s*(?:\([^)]*\))?\s*\{/g
   for (const m of content.matchAll(re)) {
-    found.push(m[1].trim().slice(0, 60))
+    const openIdx = (m.index ?? 0) + m[0].length - 1
+    let depth = 0
+    let endIdx = -1
+    let inStr: string | null = null
+    let inLineComment = false
+    let inBlockComment = false
+    for (let i = openIdx; i < content.length; i++) {
+      const ch = content[i]
+      const next = content[i + 1]
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false
+        continue
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false
+          i++
+        }
+        continue
+      }
+      if (inStr) {
+        if (ch === '\\') {
+          i++
+          continue
+        }
+        if (ch === inStr) inStr = null
+        continue
+      }
+      if (ch === '/' && next === '/') {
+        inLineComment = true
+        i++
+        continue
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true
+        i++
+        continue
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        inStr = ch
+        continue
+      }
+      if (ch === '{') depth++
+      else if (ch === '}') {
+        depth--
+        if (depth === 0) {
+          endIdx = i
+          break
+        }
+      }
+    }
+    if (endIdx <= openIdx) continue
+    const body = content.slice(openIdx + 1, endIdx)
+    if (/\bthrow\b/.test(body)) continue
+    const retMatch = body.match(/\breturn[ \t]+([^\n;]+)/)
+    if (retMatch) {
+      found.push(retMatch[1].trim().slice(0, 60))
+    }
   }
   return found
 }

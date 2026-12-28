@@ -112,7 +112,7 @@
 
   --color-text-primary: #0f172a;
   --color-text-secondary: #475569;
-  --color-text-tertiary: #64748b; /* E-06-01 修复：提升浅色模式对比度至 WCAG AA (>= 4.5:1) */
+  --color-text-tertiary: #526071; /* E-06-01 修复：提升浅色模式对比度至 WCAG AA (>= 4.5:1 on surface-tertiary) */
   --color-text-inverse: #f8fafc;
   --color-text-error: #b91c1c;
   --color-text-success: #166534;

@@ -431,7 +431,9 @@ func bindMountSingle(src, dst string, readOnly bool) error {
 		return fmt.Errorf("bind mount %q -> %q: %w", src, dst, err)
 	}
 	if readOnly {
-		if err := remountReadOnly(dst); err != nil {
+		// H-06-01: Linux mount(2) 对 MS_REMOUNT 忽略 MS_REC，必须递归 remount 子挂载点，
+		// 否则嵌套在源目录下的 submount 仍保持可写。
+		if err := remountReadOnlyRecursive(dst); err != nil {
 			return fmt.Errorf("remount %q read-only: %w", dst, err)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -351,9 +352,16 @@ func applyReload(
 		}
 		if len(reloadResult.Errors) > 0 {
 			for _, re := range reloadResult.Errors {
+				msg := re.Error()
+				errPath := ""
+				if strings.HasPrefix(msg, "config.yaml") {
+					errPath = "config.yaml"
+				} else if idx := strings.Index(msg, ":"); idx > 0 {
+					errPath = strings.TrimSpace(msg[:idx])
+				}
 				errDetails = append(errDetails, map[string]string{
-					"path":    "config.yaml",
-					"message": re.Error(),
+					"path":    errPath,
+					"message": msg,
 				})
 			}
 		}

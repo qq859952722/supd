@@ -230,6 +230,15 @@ func copyImportDir(src, dst string) error {
 		if info.IsDir() {
 			return os.MkdirAll(target, info.Mode().Perm())
 		}
+		// D-06-04: 保留 local data/ 时正确复制 symlink，避免误报 500 unsupported data entry
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, lerr := os.Readlink(path)
+			if lerr != nil {
+				return lerr
+			}
+			_ = os.Remove(target)
+			return os.Symlink(linkTarget, target)
+		}
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("unsupported data entry: %s", rel)
 		}
@@ -694,7 +703,8 @@ func (s *Server) handleImportConfirm(w http.ResponseWriter, r *http.Request) {
 	if s.stateProvider != nil {
 		if info, exists := s.stateProvider.GetServiceState(name); exists {
 			status := string(info.State)
-			if status != "down" && status != "failed" {
+			// C-02-02: 允许对 pending / down / failed 状态的服务执行导入覆盖
+			if status != "down" && status != "failed" && status != "pending" {
 				respondError(w, errors.ErrServiceRunning, fmt.Sprintf("service %s is running (status: %s), stop it first", name, status))
 				return
 			}

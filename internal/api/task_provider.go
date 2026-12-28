@@ -84,8 +84,11 @@ func (p *CoreTaskProvider) GetRunLogs(runID string, sincePos int64) ([]string, i
 		}
 	}
 
+	// G-02-01: 单次读取上限 1MB，防止整文件瞬时内存放大，调用方通过 pos 续读
+	const maxRunLogChunkBytes = 1024 * 1024
+	limited := io.LimitReader(f, maxRunLogChunkBytes)
 	lines := []string{}
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(limited)
 	// G-04-001 修复：提升扩展日志行缓冲至 1MB，避免超长行报 ErrTooLong
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {

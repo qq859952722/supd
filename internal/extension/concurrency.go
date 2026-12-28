@@ -806,14 +806,16 @@ func (m *ConcurrencyManager) HasRunningExtensionForService(serviceName string) b
 
 // RemoveExtension 移除指定服务下指定扩展的所有 tracker（热重载删除扩展时调用）
 // B-05-002: 清理 trackers map 中指定扩展的条目，避免内存泄漏
-// serviceName 为服务级扩展的服务名；全局扩展传空字符串 ""
-// 注意：运行中任务不取消（让它们自然完成），仅停止 debounce timer 和清理 pending
+// B-05-01: 若 tracker 仍有运行中任务，则仅停止 debounce 并保留在 map 中，
+// 确保 Cancel / WaitForAllRunning 仍能追踪在途任务，直至其退出后再清理。
 func (m *ConcurrencyManager) RemoveExtension(serviceName, extName string) {
 	m.mu.Lock()
 	for key, tracker := range m.trackers {
 		if key.ServiceName == serviceName && key.ExtensionName == extName {
 			tracker.Stop()
-			delete(m.trackers, key)
+			if !tracker.HasRunning() {
+				delete(m.trackers, key)
+			}
 		}
 	}
 	m.mu.Unlock()

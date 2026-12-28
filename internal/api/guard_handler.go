@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/guard"
@@ -174,7 +175,10 @@ func (s *Server) handleRefreshStorage(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid service name: %s", svc))
 		return
 	}
-	entries, err := s.storageGuard.RefreshServiceCtx(r.Context(), svc)
+	// A-15-02: 对手动刷新附加有界上下文超时，避免慢停服或大目录长阻塞 HTTP 线程。
+	refreshCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	entries, err := s.storageGuard.RefreshServiceCtx(refreshCtx, svc)
 	if err != nil {
 		if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
 			respondError(w, errors.ErrServiceBusy, err.Error())

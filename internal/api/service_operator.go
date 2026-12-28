@@ -321,10 +321,28 @@ func (o *CoreServiceOperator) snapshotConfigAndDiscovery() (*config.Config, *wat
 	return o.Config, o.Discovery
 }
 
-// StartService 启动服务。先获取按服务名粒度的生命周期锁，
-// 与关机路径、自动重启路径互斥，避免并发 start/stop/restart 导致状态机错乱。
+// StartService 启动服务。先非阻塞检查当前状态与 TryLock 生命周期锁，
+// 与关机路径、自动重启路径互斥，避免并发 start 在 stopping 期间长时间阻塞后误启动（C-02-01）。
 func (o *CoreServiceOperator) StartService(name string) error {
-	unlock := o.LifecycleLocks.Lock(name)
+	o.smMu().RLock()
+	sm := o.StateMachines[name]
+	o.smMu().RUnlock()
+	if sm != nil {
+		if st := sm.Current(); st == core.StateUp || st == core.StateReady || st == core.StateStarting {
+			return fmt.Errorf("service %s: %w (state: %s)", name, core.ErrServiceAlreadyRunning, st)
+		} else if st == core.StateStopping {
+			return errors.NewServiceError(errors.ErrServiceBusy, fmt.Sprintf("service %s is stopping, please wait", name))
+		}
+	}
+	unlock, ok := o.LifecycleLocks.TryLock(name)
+	if !ok {
+		if sm != nil {
+			if st := sm.Current(); st == core.StateUp || st == core.StateReady || st == core.StateStarting {
+				return fmt.Errorf("service %s: %w (state: %s)", name, core.ErrServiceAlreadyRunning, st)
+			}
+		}
+		return errors.NewServiceError(errors.ErrServiceBusy, fmt.Sprintf("service %s is busy, please wait", name))
+	}
 	defer unlock()
 	return o.startServiceLocked(name)
 }
@@ -604,17 +622,21 @@ func (o *CoreServiceOperator) runReadinessCheck(ctx context.Context, name string
 
 	for {
 		if err := checker.Check(checkCtx); err == nil {
-			// REQ-F-004: up→ready，readiness 检查通过
-			if _, ok := sm.Transition(core.EventReadinessPassed); ok {
-				engine.RecordStart()
-				if o.DependencyCoordinator != nil {
-					o.DependencyCoordinator.OnServiceDependable(ctx, name)
-				}
-				// REQ-D-004: service_lifecycle:post_ready
-				if o.ServiceLifecycleTrigger != nil {
-					o.ServiceLifecycleTrigger.OnPostReady(context.Background(), name, proc.PID())
-				}
-			}
+			// A-01-1: 统一委托 core.CompleteReadiness 门控状态转移与副作用。
+			core.CompleteReadiness(
+				sm,
+				engine,
+				func() {
+					if o.DependencyCoordinator != nil {
+						o.DependencyCoordinator.OnServiceDependable(ctx, name)
+					}
+				},
+				func() {
+					if o.ServiceLifecycleTrigger != nil {
+						o.ServiceLifecycleTrigger.OnPostReady(context.Background(), name, proc.PID())
+					}
+				},
+			)
 			return
 		}
 		select {

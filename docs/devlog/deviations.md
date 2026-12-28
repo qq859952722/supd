@@ -40,4 +40,6 @@
 | **DEV-033** | `F-07-02`（🟡 维护期暂缓）：`settings_provider.go` 写回 `config.yaml` 维持 `yaml.Marshal(cfg)`，暂不引入 AST 局部写回以防破坏字段校验与热重载一致性 | v0.3.5 六轮验收收口（2026-12-23） | 已确认 |
 | **DEV-034** | `M-04-001`（🟡 维护期暂缓）：`internal/cli/run.go` `runRun` 等高圈复杂度函数无功能缺陷，维护期遵循 `AGENTS.md §4.3` 禁止趁机重构，待有真实业务改动触及时再局部拆分 | v0.3.5 六轮验收收口（2026-12-23） | 已确认 |
 | **DEV-035** | `R-03-003`（🟡 部分豁免）：`build-push.yml`/`ci.yml` 并发组、权限与 Actions 版本均已统一；`scripts/build-wolfi-rootfs.sh` 为按需手动构建滚动发行版 Wolfi RootFS 的辅助脚本，默认保留 `cgr.dev/chainguard/wolfi-base:latest` 并提供 `WOLFI_BASE_IMAGE` 环境变量支持按需固定 digest，避免硬编码过期 digest 导致 `apk` 签名失效 | v0.3.5 六轮验收收口（2026-12-23） | 已确认 |
-| **DEV-036** | `J-03-02`（🟡 维护期暂缓）：不引入全局统一轮询调度器、不强改各查询默认 `staleTime`；已通过 `web/src/lib/query-keys.ts` 渐进收口核心 queryKey 与 `services-list` 10s 轮询间隔 | v0.3.7 审计裁决 §9 #5（2026-12-25） | 已确认 |
+| **DEV-036** | `J-03-02`（🟡 维护期暂缓）：不引入全局统一轮询调度器、不强改各查询默认 `staleTime`；已通过 `web/src/lib/query-keys.ts` 渐进收口核心 queryKey 与 `services-list` 10s 轮询间隔（关联 `G-03-01`） | v0.3.7 审计裁决 §9 #5 / 2026-12-28 复审 | 已确认 |
+| **DEV-037** | `C-04-1`（🟡 复审降级）：PID 文件写失败维持 Warn 降级，不杀死已启动业务进程（规格未要求 fail-closed） | v0.3.8 修复方案 §1.3 #3（2026-12-28） | 已确认 |
+| **DEV-038** | `K-04-1`（🔵 暂缓）：`::1/128` 默认值及 `K-06-01`（扩围 `DEV-028`）、`M-04-01`（扩围 `DEV-034`）、`I-02-01`（并入 `DEV-027`）按台账口径维持 | v0.3.8 修复方案 §1.1 & §四（2026-12-28） | 已确认 |

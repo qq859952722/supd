@@ -345,13 +345,20 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 			spec.TmpfsSizeMB = sysCfg.EffectiveTmpfsSizeMB()
 		}
 
-		// 延迟降权：优先使用扩展自身身份，服务级扩展为空时继承服务身份
-		credSpec := meta.ToCredentialSpec()
-		if credSpec.IsEmpty() && isServiceLevel {
-			credSpec = tc.ServiceSpec
+		// A-13-1: 隔离扩展路径统一走 ResolveRunAs，确保非 root 下按规则记录警告并回退当前用户。
+		uid, gid, groups, warn, rerr := ResolveRunAs(meta.ToCredentialSpec(), tc.ServiceSpec, isServiceLevel)
+		if rerr != nil {
+			return nil, fmt.Errorf("extension %s: resolve run_as: %w", meta.Name, rerr)
 		}
-		if !credSpec.IsEmpty() {
-			cs := identity.CredentialSpec(credSpec)
+		if warn != "" {
+			slog.Warn(warn, "extension", meta.Name, "run_id", runID)
+		}
+		if uid != uint32(os.Getuid()) || gid != uint32(os.Getgid()) || len(groups) > 0 {
+			gids := make([]int, len(groups))
+			for i, g := range groups {
+				gids[i] = int(g)
+			}
+			cs := identity.CredentialSpec{UID: int(uid), GID: int(gid), Groups: gids}
 			spec.CredentialSpec = &cs
 		}
 		isolation = spec
@@ -646,6 +653,15 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 			"run_as_uid", meta.RunAsUID,
 			"service", tc.ServiceName,
 			"error", err)
+		return result, err
+	}
+
+	// A-03-01: fork 前检查 ctx 是否已取消，避免已取消任务仍拉起子进程
+	if err := ctx.Err(); err != nil {
+		result.State = TaskCanceled
+		result.ExitCode = -1
+		result.ResultMsg = "canceled before start"
+		result.FinishedAt = time.Now()
 		return result, err
 	}
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/supdorg/supd/internal/safego"
 	"github.com/supdorg/supd/internal/store"
 )
 
@@ -227,7 +228,10 @@ func (r *OperationRunner) StartExecution(ctx context.Context, opID string, param
 		r.finishNoResponders(data, outcome)
 		return outcome, nil
 	}
-	go r.runTwoPhase(r.appContext(), data)
+	// A-09-01: 使用 safego 托管异步两阶段执行，防止 panic 崩溃进程
+	safego.Go("operation.runTwoPhase", func() {
+		r.runTwoPhase(r.appContext(), data)
+	})
 	return outcome, nil
 }
 

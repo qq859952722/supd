@@ -182,7 +182,8 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 			taskMgr.RecordRun(result)
 		}
 
-		// REQ-D-004: retry_on_failure — 失败后由 CronTrigger.HandleResult 调度重试
+		// REQ-D-004: retry_on_failure — A-05-01/A-05-03: 无论成功或失败均回调 HandleResultForSchedule，
+		// 确保成功时归零重试计数，且同 action 不同 schedule 拥有独立重试预算。
 		if result != nil && result.State != TaskSuccess {
 			slog.Warn("cron trigger: extension failed",
 				"extension", extName,
@@ -190,10 +191,9 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 				"state", result.State,
 				"run_id", result.RunID,
 			)
-			// 有重试配置且 cronTrigger 已注入时，触发重试调度
-			if retryCfg != nil && cronTrigger != nil {
-				cronTrigger.HandleResult(ctx, result, retryCfg, discovery)
-			}
+		}
+		if result != nil && retryCfg != nil && cronTrigger != nil {
+			cronTrigger.HandleResultForSchedule(ctx, schedule, result, retryCfg, discovery)
 		}
 		})
 	}

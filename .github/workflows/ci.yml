@@ -29,6 +29,7 @@ jobs:
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
+          pnpm audit --registry=https://registry.npmjs.org --audit-level=high
           npx tsc --noEmit --strict
           pnpm test
           pnpm build

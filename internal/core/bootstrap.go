@@ -714,13 +714,17 @@ func (b *Bootstrap) checkReadiness(
 
 	for {
 		if err := checker.Check(checkCtx); err == nil {
-			// REQ-F-004: 规则3 up→ready，readiness检查通过
-			sm.Transition(EventReadinessPassed)
-			engine.RecordStart()
-			b.notifyDependable(name)
-			if b.cfg.OnServicePostReady != nil {
-				b.cfg.OnServicePostReady(ctx, name, proc.PID())
-			}
+			// A-01-1: 通过唯一门控 CompleteReadiness 保证转移成功后再发副作用。
+			CompleteReadiness(
+				sm,
+				engine,
+				func() { b.notifyDependable(name) },
+				func() {
+					if b.cfg.OnServicePostReady != nil {
+						b.cfg.OnServicePostReady(ctx, name, proc.PID())
+					}
+				},
+			)
 			return nil
 		}
 		select {
@@ -795,8 +799,10 @@ func (b *Bootstrap) Cleanup() {
 
 	// 2. 杀死所有已注册进程组，使 supervisor 的 proc.Wait() 返回并走退出路径。
 	//    ctx 已取消 → doBackoff 返回 false → goroutine 不重启、直接退出。
+	//    B-01-EX-1: 按服务持 LifecycleLocks 等待在途 restartProcessLocked 退出后再杀进程与注销，防漏杀残留。
 	if result.ProcessMgr != nil {
 		for _, name := range result.ProcessMgr.List() {
+			unlock := b.cfg.LifecycleLocks.Lock(name)
 			proc, _ := result.ProcessMgr.Get(name)
 			if err := result.ProcessMgr.KillProcessGroup(name); err != nil {
 				slog.Warn("cleanup: kill process group failed", "service", name, "error", err)
@@ -806,6 +812,7 @@ func (b *Bootstrap) Cleanup() {
 			}
 			// Unregister 同时删除 PID 文件，避免下次启动 ReapOrphans 误杀已退出的服务。
 			result.ProcessMgr.Unregister(name)
+			unlock()
 		}
 	}
 

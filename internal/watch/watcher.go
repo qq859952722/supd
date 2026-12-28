@@ -141,6 +141,10 @@ func (w *Watcher) disable(reason string) {
 	// 当 debouncer 的 events 通道（容量 64）填满后 goroutine 永久阻塞 → 泄漏。
 	close(w.disableCh)
 	w.debouncer.Stop()
+	// WP4-EX-2: 关闭 fsnotify 实例释放 inotify FD
+	if w.fswatcher != nil {
+		_ = w.fswatcher.Close()
+	}
 }
 
 // forwardEvents 事件转发 goroutine

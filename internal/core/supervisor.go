@@ -44,6 +44,25 @@ func (l *LifecycleLocks) Lock(name string) func() {
 	return lock.Unlock
 }
 
+// TryLock 尝试非阻塞获取指定服务的生命周期锁。
+// C-02-01: 供 StartService 入口快速探测并发操作，避免阻塞等待 stop 完成。
+func (l *LifecycleLocks) TryLock(name string) (func(), bool) {
+	if l == nil {
+		return func() {}, true
+	}
+	l.mu.Lock()
+	lock := l.locks[name]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		l.locks[name] = lock
+	}
+	l.mu.Unlock()
+	if !lock.TryLock() {
+		return nil, false
+	}
+	return lock.Unlock, true
+}
+
 type SupervisorCallbacks struct {
 	// AcquireLifecycleLock 在自动重启 fork 前获取与 API/关机路径共享的服务锁。
 	AcquireLifecycleLock func(name string) func()
@@ -72,7 +91,8 @@ type SupervisorCallbacks struct {
 	// GetLaunchContext 可选动态快照读取器（优先于静态 EnvFiles/RuntimeRegistry/Systems，确保热重载后崩溃自启读取最新配置）。
 	GetLaunchContext func() (envFiles []string, reg *config.RuntimeRegistry, systems map[string]*watch.SystemEntry)
 
-	// GetServiceEntry 可选动态读取最新服务配置（确保热重载后的 service.yaml 在崩溃自动重启时生效）。
+	// GetServiceEntry 保留用于兼容回调签名；崩溃自动重启遵循 §2.4.3 HD-2，
+	// 复用启动时捕获的不可变 svcEntry 快照，不提前应用未确认重启的 pending 配置（A-06-1 / I-04-01）。
 	GetServiceEntry func(name string) *watch.ServiceEntry
 
 	// BuildEnv 构建服务进程环境变量列表（闭包捕获 baseDir + envFiles）
@@ -246,12 +266,8 @@ func RunSupervisor(
 	}
 
 	// 7. 启动新进程+重建日志器，与 API/关机路径共享同服务生命周期锁（defer unlock 防 panic 死锁）。
-	// 每次崩溃重启前刷新最新 svcEntry，确保热重载后的 service.yaml 生效。
-	if callbacks.GetServiceEntry != nil {
-		if latest := callbacks.GetServiceEntry(name); latest != nil && latest.Config != nil {
-			svcEntry = latest
-		}
-	}
+	// A-06-1: 遵循 §2.4.3 HD-2，崩溃自动重启复用启动时捕获的不可变 svcEntry 快照，
+	// 绝不提前应用未确认重启的 pending 配置。
 	// onRegistered 在 RegisterProcess 返回后立即同步更新 activeProc，消除注册后至函数返回前的 panic 泄漏窗口。
 	newProc, preChecker, ok := restartProcessLocked(ctx, name, sourceTag, svcEntry, sm, engine, callbacks, func(p *Process) {
 		activeProc = p

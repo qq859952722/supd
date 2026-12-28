@@ -56,6 +56,14 @@ describe('theme contrast WCAG AA (E-06-01)', () => {
         expect(contrastRatio(fg, bg), `${k} (${fg} on ${bg})`).toBeGreaterThanOrEqual(4.5)
       }
     }
+    // E-06-01: 确保 --color-text-tertiary 在浅色全部三层表面（含 surface-tertiary）上均满足 AA
+    const fgTertiary = light['--color-text-tertiary']
+    expect(fgTertiary, '--color-text-tertiary missing').toBeTruthy()
+    for (const bgKey of ['--color-surface-primary', '--color-surface-secondary', '--color-surface-tertiary']) {
+      const bg = light[bgKey]
+      expect(bg, `${bgKey} missing`).toBeTruthy()
+      expect(contrastRatio(fgTertiary, bg), `--color-text-tertiary (${fgTertiary} on ${bg})`).toBeGreaterThanOrEqual(4.5)
+    }
   })
 
   it('dark semantic foregrounds meet WCAG AA (>= 4.5:1) on primary & secondary surface', () => {

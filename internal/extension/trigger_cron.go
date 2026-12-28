@@ -55,12 +55,19 @@ func (ct *CronTrigger) ClearRetryState() {
 // REQ-D-004, REQ-F-020: retry_on_failure — 失败后每次重试生成新的 run_id，
 // 在任务历史中标记为重试，max_retries 用尽后不再重试
 func (ct *CronTrigger) HandleResult(ctx context.Context, result *RunResult, retryConfig *RetryConfig, discovery *watch.DiscoveryResult) {
+	ct.HandleResultForSchedule(ctx, "", result, retryConfig, discovery)
+}
+
+// HandleResultForSchedule 按 (service, extension, action, schedule) 独立维度处理重试计数与调度（A-05-01 / A-05-03）。
+func (ct *CronTrigger) HandleResultForSchedule(ctx context.Context, schedule string, result *RunResult, retryConfig *RetryConfig, discovery *watch.DiscoveryResult) {
 	if result == nil {
 		return
 	}
 
-	// 只处理失败的情况
 	key := cronJobKey(result.ServiceName, result.ExtensionName, result.ActionID)
+	if schedule != "" {
+		key += "@" + schedule
+	}
 	if result.IsSuccess() {
 		// 成功则重置重试计数
 		ct.mu.Lock()

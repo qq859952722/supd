@@ -120,6 +120,10 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 	info, err := os.Stat(validatedPath)
 	if err != nil {
 		slog.Debug("read file stat failed", "path", validatedPath, "error", err)
+		if os.IsPermission(err) {
+			respondError(w, errors.ErrFilePermission, "permission denied")
+			return
+		}
 		respondError(w, errors.ErrFileNotFound, "file not found")
 		return
 	}
@@ -136,6 +140,10 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 	content, err := s.fileProvider.ReadFile(validatedPath)
 	if err != nil {
 		slog.Debug("read file failed", "path", validatedPath, "error", err)
+		if os.IsPermission(err) {
+			respondError(w, errors.ErrFilePermission, "permission denied")
+			return
+		}
 		respondError(w, errors.ErrFileNotFound, "failed to read file")
 		return
 	}

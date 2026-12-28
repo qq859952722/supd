@@ -72,13 +72,13 @@ func validateEntryPath(entry string) error {
 			return fmt.Errorf("entry: contains invalid character '%c': %s", ch, entry)
 		}
 	}
-	// 清理后与原始值一致（防止多余路径分隔符等）
+	// K-02-2: 保持严格规范路径校验，同时提示规范写法（如 run.sh）
 	cleaned := filepath.Clean(entry)
 	if cleaned == "." {
 		return fmt.Errorf("entry: must identify an executable file, got %q", entry)
 	}
 	if cleaned != entry {
-		return fmt.Errorf("entry: contains redundant path components: %q", entry)
+		return fmt.Errorf("entry: contains redundant path components: %q (use %q)", entry, cleaned)
 	}
 	return nil
 }

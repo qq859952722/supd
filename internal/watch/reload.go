@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -514,14 +515,22 @@ func PreserveOldConfigOnError(oldResult, newResult *DiscoveryResult) []string {
 		if exists && newSvc.Config != nil {
 			continue
 		}
-		// 仅在配置加载失败（语法错误等，错误路径为 configPath）时保留
-		// 服务目录被删除（无错误记录）或 service.yaml 缺失（错误路径为 svcDir）不保留
+		// A-06-4: 配置加载失败（语法错误，错误路径为 ConfigPath）或仅删除 service.yaml（目录仍在，
+		// 错误路径为 svcDir）时均按配置损坏处理：保留旧配置并填充 ParseError，触发 config_reload_failed。
+		// 仅当整个服务目录被删除（无错误记录）时才允许卸载服务。
+		svcDir := filepath.Dir(oldSvc.ConfigPath)
+		errPath := ""
 		if hasDiscoveryError(newResult.Errors, oldSvc.ConfigPath) {
+			errPath = oldSvc.ConfigPath
+		} else if oldSvc.ConfigPath != "" && hasDiscoveryError(newResult.Errors, svcDir) {
+			errPath = svcDir
+		}
+		if errPath != "" {
 			cp := *oldSvc
 			if exists && newSvc.ParseError != "" {
 				cp.ParseError = newSvc.ParseError
 			} else {
-				cp.ParseError = findDiscoveryError(newResult.Errors, oldSvc.ConfigPath)
+				cp.ParseError = findDiscoveryError(newResult.Errors, errPath)
 			}
 			newResult.Services[name] = &cp
 			preserved = append(preserved, name)

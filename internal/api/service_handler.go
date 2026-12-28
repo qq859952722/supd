@@ -274,6 +274,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 
 		// 采集运行中服务的 CPU/内存/端口（v0.3.0 优先复用单遍进程快照引擎，精准整树 PSS 聚合）
 		if info.PID > 0 {
+			var treePIDs []int
 			if s.snapEngine != nil {
 				snap := s.snapEngine.Snapshot(false)
 				agg := s.snapEngine.CollectServiceResources(snap, info.PID, info.PID, 0)
@@ -284,6 +285,10 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 					summary.MemoryMetric = agg.MemoryMetric
 					summary.ProcessCount = agg.ProcessCount
 					summary.ZombieCount = agg.ZombieCount
+					treePIDs = make([]int, 0, len(agg.Processes))
+					for _, p := range agg.Processes {
+						treePIDs = append(treePIDs, p.PID)
+					}
 				}
 			} else if res, err := collectProcessResources(info.PID); err == nil {
 				summary.CPUPercent = res.CPUPercent
@@ -300,7 +305,12 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 					summary.MemoryMB += p.MemoryMB
 				}
 			}
-			summary.Ports = collectProcessPorts(info.PID)
+			// G-06-01: 有快照 PID 列表时直接复用，避免每服务重扫 /proc
+			if len(treePIDs) > 0 {
+				summary.Ports = collectProcessPortsForPIDs(treePIDs)
+			} else {
+				summary.Ports = collectProcessPorts(info.PID)
+			}
 		}
 		if s.orphanGuard != nil {
 			for _, o := range s.orphanGuard.EscapedOrphansForService(name) {
@@ -438,16 +448,28 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 
 	// 采集运行中服务的 CPU/内存/端口（G-06-2：优先复用 snapEngine，与列表接口一致）
 	if info.PID > 0 {
+		var treePIDs []int
 		if s.snapEngine != nil {
 			snap := s.snapEngine.Snapshot(false)
 			agg := s.snapEngine.CollectServiceResources(snap, info.PID, info.PID, 0)
 			detail.CPUPercent = agg.CPUPercent
 			detail.MemoryMB = agg.MemoryMB
+			if agg.ProcessCount > 0 {
+				treePIDs = make([]int, 0, len(agg.Processes))
+				for _, p := range agg.Processes {
+					treePIDs = append(treePIDs, p.PID)
+				}
+			}
 		} else if res, err := collectProcessResources(info.PID); err == nil {
 			detail.CPUPercent = res.CPUPercent
 			detail.MemoryMB = res.MemoryMB
 		}
-		detail.Ports = collectProcessPorts(info.PID)
+		// G-06-01: 有快照 PID 列表时直接复用，避免重扫 /proc
+		if len(treePIDs) > 0 {
+			detail.Ports = collectProcessPortsForPIDs(treePIDs)
+		} else {
+			detail.Ports = collectProcessPorts(info.PID)
+		}
 	}
 
 	respondJSON(w, http.StatusOK, detail)

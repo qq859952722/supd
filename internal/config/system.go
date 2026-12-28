@@ -88,9 +88,13 @@ func ValidateSystem(sc *SystemConfig, expectedName string) error {
 		return fmt.Errorf("name: %q does not match directory name %q", sc.Name, expectedName)
 	}
 
-	for k := range sc.Env {
+	for k, v := range sc.Env {
 		if k == "" {
 			return fmt.Errorf("env: key must not be empty")
+		}
+		// K-05-1: 拒绝环境变量键/值包含 NUL 字节，避免 execve 参数截断
+		if strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
+			return fmt.Errorf("env: key or value for %q must not contain NUL byte", k)
 		}
 	}
 
