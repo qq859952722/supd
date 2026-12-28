@@ -234,7 +234,24 @@ export default function EventsPage() {
 
       {/* 事件流列表 */}
       <div className="space-y-2">
-        {!hasReceivedFirstBatch && isStreaming ? (
+        {!hasReceivedFirstBatch && (connectionError || serviceBusy) ? (
+          <div className="flex flex-col items-center justify-center gap-3 py-12 text-sm text-[var(--color-text-secondary)]">
+            <AlertTriangle className="h-8 w-8 text-[var(--color-text-warning)]" />
+            <p>{serviceBusy ? '服务正忙，请稍后重试' : '事件流加载失败，请检查网络连接'}</p>
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => {
+                setConnectionError(false)
+                setServiceBusy(false)
+                abortRef.current?.abort()
+              }}
+            >
+              <RefreshCw className="h-3.5 w-3.5 mr-1" />
+              立即重试
+            </Button>
+          </div>
+        ) : !hasReceivedFirstBatch && isStreaming ? (
           <div className="space-y-2">
             <Skeleton className="h-14 w-full" />
             <Skeleton className="h-14 w-full" />

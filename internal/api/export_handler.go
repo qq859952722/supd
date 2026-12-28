@@ -336,7 +336,12 @@ func validateExtensionImport(stagingDir, expectedName, finalExtDir string) error
 		return fmt.Errorf("extension name mismatch: archive=%s request=%s", meta.Name, expectedName)
 	}
 	// entry 以扩展自身目录（stagingDir）为解析根
-	return validateExtensionForExport(stagingDir, metaPath, stagingDir, finalExtDir)
+	// C-02-03: 对错误信息中的 staging 临时目录绝对路径做脱敏替换
+	if err := validateExtensionForExport(stagingDir, metaPath, stagingDir, finalExtDir); err != nil {
+		msg := strings.ReplaceAll(err.Error(), stagingDir, "<archive>")
+		return stderrors.New(msg)
+	}
+	return nil
 }
 
 // ImportPreviewResponse 导入预览响应
@@ -437,8 +442,13 @@ func (s *Server) handleExportService(w http.ResponseWriter, r *http.Request) {
 	if fi, err := tmpArchive.Stat(); err == nil {
 		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 	}
+	// C-01-01: 导出文件名按 §2.12.1 附带 -v<version>（缺失版本时回退 <name>.tar.gz）
+	exportFilename := name + ".tar.gz"
+	if svcCfg, lerr := config.LoadService(filepath.Join(svcDir, "service.yaml")); lerr == nil && svcCfg.Version != "" {
+		exportFilename = fmt.Sprintf("%s-v%s.tar.gz", name, svcCfg.Version)
+	}
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.tar.gz", name))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", exportFilename))
 	_, _ = io.Copy(w, tmpArchive)
 	_ = tmpArchive.Close()
 }

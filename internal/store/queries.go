@@ -253,6 +253,10 @@ func (s *Store) GetTopic(ctx context.Context, id string) (*TopicDetail, error) {
 	if unread < 0 {
 		unread = 0
 	}
+	// A-10-01: 淘汰旧通知后避免未读数高于实际存量
+	if unread > cnt {
+		unread = cnt
+	}
 	return &TopicDetail{
 		Topic:             t,
 		NotificationCount: cnt,

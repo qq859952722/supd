@@ -118,6 +118,11 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 			rootfsPath := filepath.Join(sysDir, "rootfs")
 			if loaded, err := config.LoadSystem(cfgPath, svcConfig.System); err == nil {
 				if info, serr := os.Stat(rootfsPath); serr == nil && info.IsDir() {
+					// H-06-02: 回退加载虚拟系统时同样校验 rootfs 软链逃逸，与 discovery 路径对齐
+					if symErr := config.ValidateRootFSSymlink(rootfsPath); symErr != nil {
+						return nil, nil, supderr.NewServiceError(supderr.ErrServiceConfigInvalid,
+							fmt.Sprintf("service %s virtual system %q rootfs invalid: %v", name, svcConfig.System, symErr))
+					}
 					sysEntry = &watch.SystemEntry{
 						Name:       svcConfig.System,
 						ConfigPath: cfgPath,

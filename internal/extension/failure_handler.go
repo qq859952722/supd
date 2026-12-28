@@ -41,6 +41,19 @@ func HandleExtensionFailure(result *RunResult, logger *slog.Logger) {
 		return
 	}
 
+	// C-05-01: 主动取消或强制终止属于预期终止态，记录 Info 而非 ERROR。
+	if result.State == TaskCanceled || result.State == TaskKilled {
+		logger.Info("extension run terminated",
+			"extension", result.ExtensionName,
+			"action", result.ActionID,
+			"run_id", result.RunID,
+			"state", string(result.State),
+			"exit_code", result.ExitCode,
+			"result_msg", result.ResultMsg,
+		)
+		return
+	}
+
 	logger.Error("extension run failed",
 		"extension", result.ExtensionName,
 		"action", result.ActionID,

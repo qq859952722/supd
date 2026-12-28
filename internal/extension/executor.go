@@ -399,7 +399,7 @@ type protocolUpdate struct {
 // 进度更新仅通过 onProgress 回调实时转发，不发 channel（避免缓冲区满阻塞）
 // protocolCh 仅用于 result 指令（最多1条，不会阻塞）
 func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerContext, runID string,
-	process *core.Process, extLogger *logging.ExtensionLogger, onProgress ProgressCallback) (
+	process *core.Process, extLogger *logging.ExtensionLogger, onProgress ProgressCallback, lastProgress *atomic.Int32) (
 	stdoutDone, stderrDone chan struct{}, protocolCh chan protocolUpdate) {
 
 	stdoutDone = make(chan struct{}, 1)
@@ -425,6 +425,9 @@ func (e *Executor) startOutputGoroutines(meta *config.ExtensionMeta, tc TriggerC
 				switch parsed.Type {
 				case LineTypeProgress:
 					p := parser.Progress()
+					if lastProgress != nil {
+						lastProgress.Store(int32(p))
+					}
 					// 实时回调：更新 TaskManager 中的进度
 					if onProgress != nil {
 						onProgress(p, "")
@@ -726,8 +729,10 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		}
 	}
 
+	var lastProgress atomic.Int32
+	lastProgress.Store(-1)
 	stdoutDone, stderrDone, protocolCh := e.startOutputGoroutines(
-		meta, tc, ec.runID, process, extLogger, onProgress)
+		meta, tc, ec.runID, process, extLogger, onProgress, &lastProgress)
 
 	// Step 9: 启动超时定时器
 	// REQ-F-019, 2.2.8: 三层防线 — extension timeout → SIGTERM(5s) → SIGKILL；硬上限直接SIGKILL
@@ -885,6 +890,10 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 
 	// Step 11 (part 2): 判定最终状态（协议 > exit code）
 	determineFinalState(result, wr, hasResultProtocol, protocolResultLevel, protocolResultMsg, hasProtocolProgress, protocolProgress)
+	// A-03-04: 退出时回填最后一次 ::progress:: 值，避免最终 RunResult.Progress 被重置为 0
+	if lp := int(lastProgress.Load()); lp >= 0 && result.Progress == 0 {
+		result.Progress = lp
+	}
 
 	// 关闭日志器
 	if extLogger != nil {
