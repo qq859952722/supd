@@ -526,7 +526,7 @@ const ON_DISK_EXCEEDED_OPTIONS = [
 const ORPHAN_POLICY_OPTIONS = [
   { value: '', label: '默认（继承全局策略）' },
   { value: 'inherit', label: 'inherit（继承全局策略）' },
-  { value: 'ignore', label: 'ignore（豁免该服务孤儿进程）' },
+  { value: 'ignore', label: 'ignore（豁免该服务脱管进程）' },
 ]
 
 // ===== 辅助组件 =====
@@ -1279,7 +1279,7 @@ export function ServiceForm({ initial, onSubmit, onCancel, submitLabel = '提交
             />
           </Field>
           <Field
-            label="孤儿进程治理策略"
+            label="进程治理策略"
             hint="orphan_policy，控制是否豁免该服务残留进程"
           >
             <Select

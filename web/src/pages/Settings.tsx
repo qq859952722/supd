@@ -91,7 +91,7 @@ const sections = [
   { id: 'general', label: '基本设置' },
   { id: 'log', label: '日志设置' },
   { id: 'shutdown', label: '关闭与扩展' },
-  { id: 'orphan', label: '孤儿进程治理' },
+  { id: 'orphan', label: '进程治理' },
   { id: 'storage', label: '服务空间防爆盘' },
   { id: 'upload', label: '文件上传' },
   { id: 'restart', label: '默认重启策略' },
@@ -759,13 +759,13 @@ export default function SettingsPage() {
           <RuntimeSettings />
         </div>
 
-        {/* 孤儿进程治理（热生效，无需重启 supd） */}
+        {/* 进程治理（热生效，无需重启 supd） */}
         <div id="orphan" ref={(el) => { sectionRefs.current.orphan = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
-              <CardTitle>容器孤儿进程治理</CardTitle>
+              <CardTitle>容器进程治理</CardTitle>
               <CardDescription>
-                自动识别 Docker 容器环境并治理脱管孤儿进程（保存后立即热生效，无需重启 supd）
+                自动识别 Docker 容器环境并治理脱管进程（保存后立即热生效，无需重启 supd）
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -968,7 +968,7 @@ export default function SettingsPage() {
           </Card>
         </div>
 
-        {/* 服务空间防爆盘（独立卡片，与孤儿进程解耦，热生效） */}
+        {/* 服务空间防爆盘（独立卡片，与进程治理解耦，热生效） */}
         <div id="storage" ref={(el) => { sectionRefs.current.storage = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>

@@ -140,7 +140,7 @@ export default function OrphansPage() {
     mutationFn: () => apiGet<OrphanOverviewResponse>('/api/system/orphans?refresh=true', undefined, true),
     onSuccess: (data) => {
       queryClient.setQueryData(['system-orphans'], data)
-      toast.success('已完成即时孤儿进程扫描')
+      toast.success('已完成即时进程扫描')
     },
     onError: (err: unknown) => toast.error(getErrorMessage(err, '扫描失败')),
   })
@@ -150,16 +150,16 @@ export default function OrphansPage() {
       apiPost<{ requested: number; killed: number; skipped: number; released_mem_mb: number; errors?: string[] }>('/api/system/orphans/kill', payload, true),
     onSuccess: (res) => {
       if (res.killed > 0) {
-        toast.success(`已清理 ${res.killed} 个孤儿进程树，释放约 ${formatMB(res.released_mem_mb)}`)
+        toast.success(`已清理 ${res.killed} 个残留进程树，释放约 ${formatMB(res.released_mem_mb)}`)
       } else if (res.requested === 0) {
-        toast.info('当前没有符合条件的孤儿进程')
+        toast.info('当前没有符合条件的脱管进程')
       } else {
         toast.warning(`清理完成（跳过 ${res.skipped} 个）`)
       }
       queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
       queryClient.invalidateQueries({ queryKey: ['supd-status'] })
     },
-    onError: (err: unknown) => toast.error(getErrorMessage(err, '终止孤儿进程失败')),
+    onError: (err: unknown) => toast.error(getErrorMessage(err, '终止脱管进程失败')),
   })
 
   const ignoreMutation = useMutation({
@@ -219,7 +219,7 @@ export default function OrphansPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2.5">
-            <h1 className="text-lg font-semibold text-[var(--color-text-primary)]">孤儿进程治理</h1>
+            <h1 className="text-lg font-semibold text-[var(--color-text-primary)]">进程治理</h1>
             {orphanData?.active ? (
               <Badge variant={activeUnignored > 0 ? 'warning' : 'success'}>
                 {activeUnignored > 0 ? `活跃监控中 · ${activeUnignored} 个孤儿` : '容器守护运行中'}
@@ -234,7 +234,7 @@ export default function OrphansPage() {
             )}
           </div>
           <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">
-            自动识别容器内脱离受管进程组的孤儿进程（Mount NS + 环境变量血缘溯源），支持自动回收、熔断保护与手动终止
+            自动识别容器内脱离受管进程组的脱管进程（Mount NS + 环境变量血缘溯源），支持自动回收、熔断保护与手动终止
           </p>
         </div>
 
@@ -254,8 +254,8 @@ export default function OrphansPage() {
               size="sm"
               onClick={() =>
                 setConfirmKill({
-                  title: `确认批量清理 ${summary?.residual_count ?? 0} 个停机残留孤儿进程树？`,
-                  detail: '将向所有已停服务/扩展的残留孤儿进程树发送 SIGTERM（超时后升级 SIGKILL）。',
+                  title: `确认批量清理 ${summary?.residual_count ?? 0} 个停机残留进程树？`,
+                  detail: '将向所有已停服务/扩展的残留进程树发送 SIGTERM（超时后升级 SIGKILL）。',
                   danger: true,
                   payload: { scope: 'residual', force: false },
                 })
@@ -273,7 +273,7 @@ export default function OrphansPage() {
               size="sm"
               onClick={() =>
                 setConfirmKill({
-                  title: `危险操作：确认清理全部 ${summary?.total_trees ?? 0} 个孤儿进程树（含运行中脱管）？`,
+                  title: `危险操作：确认清理全部 ${summary?.total_trees ?? 0} 个脱管进程树（含运行中脱管）？`,
                   detail: '此操作会一并终止仍关联运行中服务的脱管子进程与未归因孤儿（已豁免项除外），请谨慎确认。',
                   danger: true,
                   payload: { scope: 'all', force: false },
@@ -297,7 +297,7 @@ export default function OrphansPage() {
         <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-4 py-3 text-sm text-[var(--color-text-error)]">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>获取孤儿进程数据失败，请检查 supd 服务状态或网络后重试。</span>
+            <span>获取进程治理数据失败，请检查 supd 服务状态或网络后重试。</span>
           </div>
           <Button variant="default" size="sm" onClick={() => refetchOrphans()}>
             重新加载
@@ -405,7 +405,7 @@ export default function OrphansPage() {
         <Card>
           <CardContent className="p-4">
             <div className="flex items-center justify-between text-xs text-[var(--color-text-tertiary)]">
-              <span>待治理孤儿进程树</span>
+              <span>待治理脱管进程树</span>
               <ShieldAlert className={`h-4 w-4 ${activeUnignored > 0 ? 'text-[var(--color-text-warning)]' : 'text-[var(--color-text-success)]'}`} />
             </div>
             <div className="mt-2 flex items-baseline gap-2">
@@ -426,7 +426,7 @@ export default function OrphansPage() {
         <Card>
           <CardContent className="p-4">
             <div className="flex items-center justify-between text-xs text-[var(--color-text-tertiary)]">
-              <span>孤儿进程资源占用</span>
+              <span>脱管进程资源占用</span>
               <MemoryStick className="h-4 w-4 text-[var(--color-text-info)]" />
             </div>
             <div className="mt-2 flex items-baseline gap-2">
@@ -471,7 +471,7 @@ export default function OrphansPage() {
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border-primary)] pb-2">
         <div className="flex items-center gap-1">
           {[
-            { id: 'orphans' as const, label: '活跃孤儿进程', count: activeUnignored, icon: ShieldAlert },
+            { id: 'orphans' as const, label: '活跃脱管进程', count: activeUnignored, icon: ShieldAlert },
             { id: 'storage' as const, label: '存储与防爆盘', count: (storageData?.services ?? []).filter((s) => s.quota_exceeded).length, icon: HardDrive },
             { id: 'audit' as const, label: '治理审计记录', count: auditLog.length, icon: History },
           ].map((tab) => {
@@ -526,7 +526,7 @@ export default function OrphansPage() {
         )}
       </div>
 
-      {/* Tab 1: 活跃孤儿进程主表 */}
+      {/* Tab 1: 活跃脱管进程主表 */}
       {activeTab === 'orphans' && (
         <Card>
           <CardContent className="p-0">
@@ -535,7 +535,7 @@ export default function OrphansPage() {
             ) : orphanError && !orphanData ? (
               <div className="flex flex-col items-center justify-center py-14 text-center">
                 <AlertTriangle className="h-10 w-10 text-[var(--color-text-error)] opacity-80" />
-                <p className="mt-3 text-sm font-medium text-[var(--color-text-primary)]">加载孤儿进程列表失败</p>
+                <p className="mt-3 text-sm font-medium text-[var(--color-text-primary)]">加载脱管进程列表失败</p>
                 <Button variant="default" size="sm" className="mt-3" onClick={() => refetchOrphans()}>
                   重试
                 </Button>
@@ -543,7 +543,7 @@ export default function OrphansPage() {
             ) : filteredOrphans.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-14 text-center">
                 <CheckCircle2 className="h-10 w-10 text-[var(--color-text-success)] opacity-80" />
-                <p className="mt-3 text-sm font-medium text-[var(--color-text-primary)]">当前容器进程边界干净，无匹配孤儿进程</p>
+                <p className="mt-3 text-sm font-medium text-[var(--color-text-primary)]">当前容器进程边界干净，无匹配脱管进程</p>
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">
                   自动策略：<span className="font-mono">{orphanData?.config.auto_action ?? 'reap_residual'}</span>
                   {' · '}停服连带清扫：{orphanData?.config.cleanup_on_service_stop ? '已开启' : '已关闭'}
@@ -658,7 +658,7 @@ export default function OrphansPage() {
                                 title="优雅终止 (SIGTERM → SIGKILL)"
                                 onClick={() =>
                                   setConfirmKill({
-                                    title: `确认优雅终止孤儿进程 PID ${o.pid} (${o.comm})？`,
+                                    title: `确认优雅终止脱管进程 PID ${o.pid} (${o.comm})？`,
                                     detail: `将先发送 SIGTERM，超时后升级 SIGKILL${o.child_count > 0 ? `（含 ${o.child_count} 个子进程）` : ''}。`,
                                     danger: false,
                                     payload: { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: false },
@@ -674,7 +674,7 @@ export default function OrphansPage() {
                                 title="立即强制杀死 (SIGKILL)"
                                 onClick={() =>
                                   setConfirmKill({
-                                    title: `确认强制杀死孤儿进程 PID ${o.pid} (${o.comm})？`,
+                                    title: `确认强制杀死脱管进程 PID ${o.pid} (${o.comm})？`,
                                     detail: `将立即发送 SIGKILL 终止整棵进程树${o.child_count > 0 ? `（含 ${o.child_count} 个子进程）` : ''}，无法优雅清理。`,
                                     danger: true,
                                     payload: { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: true },

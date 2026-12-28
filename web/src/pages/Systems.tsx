@@ -364,7 +364,7 @@ export default function SystemsPage() {
                     >
                       <span className="flex items-center gap-1.5">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                        发现 {sys.orphan_count} 个关联孤儿进程
+                        发现 {sys.orphan_count} 个关联脱管进程
                       </span>
                       <span className="underline">去治理 →</span>
                     </button>

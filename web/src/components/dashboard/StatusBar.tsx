@@ -116,7 +116,7 @@ export function StatusBar() {
           <ShieldAlert className={`h-3.5 w-3.5 ${(data.orphan_count ?? 0) > 0 ? 'text-[var(--color-text-warning)]' : 'text-[var(--color-text-success)]'}`} />
           <Badge variant={(data.orphan_count ?? 0) > 0 ? 'warning' : 'success'}>
             {(data.orphan_count ?? 0) > 0
-              ? `孤儿进程: ${data.orphan_count}`
+              ? `脱管进程: ${data.orphan_count}`
               : '孤儿守护: 正常'}
           </Badge>
         </button>

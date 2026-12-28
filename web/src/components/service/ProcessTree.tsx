@@ -112,11 +112,11 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
     mutationFn: (o: OrphanProcessTree) =>
       apiPost('/api/system/orphans/kill', { targets: [{ pid: o.pid, start_time_ticks: o.start_time_ticks }], force: false }, true),
     onSuccess: () => {
-      toast.success('已发送终止信号清理关联孤儿进程')
+      toast.success('已发送终止信号清理关联脱管进程')
       queryClient.invalidateQueries({ queryKey: ['service-processes', serviceName] })
       queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
     },
-    onError: () => toast.error('终止孤儿进程失败'),
+    onError: () => toast.error('终止脱管进程失败'),
   })
 
   const processes = data?.processes ?? []
@@ -214,7 +214,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
           <div className="flex items-center justify-between">
             <CardTitle className="flex items-center gap-2 text-sm text-[var(--color-text-warning)]">
               <ShieldAlert className="h-4 w-4" />
-              检测到 {escapedOrphans.length} 个脱离进程组的关联孤儿进程
+              检测到 {escapedOrphans.length} 个脱离进程组的关联脱管进程
             </CardTitle>
             <Button variant="default" size="sm" onClick={() => navigate('/orphans')}>
               前往进程治理
@@ -236,7 +236,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
                     variant="danger"
                     size="sm"
                     onClick={() => {
-                      if (window.confirm(`确认终止关联孤儿进程 PID ${o.pid} (${o.command})？`)) {
+                      if (window.confirm(`确认终止关联脱管进程 PID ${o.pid} (${o.command})？`)) {
                         killOrphanMutation.mutate(o)
                       }
                     }}
