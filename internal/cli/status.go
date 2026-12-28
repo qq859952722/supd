@@ -115,6 +115,8 @@ func showAllServicesStatusWithFormat(client *APIClient, format OutputFormat, cmd
 		infof("没有已配置的服务")
 		return nil
 	}
+	// N-06-01: 表格模式顶部显示当前 CLI 版本与监听地址
+	infof("supd 版本: %s | 地址: %s", Version, client.baseURL)
 
 	for _, svc := range result {
 		printServiceStatus(svc)

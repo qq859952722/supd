@@ -40,7 +40,7 @@ func runExport(cmd *cobra.Command, args []string) error {
 	}
 
 	if exportOutput == "" {
-		return fmt.Errorf("必须指定 -o 输出路径")
+		return fmt.Errorf("必须指定 -o/--output 输出路径（示例：supd export %s -o %s.tar.gz）", args[0], args[0])
 	}
 
 	name := args[0]

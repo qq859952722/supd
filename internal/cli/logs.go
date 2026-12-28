@@ -34,7 +34,7 @@ var logsCmd = &cobra.Command{
 
 func init() {
 	logsCmd.Flags().BoolVarP(&logsFollow, "follow", "f", false, "实时跟踪日志输出")
-	logsCmd.Flags().IntVarP(&logsLines, "lines", "n", 100, "显示最近 N 行日志")
+	logsCmd.Flags().IntVarP(&logsLines, "lines", "n", 100, "显示最近 N 行日志 (默认 100)")
 	logsCmd.Flags().StringVar(&logsSince, "since", "", "仅显示指定时间之后的日志 (如 1h, 30m，本地按日志时间戳过滤)")
 }
 
