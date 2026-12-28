@@ -11,10 +11,6 @@
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
 - **当前版本**：v0.4.0（v0.3.8 全面审计修复、多轮质量复审收口、真实运行 E2E 与 Chrome 159 UI 实测全绿发版；版本升级见 `version-upgrade-guide.md`）
-- **审计状态**：**2026-12-25 完成 v0.3.7 审计修复方案（v3.3）实施、两轮对抗式深审与 4 切片系统性彻底收口**：消除 `CommitSnapshot` 热重载新 SM 漏 `SetPublisher`、`ServiceLogger.Close` 正常 EOF 管道 FD 泄漏、`NewServiceLoggerWithHub` `CloseAll` 后 nil panic、`RunLogHub.SubscribeRun` 槽位泄漏、`RecordDeathHistory` 毫秒/秒单位错配、`OrphanGuard.recomputeIgnored` 白名单失效、`mergeServiceYAMLAST` 零值拒单、`ShutdownCoordinator` 委托 `StopServiceLocked`、`file_gate` 删普通文件/TOCTOU/Move 读上限、`CloneSystem` staging 原子化、`RefreshServiceCtx` 接入、`supd validate` 软链与 `ValidateServiceInDir` 统一、前端 `robfig/cron` 对齐+下次执行预览/`G-03-02` 全量缓存刷新/`F-04-01` 全视图统一/`MonacoEditor` 切 Tab 清理+静态规范守卫；全量门禁 + Skill 12/12 + `./supd` 重建与真机 E2E 全部验证通过（详见 [notes/2026-12-25.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-25.md)）
-
-- **审计状态**：**2026-12-28 完成 v0.3.8 全量只读审计（63.84/100，3🔴/10🟠/51🟡/45🔵）+ 报告独立评估与根因/重构分析**（详见 [notes/2026-12-28.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-28.md)；报告 `tmp/audit/审计报告.md`、评估 `tmp/audit/评估与根因重构分析.md`）
-- **审计状态（上一轮）**：**2026-12-27 完成 v0.3.8 审计报告全量修复收口与治理文档精简**：完成本轮治理修改评估、审计报告复核评审及 4 批次全量修复（1🔴 + 3🟠 + 18🟡 + 4 项高价值🔵），清理并强化 Go AST 与前端 CI 守卫（错误文本匹配/force-stop/include_recent 豁免全部归零），精简 `AGENTS.md` 与 `tmp/audit_plan.md`；全量验证通过（Go 17/17 包、`go vet` 0 警告、`unshare -rm` 隔离测试 PASS、`tsc` 0 错、前端 19 文件 123/123 PASS、`make verify-embed` `index-CcAruTEd.js` 一致）（详见 [notes/2026-12-27.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-27.md)）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -43,49 +39,28 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 
 ## 三、已知偏差与待办
 
-> **当前状态**：无活动偏差，无阻断。R-01～R-09 技术改进项已全部闭环（详见 `deviations.md` 与压缩归档）。
-
-### 待办（2026-12-28 修复质量审计问题收口后）
-
-- **已完成（本轮收口）**：
-  - P0 回归全部修复并补回归测试：`R-N1`（隔离扩展隐式当前用户）、`R-N2`（`dry_run` 保留 4 层 env 与 `TempEnv`）、`R-N4`（`ActionTracker.MarkRetired` + 自动摘除）。
-  - P1 全部收口：`R-N3`（`X-Supd-Trigger-Source` 仅允许 `webui`/`cli`）、`R-N5`（`api-client.ts` 单一错误码映射表）、`R-N6`（`stop.go` grace 分支 SIGKILL 等待统一为 `500ms`）、`R-N7`（扩展导出补 `-v<version>`）、`C-01-01`（`writeImportMarker` 错误路径显式 `_ = tmp.Close()`）。
-  - 缺失高价值回归测试补齐 7 项（含 `unshare -rm` `TestIsolationReadOnlyMountWithNestedSubmount`、`TestCronTrigger_HandleResultForSchedule_ResetsAndIsolates_A05_01`、`TestDebouncer_MaxLatencyForcesFlush_A08_5`）。
-  - 台账补登：`docs/devlog/deviations.md` 新增 `DEV-039`（12 项维护期暂缓项）。
-- **剩余低优先级 P2 覆盖缺口（按需排期）**：
-  - B12（`A-14-01`~`05`/`G-06-02`~`04`/`E-10-01`/`EX-WP2-02/03`/`N-EX-01`/`F-02-01`/`P-02-01`）、B11 剩 9 项（`internal/watch` 与 `internal/guard` 中 `system_resource_warning` 告警）、B10 剩 2 项（`K-06-02`/`E-05-01`）、B14 剩 7 项（`L-01-01`/`K-01-1`/`K-02-1`/`K-04-2` 等）。
-
-> 详细判据与证据见 `tmp/audit/修复质量审计报告-2026-12-28.md`；复跑计分 `python3 tmp/audit/results/fix_quality_rescore.py`。
+> **当前状态**：无活动阻断、无活动偏差（`blockers.md` 与 `deviations.md` 均已清空）；主文档外记录清理的 **A 类（29 项）、B 类（16 项）与 C 类（2 项）已全部闭环**，仅剩 **E 类（38 项）**汇总于 [文档清理评估清单.md](file:///mnt/inas/dev/supd/docs/devlog/文档清理评估清单.md)，留待下一轮逐项评估。
 
 ---
 
 ## 四、关键决策
 
-- 仅限通知中心/操作中心持久化引入纯 Go SQLite（`modernc.org/sqlite`，不开放脚本访问）；仍禁止其他数据库与 SSE/WebSocket（长轮询是规格要求）
-- 不引入 tini/dumb-init（supd 自带 PID 1 能力）
-- triggers 格式用 map（规格 v1.5 §2.2.3）
-- meta.yaml 中 `service:` 字段冗余（服务关联由目录结构决定）
-- 开发日志只记录 supd 仓库源码/文档调整，远程服务器运维操作不入日志（用户决定 2026-09-01）
-- dropbear-ssh 是 supd 管理的普通服务（非 entrypoint 脚本），autostart: false
+> 所有长期架构与产品边界决策均已合并入 `docs/需求规格说明_v1.7.md` 与 `AGENTS.md`，此处暂无独立待归并决策。
 
 ---
 
 ## 五、下次会话注意
 
 - 改前端后必须 `pnpm build` + `go build` 重新嵌入二进制，否则看不到效果
-- `NewReadinessChecker(cfg, dir, env)` 为 3 参数；`OnFailure` 含 `servicePID int`；`CronScheduler.Stop(ctx)` 带 context
-- env.yaml 必须含 `env:` 包装层，直接写 `KEY: value` 会被静默忽略
 - 前端所有 env 编辑器统一用 `web/src/lib/env-yaml` 共享工具
-- 服务与扩展的非 root 语义差异需保持（服务严格拒绝、扩展宽松警告）
 - Docker 镜像需重新构建才能包含 Dockerfile 变更
-- 监控 yaml v4 稳定版发布后升级 go.mod
 - tjs `proc.wait()` 返回 `{exit_status, term_signal}`（**不是** `exitCode`）；tjs 无 Buffer 全局；大文件下载必须流式读取（`arrayBuffer()` 会死锁）
 
 ---
 
 ## 六、会话历史索引
 
-> 全部历史会话的源码调整详情见压缩归档 [archive/notes-20260721-20260901-source.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/archive/notes-20260721-20260901-source.md)（按日期分段，含各版本变更与技术要点）。
+> 全部历史会话的源码调整详情见压缩归档 [archive/notes-20260721-20260901-source.md](file:///mnt/inas/dev/supd/docs/devlog/archive/notes-20260721-20260901-source.md)（按日期分段，含各版本变更与技术要点）。
 
 | 阶段 | 主题 |
 |------|------|
@@ -93,25 +68,25 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 07-27 ~ 07-31（v0.0.34~v0.0.40） | R-01~R-09 技术改进闭环；规格一致性审计 A~H 批次整改；F2-001 serialize 队列满；clear-failed 改 down；热重载矩阵修正 |
 | 08-02 ~ 08-05（v0.0.41~v0.0.46） | Skill 目录契约完善；v0.0.42 多服务同名扩展竞态；v0.0.43/44/45 路径统一三部曲；LogViewer 时间戳修复 |
 | 08-31 ~ 09-01（v0.0.47~v0.0.54） | 扩展 CWD/entry 解析根回归修复；Dockerfile 镜像层增量更新；tjs Release 构建缓存全链路（v0.0.50~54）；Skill 底包 libc 双向门禁 |
-| 09-08 | 操作中心与通知中心设计 | 完成 stdout-only、持久化通知、独立页面方案及三轮审计修订，注册方式改为全局扩展 action.operations，尚未实施 | [notes/2026-09-08.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-08.md) |
-| 09-09 | 最终方案定稿（v4） | SQLite 持久化定稿；代码核实确认 DB 路径/TriggerUser/服务阶段并发/runResults 治理等 8 项；用户确认 8 Tab+顶栏铃铛、仅红点；全部待决事项关闭 | [notes/2026-09-09.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-09.md) |
-| 09-09 | v5 三角色审计定稿 | v4 断言逐项代码复核全部为真；补执行历史保留（30 天/200 条）、Topic 有序关闭消竞态等 10 项细化；用户确认红点范围/混排列表/同页两区 | [notes/2026-09-09.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-09.md) |
-| 09-09 | 节点 10 联调验收与发布收尾 | 操作+通知中心全链路 E2E（O1~O10+N1~N10+异常路径）通过，SQLite 落库证据；示例 11/12 交付、validate_dev.py operations 解析修复；质量门禁 5 命令全绿；§十三 8 项闭合（API 实测 90 端点）；Skill/规格"规划中→已实现"回填；release note 草稿（WAL/体积）| [notes/2026-09-09.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-09.md) |
-| 09-10 | 操作中心与通知中心全面审计修复 | 修复长轮询超限 503/SERVICE_BUSY、服务扩展跨服务回退、Topic 按 closed_at 保留；补充作用域回归测试；build/vet/test/pnpm build 全部通过 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 实施收尾 + v0.1.0 发布 | 全部 10 节点实施完成；补充操作服务阶段 SUPD_SERVICE/SUPD_SERVICE_DIR 注入（RunGateway 按服务作用域解析）；清理 .workbuddy/skills 遗留副本；README/变更记录升 v0.1.0；本地提交 f234553 + tag v0.1.0（远程推送因网络不可达未完成，待网络恢复）| [notes/2026-09-09.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-09.md) |
-| 09-10 | 第二轮全面审计（后端/前端/Skill） | 修复 12 项（🔴2：上轮幂等修复被误改为无锁直写 map、前端幂等键复用吞掉重触发；🟠3：retention 软删 Topic 永不清理、铃铛红点滞留、长轮询 toast 风暴；🟡7）；Skill 修复示例 11 printf 与 validate_dev.py 三处；验证 5 命令全绿 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 第四轮全面审计 + 运行状态测试 | 修复 15 项（🟠4：danger 确认丢参数、幂等键 stale 复用、MarkRead TOCTOU→原子 MarkReadToLast、responders null；🟡6/🔵5）；第五阶段运行状态测试 15 项全 PASS（API/浏览器/工具/生命周期）；build/vet/test/-race/pnpm build 全绿 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 第五轮全面审计与全矩阵实测 | 修复 pruneExecutions 排序致逆向淘汰最新执行、显式级联删除 operation_run、前端 URL query 双向联动与判空兜底；15 项全矩阵运行状态测试全绿；服务持续运行 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 第六轮全面审计与实例运行状态实测 | 修复操作历史表格失败展示误显"成功"（Issue 1）、通知中心 URL 参数残留（Issue 2）、OperationsTagInput 重复 key 警告（Issue 3）；制定运行状态测试方案并实机验收 7 项全 PASS；测试服务保持运行 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 最终审计 + 测试 + v0.1.1 发布 | 全量质量门禁通过（build/vet/test-race/pnpm build/version 注入/validate_dev.py 12 示例 0 err 0 warn）；抽查关键修复断言属实；README/升级指南/session-notes 升 v0.1.1；提交 + tag v0.1.1 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 第七轮全量后端钳口（92端点）审计与UX交互深测 | 全量排查 92 后端端点在前端的覆盖与 UX 美学；补齐 EditorTabs 校验、ExtensionLogDialog 清空/删日志、RecentEvents 长轮询滥用修复、formatUptime 杜绝 NaN；92 接口运行测试 100% 通过（92/92 PASS）；Playwright 截取 11 张页面与交互截图 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 第八轮操作中心UX深度优化、扩展跳转、响应者弹窗与底部防遮挡 | 卡片紧凑重构（高减近40%/4列网格）、直达全局扩展编辑页、透出操作ID与Action、响应者弹窗+直达服务扩展Tab（自动激活页签）、pb-20彻底解决底部遮挡；Playwright 23项端到端测试100% PASS | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 第九轮修复启动期生命周期扩展运行时注册缺陷 + v0.1.2 发布 | 修复 `run.go` 在 `bootstrap.Run` 之前未向调度器提前注册配置与扫描运行时的缺陷，解决 pre_start 阶段自定义运行时 RUNTIME_NOT_FOUND；补充集成回归测试；升级发布 v0.1.2 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-10 | 第十轮服务级扩展 SUPD_SERVICE_DIR 注入增强与服务环境适配 + v0.1.3 发布 | 修复 Dispatcher 在调度服务生命周期事件扩展时未计算并注入 `SUPD_SERVICE_DIR` 环境变量的缺陷（对齐规格 §2.2.5 与 Skill 文档）；补充环境变量集成回归测试；构建产物嵌入最新前端；升级发布 v0.1.3 | [notes/2026-09-10.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-10.md) |
-| 09-13 | 运行时与环境日志优化方案定稿 | 190 实例 WARN 归因后定稿：builtin 收敛 bash/sh、env.yaml 缺失全链路静默、runtimes/ 严格扫描（ELF/shebang 分类+点前缀排除）、上传原子化+400 映射、watcher 补 runtimes、WARN 去重、前端去 builtin 兜底；v1 方案经 12 项独立审计修正为 v2.0 落盘 `tmp/运行时与环境日志优化-最终实施方案.md`；**未修改源码**，实施待下发 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
-| 09-13 | 运行时与环境日志优化-实施完成 | 按方案 §七 全量实施：新增分类器(`runtime_candidate.go`)+WARN 去重(`runtime_dedup.go`)、builtin 收敛 bash/sh、env 缺失静默、上传原子化+400、watcher 补 runtimes、前端去兜底、规格/Skill 同步；实现期修正 PIE 判定（PT_INTERP→PT_DYNAMIC→静态PIE，因 libc 带 INTERP+DF_1_PIE 会漏拒）；全量 build/vet/test/-race/pnpm/validate 12 示例全绿；重新编译 supd 嵌入前端 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
-| 09-13 | 运行时优化-37项运行测试矩阵补齐 | 方案 §五 A~G 组 37 项真实实例运行测试全部执行通过：builtin 收敛/自动发现严格过滤(9)/config 逃生通道(3)/上传原子化(8)/env 缺失静默(6)/watcher 热更新(4)/WARN 去重(3)；证据 `tmp/运行时优化-运行测试记录-20260913.md`；e2e 实例已停无残留 | [notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md) |
-| 09-14 | v0.1.4 发布 | 运行时与环境日志优化发布（PATCH）：质量门禁全绿 + 真实实例冒烟通过（builtin 收敛/严格扫描/wasm 400/env 静默/无残留 WARN）；README/version-upgrade-guide/session-notes 升 v0.1.4；提交 + push + tag v0.1.4 | [notes/2026-09-14.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-14.md) |
+| 09-08 | 操作中心与通知中心设计 | 完成 stdout-only、持久化通知、独立页面方案及三轮审计修订，注册方式改为全局扩展 action.operations，尚未实施 | [notes/2026-09-08.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-08.md) |
+| 09-09 | 最终方案定稿（v4） | SQLite 持久化定稿；代码核实确认 DB 路径/TriggerUser/服务阶段并发/runResults 治理等 8 项；用户确认 8 Tab+顶栏铃铛、仅红点；全部待决事项关闭 | [notes/2026-09-09.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-09.md) |
+| 09-09 | v5 三角色审计定稿 | v4 断言逐项代码复核全部为真；补执行历史保留（30 天/200 条）、Topic 有序关闭消竞态等 10 项细化；用户确认红点范围/混排列表/同页两区 | [notes/2026-09-09.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-09.md) |
+| 09-09 | 节点 10 联调验收与发布收尾 | 操作+通知中心全链路 E2E（O1~O10+N1~N10+异常路径）通过，SQLite 落库证据；示例 11/12 交付、validate_dev.py operations 解析修复；质量门禁 5 命令全绿；§十三 8 项闭合（API 实测 90 端点）；Skill/规格"规划中→已实现"回填；release note 草稿（WAL/体积）| [notes/2026-09-09.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-09.md) |
+| 09-10 | 操作中心与通知中心全面审计修复 | 修复长轮询超限 503/SERVICE_BUSY、服务扩展跨服务回退、Topic 按 closed_at 保留；补充作用域回归测试；build/vet/test/pnpm build 全部通过 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 实施收尾 + v0.1.0 发布 | 全部 10 节点实施完成；补充操作服务阶段 SUPD_SERVICE/SUPD_SERVICE_DIR 注入（RunGateway 按服务作用域解析）；清理 .workbuddy/skills 遗留副本；README/变更记录升 v0.1.0；本地提交 f234553 + tag v0.1.0（远程推送因网络不可达未完成，待网络恢复）| [notes/2026-09-09.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-09.md) |
+| 09-10 | 第二轮全面审计（后端/前端/Skill） | 修复 12 项（🔴2：上轮幂等修复被误改为无锁直写 map、前端幂等键复用吞掉重触发；🟠3：retention 软删 Topic 永不清理、铃铛红点滞留、长轮询 toast 风暴；🟡7）；Skill 修复示例 11 printf 与 validate_dev.py 三处；验证 5 命令全绿 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 第四轮全面审计 + 运行状态测试 | 修复 15 项（🟠4：danger 确认丢参数、幂等键 stale 复用、MarkRead TOCTOU→原子 MarkReadToLast、responders null；🟡6/🔵5）；第五阶段运行状态测试 15 项全 PASS（API/浏览器/工具/生命周期）；build/vet/test/-race/pnpm build 全绿 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 第五轮全面审计与全矩阵实测 | 修复 pruneExecutions 排序致逆向淘汰最新执行、显式级联删除 operation_run、前端 URL query 双向联动与判空兜底；15 项全矩阵运行状态测试全绿；服务持续运行 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 第六轮全面审计与实例运行状态实测 | 修复操作历史表格失败展示误显"成功"（Issue 1）、通知中心 URL 参数残留（Issue 2）、OperationsTagInput 重复 key 警告（Issue 3）；制定运行状态测试方案并实机验收 7 项全 PASS；测试服务保持运行 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 最终审计 + 测试 + v0.1.1 发布 | 全量质量门禁通过（build/vet/test-race/pnpm build/version 注入/validate_dev.py 12 示例 0 err 0 warn）；抽查关键修复断言属实；README/升级指南/session-notes 升 v0.1.1；提交 + tag v0.1.1 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 第七轮全量后端钳口（92端点）审计与UX交互深测 | 全量排查 92 后端端点在前端的覆盖与 UX 美学；补齐 EditorTabs 校验、ExtensionLogDialog 清空/删日志、RecentEvents 长轮询滥用修复、formatUptime 杜绝 NaN；92 接口运行测试 100% 通过（92/92 PASS）；Playwright 截取 11 张页面与交互截图 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 第八轮操作中心UX深度优化、扩展跳转、响应者弹窗与底部防遮挡 | 卡片紧凑重构（高减近40%/4列网格）、直达全局扩展编辑页、透出操作ID与Action、响应者弹窗+直达服务扩展Tab（自动激活页签）、pb-20彻底解决底部遮挡；Playwright 23项端到端测试100% PASS | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 第九轮修复启动期生命周期扩展运行时注册缺陷 + v0.1.2 发布 | 修复 `run.go` 在 `bootstrap.Run` 之前未向调度器提前注册配置与扫描运行时的缺陷，解决 pre_start 阶段自定义运行时 RUNTIME_NOT_FOUND；补充集成回归测试；升级发布 v0.1.2 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-10 | 第十轮服务级扩展 SUPD_SERVICE_DIR 注入增强与服务环境适配 + v0.1.3 发布 | 修复 Dispatcher 在调度服务生命周期事件扩展时未计算并注入 `SUPD_SERVICE_DIR` 环境变量的缺陷（对齐规格 §2.2.5 与 Skill 文档）；补充环境变量集成回归测试；构建产物嵌入最新前端；升级发布 v0.1.3 | [notes/2026-09-10.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-10.md) |
+| 09-13 | 运行时与环境日志优化方案定稿 | 190 实例 WARN 归因后定稿：builtin 收敛 bash/sh、env.yaml 缺失全链路静默、runtimes/ 严格扫描（ELF/shebang 分类+点前缀排除）、上传原子化+400 映射、watcher 补 runtimes、WARN 去重、前端去 builtin 兜底；v1 方案经 12 项独立审计修正为 v2.0 落盘 `tmp/运行时与环境日志优化-最终实施方案.md`；**未修改源码**，实施待下发 | [notes/2026-09-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-13.md) |
+| 09-13 | 运行时与环境日志优化-实施完成 | 按方案 §七 全量实施：新增分类器(`runtime_candidate.go`)+WARN 去重(`runtime_dedup.go`)、builtin 收敛 bash/sh、env 缺失静默、上传原子化+400、watcher 补 runtimes、前端去兜底、规格/Skill 同步；实现期修正 PIE 判定（PT_INTERP→PT_DYNAMIC→静态PIE，因 libc 带 INTERP+DF_1_PIE 会漏拒）；全量 build/vet/test/-race/pnpm/validate 12 示例全绿；重新编译 supd 嵌入前端 | [notes/2026-09-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-13.md) |
+| 09-13 | 运行时优化-37项运行测试矩阵补齐 | 方案 §五 A~G 组 37 项真实实例运行测试全部执行通过：builtin 收敛/自动发现严格过滤(9)/config 逃生通道(3)/上传原子化(8)/env 缺失静默(6)/watcher 热更新(4)/WARN 去重(3)；证据 `tmp/运行时优化-运行测试记录-20260913.md`；e2e 实例已停无残留 | [notes/2026-09-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-13.md) |
+| 09-14 | v0.1.4 发布 | 运行时与环境日志优化发布（PATCH）：质量门禁全绿 + 真实实例冒烟通过（builtin 收敛/严格扫描/wasm 400/env 静默/无残留 WARN）；README/version-upgrade-guide/session-notes 升 v0.1.4；提交 + push + tag v0.1.4 | [notes/2026-09-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-14.md) |
 | 12-13 | 虚拟系统与虚拟路径隔离 | 评估并全量实施虚拟系统（`systems/`）与服务虚拟路径（`mounts`）Mount Namespace 隔离方案：新增 `nsenter`/`launcher`/`CommandArgs`/`MountSpec`/`SystemConfig`、扩展继承与 `SUPD_SERVICE_DIR` 重写、watcher 跳过 `rootfs/`、文件白名单边界、`/api/systems` 与 `supd sys` CLI、前端设置页与服务表单隔离区块；全量单测、真实 Linux `CLONE_NEWNS`+`pivot_root` 集成测试与实机 `supd` 运行态 E2E 全部 PASS | [notes/2026-12-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-13.md) |
 | 12-14 | 双引擎全面审计、三轮整改与 v0.2.1 发布 | 升级 `tmp/audit_plan.md` 至 v3.0（18 类 100 项），完成三轮深度审计与全量 P0/P1/P2 修复（含 Token 轮换 `/api/auth/verify` 动态同步、`applyDebounce` 策略切换防 nil panic、PID 1 全局受管 PID 防抢收扩展、`Server.UpdateConfig` 统一刷新、热重载并发竞态消除与前端路由懒加载 0 warning）；全量 16 包 `-race`/隔离 3/3/前端 60/60/Skill 12 示例/实机动态 E2E 全绿；清理审计过程文件并发布 `v0.2.1` | [notes/2026-12-14.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-14.md) |
 | 12-16 | 全面只读审计、全量整改与 v0.2.2 升级 | 按 `tmp/audit_plan.md` 执行 18 类 100 项只读审计（检出 2🔴/18🟠/54🟡/20🔵），逐项核实并全量修复：共享 `DiscoveryResult.Systems` 跨锁竞态、`os.Pipe()` 消除 `cmd.Wait()` 管道竞态、CLI（`import`/`status`/`runtimes`/`root`/`token`）全链路修复、`CronScheduler` 多服务隔离、`PUT /api/services` 校验、前端暗色主题与 `?service=` 路由、`staticcheck` 38→0 警告、CI/Skill 同步；全量 `-race`/静态审计/动态 E2E 全绿并升级至 `v0.2.2` | [notes/2026-12-16.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-16.md) |
@@ -150,13 +125,6 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 - **基线核验**：完成 `2b79ffb` 至当前工作区 68 个变更文件的逐行评估与回归修复（3🔴/9🟠 彻底修复，`concurrency.go` 补持锁 TOCTOU 检查）。
 - **验证全绿**：`go vet ./...`、`staticcheck ./...`、17/17 包单测、`extension -race`（136.605s）、前端 `tsc --strict` + Vitest 19/19 + `pnpm build` + `make verify-embed`（`index-C7aXTIr3.js`）、隔离真实运行 E2E 全项通过、真实 Chrome 159 CDP UI 13/13 通过（0 异常、0 `console.error`、登录后 0 意外 HTTP >=400）。
 - **版本升级**：已按 `version-upgrade-guide.md` 更新 `README.md` 与开发日志至 `v0.4.0`。
-  - 另有 `R-N3`🟡（`A-03-02` 白名单含 `api`/`web`/`ui`/`operation`，规格仅 5 值）、`R-N5`🔵（`P-01-01` 双份错误码映射）、`R-N6`🔵（`A-07-1` grace 分支仍 5s）、`R-N7`🔵（`D-06-02` 扩展导出漏 `-v<version>`）。
-- **覆盖缺口**：**B12 全批次 15 项未落地**（`orphan_reap.go`/`orphan_guard.go`/`proc_snapshot.go` 等 0 行 diff）；`A-08-2` `system_resource_warning` 全仓 0 处；**12 项暂缓未登记 `deviations.md`**（违反 AGENTS §5）。
-- **验证层**：已落地 57 项仅 7 项（12.3%）有仓库内守护；方案点名的 7 个用例全部缺失（嵌套挂载 `unshare`、API `-race`、`stopping` 并发 start、崩溃自愈、删 `service.yaml`、10Hz flush、cron 双 schedule）；`A-05-01` 变异回滚仍 PASS（无守护）。
-- **门禁全绿但未暴露缺陷**：build/vet/staticcheck 0 警告、17/17 包、前端 123/123、`verify-embed` `index-Db8QYl_-.js`、26 错误码、0 SSE、无枚举新增。
-- **后续优先级**：P0 修 R-N1/R-N2/R-N4（各补 1 用例）→ P1 R-N3/R-N7/R-N6/R-N5 → P2 补 7 用例 + B10~B14 缺口 + 12 项台账登记。
-- **产物**：`tmp/audit/修复质量审计报告-2026-12-28.md`、`tmp/audit/results/fix_quality_rescore.py`（可复跑）。
-- **合规**：工作区首末均干净（`git status --porcelain` = 0）；E1 全部 overlay 注入；变异改动经 `git diff --stat` 复核还原；基线 worktree 已 `git worktree remove`。
 
 ### 更早会话重点（2026-12-28：v0.3.8 全量只读审计 63.84/100 + 报告评估与根因/重构分析）
 
@@ -390,8 +358,8 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 - **实施完成（本轮）**：按方案 §七 全量落地。新增 `runtime_candidate.go`（严格分类：普通文件+执行位+ELF 可执行或合法 shebang，点前缀/目录/悬空symlink/wasm/.so 排除，不做架构校验，shebang ≤255B）与 `runtime_dedup.go`（进程内 WARN 去重，race 安全）；`discoverRuntimes` 严格过滤；`RegisterBuiltin` 收敛 bash/sh；`buildMergedEnv` 四加载点缺失 env 静默；上传原子化 + 分类失败 400；watcher 白名单补 `runtimes`；前端 ServiceForm/ServiceDetail 去硬编码兜底、新建扩展默认 runtime 空；规格 §2.5.2/§2.5.4 与 Skill 01/02/06 同步。**实现期修正**：PIE 判定收敛为 PT_INTERP→PT_DYNAMIC→静态PIE（libc.so.6 实测同时带 INTERP+DF_1_PIE 且可执行，旧三信号方案会漏拒共享库）。
 - **验证**：`go build/vet` 0 警告；`go test ./... -count=1` 14 包全 PASS；`go test -race` 受影响 4 包 0 竞态；`pnpm build` 通过；`validate_dev.py` 12 示例 0 err 0 warn；`go build -o supd` 嵌入前端；禁改文件（go.mod/runtime.go/executor.go/interfaces.go/upload.go/run.go/internal/errors）diff 为空。
 - **真实实例冒烟**（auth none, 127.0.0.1:18999）：`/api/runtimes` 仅 bash/sh 且 `default=""`、无 python3/node；runtimes/ 放 shebang/wasm/.DS_Store/子目录 → 仅 shebang 注册为 scan；上传 wasm/纯文本 → 400 INVALID_REQUEST（非 500）；上传合法 shebang → 201 落盘 0755；无 `.supd-tmp-*` 残留；无 env.yaml 服务启动 0 条 `load env file failed`；主日志无 `runtime is not available` WARN。
-- **真实实例运行测试矩阵（本轮补充）**：方案 §五 A~G 组 **37 项全部执行通过**（真实实例 `/tmp/supd-runtime-e2e`，auth none，端口 18998）。代表性证据：A 组 builtin 仅 bash/sh 且无 python3/node；B 组 wasm/.so/文本/无+x/点前缀/目录类零注册零 WARN；C 组 config 逃生通道放行普通文本 runtime 由内核报 exec format error；D 组上传 wasm/.so/文本全 400 INVALID_REQUEST 且旧文件 sha 不变、并发读写无截断；E 组缺失 env 零 WARN 而非法 YAML/非缺失错误 WARN；F 组 runtimes 增删换热更新且已运行服务不重启；G 组 20 次轮询同一不可用 runtime 仅 1 条 WARN、改路径再告警、补文件后 available 且不再告警。证据归档：[运行时优化-运行测试记录-20260913.md](file:///home/qq/Documents/trae_projects/supd/tmp/运行时优化-运行测试记录-20260913.md)。
-- 详细记录：[notes/2026-09-13.md](file:///home/qq/Documents/trae_projects/supd/docs/devlog/notes/2026-09-13.md)
+- **真实实例运行测试矩阵（本轮补充）**：方案 §五 A~G 组 **37 项全部执行通过**（真实实例 `/tmp/supd-runtime-e2e`，auth none，端口 18998）。代表性证据：A 组 builtin 仅 bash/sh 且无 python3/node；B 组 wasm/.so/文本/无+x/点前缀/目录类零注册零 WARN；C 组 config 逃生通道放行普通文本 runtime 由内核报 exec format error；D 组上传 wasm/.so/文本全 400 INVALID_REQUEST 且旧文件 sha 不变、并发读写无截断；E 组缺失 env 零 WARN 而非法 YAML/非缺失错误 WARN；F 组 runtimes 增删换热更新且已运行服务不重启；G 组 20 次轮询同一不可用 runtime 仅 1 条 WARN、改路径再告警、补文件后 available 且不再告警。证据归档：[运行时优化-运行测试记录-20260913.md](file:///mnt/inas/dev/supd/tmp/运行时优化-运行测试记录-20260913.md)。
+- 详细记录：[notes/2026-09-13.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-09-13.md)
 
 ### 更早会话重点：服务级扩展 SUPD_SERVICE_DIR 注入增强与 v0.1.3 发布（2026-09-10）
 

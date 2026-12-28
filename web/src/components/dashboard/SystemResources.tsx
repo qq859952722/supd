@@ -4,7 +4,7 @@ import { apiGet } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Skeleton } from '@/components/ui/Skeleton'
-import { Cpu, MemoryStick, HardDrive, Box, AlertTriangle, Server, Activity, Clock, RefreshCw } from 'lucide-react'
+import { Cpu, MemoryStick, HardDrive, Box, AlertTriangle, Server, Activity, Clock, RefreshCw, Gauge } from 'lucide-react'
 import type { ServicesResponse } from '@/types/service'
 
 interface SystemStatus {
@@ -14,6 +14,7 @@ interface SystemStatus {
   http_listen: string
   auth_mode: string
   cpu_percent?: number
+  load_average?: number[]
   memory_mb?: number
   disk_total_mb?: number
   disk_used_mb?: number
@@ -96,18 +97,32 @@ export function SystemResourcesPanel() {
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between">
+      <CardHeader className="flex flex-row items-center justify-between gap-3">
         <CardTitle>{t.dashboard.systemResources}</CardTitle>
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          disabled={isFetching}
-          className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border-secondary)] px-2 py-1 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
-          title="手动刷新系统资源"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />
-          刷新
-        </button>
+        <div className="flex items-center gap-2">
+          {data?.load_average && data.load_average.length >= 3 && (
+            <div
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-surface-secondary)] px-2.5 py-1 text-xs"
+              title="宿主机 1 分钟 / 5 分钟 / 15 分钟平均负载"
+            >
+              <Gauge className="h-3.5 w-3.5 text-[var(--color-text-tertiary)]" />
+              <span className="text-[var(--color-text-secondary)]">宿主机负载</span>
+              <span className="font-mono font-medium tabular-nums text-[var(--color-text-primary)]">
+                {data.load_average.slice(0, 3).map((v) => v.toFixed(2)).join(' / ')}
+              </span>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            disabled={isFetching}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border-secondary)] px-2 py-1 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
+            title="手动刷新系统资源"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+        </div>
       </CardHeader>
       <CardContent>
         {isError && (

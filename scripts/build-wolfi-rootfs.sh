@@ -10,6 +10,8 @@ set -euo pipefail
 
 OUTPUT="${1:-dist/supd-rootfs-wolfi-glibc-amd64.tar.xz}"
 ARCH="${2:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
+# Wolfi 为滚动发行版，默认使用 :latest 避免硬编码过期 digest 导致 apk 签名失效；
+# 如需可复现构建，可通过 WOLFI_BASE_IMAGE 环境变量覆盖为指定 digest。
 WOLFI_BASE_IMAGE="${WOLFI_BASE_IMAGE:-cgr.dev/chainguard/wolfi-base:latest}"
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then

@@ -1,9 +1,12 @@
 package api
 
 import (
+	"context"
+	"math"
 	"net/http"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/load"
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
 	"github.com/supdorg/supd/internal/guard"
@@ -20,6 +23,7 @@ type SystemStatus struct {
 	AuthMode            string        `json:"auth_mode"`
 	WorkDir             string        `json:"work_dir"`
 	CPU                 float64       `json:"cpu_percent"`
+	LoadAverage         []float64     `json:"load_average,omitempty"`
 	MemoryMB            float64       `json:"memory_mb"`
 	DiskTotalMB         float64       `json:"disk_total_mb"`
 	DiskUsedMB          float64       `json:"disk_used_mb"`
@@ -135,6 +139,18 @@ type diagnosticRuntime struct {
 	Available bool   `json:"available"`
 }
 
+func collectLoadAverage(ctx context.Context) []float64 {
+	avg, err := load.AvgWithContext(ctx)
+	if err != nil || avg == nil {
+		return nil
+	}
+	return []float64{
+		math.Round(avg.Load1*100) / 100,
+		math.Round(avg.Load5*100) / 100,
+		math.Round(avg.Load15*100) / 100,
+	}
+}
+
 // handleSystemStatus GET /api/system/status
 func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	if s.systemProvider == nil {
@@ -152,6 +168,7 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		AuthMode:    status.AuthMode,
 		WorkDir:     status.WorkDir,
 		CPU:         status.CPU,
+		LoadAverage: collectLoadAverage(r.Context()),
 		MemoryMB:    status.MemoryMB,
 		DiskTotalMB: status.DiskTotalMB,
 		DiskUsedMB:  status.DiskUsedMB,
@@ -208,6 +225,7 @@ func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
 			AuthMode:    status.AuthMode,
 			WorkDir:     status.WorkDir,
 			CPU:         status.CPU,
+			LoadAverage: collectLoadAverage(r.Context()),
 			MemoryMB:    status.MemoryMB,
 			DiskTotalMB: status.DiskTotalMB,
 			DiskUsedMB:  status.DiskUsedMB,
