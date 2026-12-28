@@ -19,7 +19,7 @@
    - 脚本通过环境变量 `$SUPD_SERVICE`、`$SUPD_SERVICE_DIR` 读取服务上下文。
    - 避免硬编码端口，优先读取服务环境或配置。
 4. **验证热重载自动注册**：
-   - 新增扩展目录被系统 `fsnotify`（500ms 防抖）自动感知注册，**无需重启 supd** 亦**无需重启运行中的服务**。
+   - 新增扩展目录被系统 `fsnotify`（500ms 防抖；持续高频写入时超过 `DefaultMaxLatency = 2s` 强制 flush）自动感知注册，**无需重启 supd** 亦**无需重启运行中的服务**。
 
 ---
 
@@ -77,7 +77,7 @@
 | `settings.orphan_guard` / `settings.storage_guard` | 热重载，**即时生效** | 实时更新孤儿治理与目录防爆盘策略 |
 | `settings.log_*` / `shutdown_grace_seconds` / `extension_*` / `max_upload_size_mb` / `defaults.restart` | 热重载，**即时生效** | 立即应用于新任务或策略计算 |
 
-> **关键原则**：根据规格说明书，热重载绝不会主动强杀重启正在正常运行的服务进程。命令/身份类变更仅标记为“待重启”，等待用户手动重启后生效（依据 `internal/watch/reload_classifier.go` classifyServiceChange）。
+> **关键原则**：根据规格说明书，热重载绝不会主动强杀重启正在正常运行的服务进程。命令/身份类变更仅标记为“待重启”，等待用户手动重启后生效（依据 `internal/watch/reload_classifier.go` classifyServiceChange）；服务目录仍在但 `service.yaml` 被删除时，保留旧配置并发布 `config_reload_failed` 事件。
 
 ---
 

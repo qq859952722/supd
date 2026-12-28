@@ -96,7 +96,7 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 # 1. on_demand — 手动触发（UI 按钮或 API 调用）
 #    - enabled: false 的扩展不可通过 API/CLI/WebUI 执行（返回 400）
 #    - POST /api/extensions/<name>/run 支持可选 timeout_seconds（正整数，<= 全局硬上限，仅本次生效）
-#    - dry_run=true 会真实执行一次，但不落盘运行日志且不记入运行历史
+#    - dry_run=true 会真实执行一次（保留 4 层 env 合并与 TempEnv），但不落盘运行日志且不记入运行历史
 #    - CLI: supd ext list/show 默认表格输出，传 -o json 输出 JSON；supd orphans clean --all 非交互需加 --yes
 triggers:
   on_demand: true
@@ -177,7 +177,7 @@ triggers:
 | 环境变量名 | 类型 | 适用场景 | 说明与含义 |
 |---|---|---|---|
 | `SUPD_EVENT` | string | 所有扩展 | 触发事件类型（`on_demand` / `on_schedule` / `service_lifecycle` / `supd_lifecycle`） |
-| `SUPD_TRIGGER_SOURCE` | string | 所有扩展 | 触发源标识（`webui` / `cli` / `schedule` / `service_lifecycle` / `supd_lifecycle`） |
+| `SUPD_TRIGGER_SOURCE` | string | 所有扩展 | 触发源标识（`webui` / `cli` / `schedule` / `service_lifecycle` / `supd_lifecycle`；HTTP 请求头 `X-Supd-Trigger-Source` 仅接受 `webui` / `cli`，其余值回落为空，`schedule`/`lifecycle` 仅内部注入） |
 | `SUPD_TRIGGER_TIME` | string | 所有扩展 | 触发时间戳，RFC3339 格式，**固定 CST +08:00 时区**（如 `2026-07-30T15:30:00+08:00`） |
 | `SUPD_TRIGGER_USER` | string | 所有扩展 | 触发用户（API 认证用户或 `system`） |
 | `SUPD_RUN_ID` | string | 所有扩展 | 本次扩展运行的唯一任务 ID（任务历史主键） |
@@ -220,7 +220,7 @@ echo '正常打印执行日志'
 
 ### 协议格式规范
 
-- **`::progress:: <0-100> "<message>"`**：百分比必须为 0-100 整数，消息必须用双引号包裹。
+- **`::progress:: <0-100> "<message>"`**：百分比必须为 0-100 整数，消息必须用双引号包裹；终态结果 `RunResult.Progress` 会回填最后一次解析到的进度值（`extension_completed` / `extension_timeout` 事件载荷附带 `terminal_state`）。
 - **`::result:: <success|warning|error> "<message>"`**：状态严格三选一，消息必须用双引号包裹。
 - **`::notify:: <info|success|warning|error> "<content>"`**：通知中心唯一协议（设计稿 §六.1），仅从 stdout 解析；来源（服务/扩展/action/run_id）由 supd 侧填充，脚本不可伪造，写入操作关联 Topic 或默认服务 Topic。content 所见即所得（首尾双引号内原样保留，不做转义还原）；单行总长超过 **8KB**（8192 字节）不生成通知，整体按截断普通日志处理。
 - **`::result::` 多次输出**：以最后一次为准（一个 run 内允许多次输出 result，最终态用最后一条）。

@@ -102,7 +102,7 @@ description: "supd服务与扩展开发指南。当用户要求开发、修改�
 | **版本号格式** | 必须匹配 `^[0-9]+\.[0-9]+\.[0-9]+$`（三段数字，如 `1.0.0`） |
 | **entry 路径安全** | 禁止 `..`、shell 元字符（``; | & $ ` ( ) { }``）、冗余 `./` 前缀；开发校验还会确认入口文件存在 |
 | **profile 名称** | 必须匹配 `^[a-z][a-z0-9-]*$`，对应 `package.<profile>.yaml` |
-| **数值限制** | fsnotify防抖 `500ms` / stop grace `10s` / 扩展硬上限默认 `1800s`（可由全局设置调整）/ 上传限制 `100MB` / serialize队列上限 `16` / 服务阶段并发上限 `4` / runResults 容量 `500` / notify 协议行长 `8KB` / 单 Topic 保留 `500条`、Topic `30天`、操作执行历史 `30天/200条` |
+| **数值限制** | fsnotify防抖 `500ms`（持续写入最大延迟 `2s`） / stop grace `10s` / 扩展硬上限默认 `1800s`（可由全局设置调整）/ 上传限制默认 `100MB`（`settings.max_upload_size_mb` 范围 `1..1024`） / serialize队列上限 `16` / 服务阶段并发上限 `4` / runResults 容量 `500` / notify 协议行长 `8KB` / 单 Topic 保留 `500条`、Topic `30天`、操作执行历史 `30天/200条` |
 | **禁止引入 / 数据库边界** | 禁止 SSE (Server-Sent Events)、WebSocket、及 Bolt/Badger 等其他数据库；仅允许 SQLite（`modernc.org/sqlite` 纯 Go 驱动）用于通知中心/操作中心持久化（数据库位于 `<baseDir>/data/supd.db`，**不开放脚本访问**，与 AGENTS.md 措辞一致） |
 
 > **⚠️ 底包 libc 兼容性门禁（双向）**：安装、更新服务二进制或切换底包（Alpine↔Debian 容器重建）前后，必须检查二进制 libc/动态加载器要求与底包是否一致（`file`、`readelf -l`、`ldd` 或实际启动验证）：

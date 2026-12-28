@@ -14,7 +14,7 @@ supd 使用 SQLite（纯 Go 驱动）持久化**通知中心**与**操作中心*
 - **现代化桌面 Web UI**：内置 10 Tab 导航 + 顶栏通知铃铛控制面板（最小宽度 1024px），支持服务总览、实时日志流（长轮询实现，无 WebSocket）、Monaco 在线编辑、操作中心、通知中心、虚拟系统管理与进程治理。
 - **服务依赖与状态机**：支持严格的服务启动依赖拓扑图，内置 7 种服务状态与 4 种 Readiness 探针（`fd_notify`、`tcp_check`、`http_check`、`script`）。
 - **虚拟系统与虚拟路径隔离**：基于 Linux Mount Namespace + `pivot_root` 的正交双层隔离（`systems/` 独立持久化 RootFS + `service.yaml` `mounts`/`readonly_host_system`），可在轻量 Alpine 容器内直接运行 Debian/glibc 或多文件生态服务。
-- **容器孤儿治理与目录防爆盘**：内置 `internal/guard` 引擎，容器内自动识别并四维溯源脱离进程组的孤儿进程树（支持自动清理与连带清扫）；单遍 `/proc` 统计多进程整树 PSS 物理内存；零空转唤醒目录空间配额统计与超限告警/停服防爆盘。
+- **容器进程治理与目录防爆盘**：内置 `internal/guard` 引擎，容器内自动识别并四维溯源脱离进程组的脱管进程树（支持自动清理与连带清扫）；单遍 `/proc` 统计多进程整树 PSS 物理内存；零空转唤醒目录空间配额统计与超限告警/停服防爆盘。
 - **操作中心与通知中心**：通过扩展 `actions[].operations` 注册两阶段聚合操作（全局顺序 → 服务有界并行），统一经 stdout `::notify::` 协议持久化通知至 `<baseDir>/data/supd.db`（WAL）。
 - **强大的扩展系统**：
   - 将 hook、定时任务（cron）、生命周期回调和手动触发统一抽象为“扩展（Extension）”。
@@ -134,7 +134,7 @@ readiness:
 - **Readiness** 支持 `fd_notify` / `tcp_check` / `http_check` / `script`。
 - **依赖管理**：可通过 `depends_on: ["other-svc"]` 指定服务启动顺序。
 - **虚拟系统与隔离**：支持 `system`（绑定 `systems/<name>/`）、`mounts`、`readonly_host_system` 及 User/UID 双模式运行身份。
-- **空间配额与孤儿治理**：支持 `max_dir_size_mb`（目录空间配额 MB）、`on_disk_exceeded`（`alert` / `stop`）与 `orphan_policy`（`inherit` / `ignore`），均可在 Web UI 服务表单可视化配置。
+- **空间配额与进程治理**：支持 `max_dir_size_mb`（目录空间配额 MB）、`on_disk_exceeded`（`alert` / `stop`）与 `orphan_policy`（`inherit` / `ignore`），均可在 Web UI 服务表单可视化配置。
 
 ### 2. 扩展 (Extension)
 
@@ -197,10 +197,10 @@ triggers:
 ./supd sys rm <名称> [-f|--force]
 ./supd sys shell <名称>           # 进入虚拟系统交互维护 Shell
 
-# 容器孤儿进程治理
-./supd orphans [list]             # 查看容器环境与孤儿进程树列表
-./supd orphans kill <pid> [-f]    # 终止指定孤儿进程树
-./supd orphans clean [--all] [-f] # 批量清理残留孤儿进程
+# 容器进程治理
+./supd orphans [list]             # 查看容器环境与脱管进程树列表
+./supd orphans kill <pid> [-f]    # 终止指定脱管进程树
+./supd orphans clean [--all] [-f] # 批量清理（默认 scope=residual 仅清理已停服务残留；--all 清理全部未豁免进程树）
 
 # 鉴权 Token 管理
 ./supd token generate             # 生成新 Token
@@ -224,7 +224,7 @@ triggers:
 
 ```text
 /etc/supd/                      # 配置与服务定义目录
-├── config.yaml                 # 核心配置（监听端口、鉴权、孤儿治理、目录防爆盘等）
+├── config.yaml                 # 核心配置（监听端口、鉴权、进程治理、目录防爆盘等）
 ├── data/
 │   └── supd.db                 # SQLite WAL 数据库（仅操作中心/通知中心持久化）
 ├── .supd/                      # 内部运行状态（PID 文件、storage_cache.json）
@@ -286,8 +286,8 @@ docker pull ghcr.io/qq859952722/supd:v0.4.0-debian
 
 | 标签 | 基础镜像 | 说明 |
 |------|---------|------|
-| `latest` | Alpine 3.20 | 默认轻量版，适合大多数场景 |
-| `vX.Y.Z` | Alpine 3.20 | 指定版本 Alpine 版 |
+| `latest` | Alpine 3.21 | 默认轻量版，适合大多数场景 |
+| `vX.Y.Z` | Alpine 3.21 | 指定版本 Alpine 版 |
 | `debian` | Debian Bookworm Slim | 最新 Debian 版，glibc 兼容 |
 | `vX.Y.Z-debian` | Debian Bookworm Slim | 指定版本 Debian 版 |
 
@@ -362,7 +362,7 @@ docker run -d --stop-grace-period 30s ...
 | 平台支持 | Linux amd64 / Linux arm64 |
 | 后端语言 | Go 1.26+ |
 | 前端技术栈 | React 19 + TypeScript + Vite + Tailwind CSS 4 |
-| 镜像运行时 | Alpine 3.20 + 内置 tjs (txiki.js) |
+| 镜像运行时 | Alpine 3.21 + 内置 tjs (txiki.js) |
 | 架构约束 | SQLite（仅通知/操作持久化，`<baseDir>/data/supd.db`）、无 WebSocket（长轮询）、单二进制 |
 
 ---

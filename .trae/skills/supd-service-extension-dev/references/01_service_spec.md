@@ -301,7 +301,7 @@ stop:
 ### 3.4 虚拟系统与虚拟路径隔离 (`system` / `mounts` / `readonly_host_system`)
 - `command` 与 `readiness.check` 同时支持 POSIX shell-word 字符串格式（如 `command: bun run server.ts`）与 YAML 数组格式（均直接 `exec`，不经过 `/bin/sh -c`）。
 - `system`: 绑定 `<baseDir>/systems/<name>/` 虚拟系统，与外层 `runtime` 互斥；启用后自动挂载 `services/<svc>` 到虚拟系统内 `/opt/<svc>:rw`，`workdir` 缺省为 `/opt/<svc>`。
-- `mounts`: 服务私有路径映射列表，语法 `<source>:<target>[:ro|rw]`（默认 `rw`；相对源路径基于服务目录且禁止 `..` 逃逸；目标禁止 `/`、`/proc`、`/dev`、`/sys` 及其子路径）；叠加优先级为系统级 `mounts` < 默认 `/opt/<svc>` < 服务级 `mounts`。
+- `mounts`: 服务私有路径映射列表，语法 `<source>:<target>[:ro|rw]`（默认 `rw`；相对源路径基于服务目录且禁止 `..` 逃逸；目标禁止 `/`、`/proc`、`/dev`、`/sys` 及其子路径；`:ro` 会递归 remount 子挂载为只读；相对 `rw` 源目录自动创建时不再跳过含 `.` 的路径名）；叠加优先级为系统级 `mounts` < 默认 `/opt/<svc>` < 服务级 `mounts`。
 - `readonly_host_system`: 仅未配置 `system` 且**至少配置 1 条 `mounts`** 时可用（无 `mounts` 时校验将拒绝），将外层系统目录 remount 为只读防止污染容器镜像层。
 - 依赖 Linux `CAP_SYS_ADMIN`（`docker-compose.yml` 需配置 `cap_add: [SYS_ADMIN]`）；维护虚拟系统使用 `supd sys import/list/clone/rm/shell` 或 Web UI 顶层菜单「虚拟系统」（支持上传 RootFS 压缩包与复制已有系统）。
 - **最佳实践**：
@@ -410,8 +410,8 @@ pending → starting → up → ready → stopping → down
 - `service.yaml` 新增可选字段（均支持热重载立即生效）：
   - `max_dir_size_mb`：服务目录真实物理块（`Blocks*512`）空间配额（MB，0=继承全局或不限）
   - `on_disk_exceeded`：超配额动作，`alert`（默认，发通知并列出 Top 3 占盘子目录）或 `stop`（优雅停服防爆盘）
-  - 配置变更热重载会立即唤醒 StorageGuard 重评配额策略；空闲无新写入的服务不会触发周期性全盘重扫，仅对已从 Discovery 移除的服务清理内存缓存。
+  - 配置变更热重载会立即唤醒 StorageGuard 重评配额策略；空闲无新写入的服务不会触发周期性全盘重扫，仅对已从 Discovery 移除的服务清理内存缓存；支持顶层符号链接服务目录解析扫描，且扫描失败时保留旧值（不覆写为 `0` 或误触发停服）。
   - `orphan_policy`：`inherit`（默认遵循全局 `orphan_guard`）或 `ignore`（豁免运行期脱管辅助进程）
 - `system.yaml` 新增可选字段：
-  - `tmpfs_size_mb`：虚拟系统隔离 `/tmp` tmpfs 内存上限（MB，默认 `512`，防写 `/tmp` 引发物理内存 OOM）
+  - `tmpfs_size_mb`：虚拟系统隔离 `/tmp` tmpfs 内存上限（MB，默认 `512`，防写 `/tmp` 引发物理内存 OOM）；`env` 键/值禁止包含 NUL 字节。
 - 服务进程默认自动注入只读血缘变量 `SUPD_ORIGIN=service:<name>`（启用虚拟系统时附带 `SUPD_VIRTUAL_SYSTEM=<sys>`），扩展进程自动覆盖为 `SUPD_ORIGIN=extension:<name>`。

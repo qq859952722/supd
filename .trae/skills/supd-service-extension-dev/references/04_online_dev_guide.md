@@ -30,7 +30,7 @@
 | `supd run --workdir <path>` | 指定工作目录 |
 | `supd validate [path] [-o json]` | 校验 `config.yaml` 以及工作区下的服务、扩展（支持 `meta.yaml`/`meta.yml` 与软链扩展目录，校验 `name` 与目录名一致）、虚拟系统（`systems/`，拒绝危险 `rootfs` 软链逃逸）与挂载冲突/单文件 `rw` 警告 |
 | `supd sys list/import/clone/rm/shell` | 管理虚拟系统 RootFS：列举、导入 tar 归档（支持 `--description`）、克隆、删除（`-f`）或进入交互维护 Shell |
-| `supd orphans [list\|kill <pid>\|clean]` | 容器孤儿进程治理：查看环境与孤儿进程树（`--refresh`）、终止指定进程树（`-f`）、批量清理（`--all` / `-f`） |
+| `supd orphans [list\|kill <pid>\|clean]` | 容器进程治理：查看环境与脱管进程树（`--refresh`）、终止指定进程树（`-f`）、批量清理（默认 `scope=residual` 仅清理已停服务残留，`--all` 即 `scope=all` 清理全部未豁免进程树，`-f` 强制 SIGKILL） |
 | `supd token generate/show/verify` | Token 管理；`token show` 默认掩码，`--reveal` 显示明文 |
 | `supd runtimes list` | 列出已注册运行时（含 source/available） |
 | `supd runtimes install <name> <path>` | 注册运行时别名（写入 `config.yaml` 的 `runtimes` 映射；支持绝对路径或相对 `<baseDir>` 的路径，不下载二进制） |
@@ -298,6 +298,13 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 > - 服务列表与详情响应均包含 `pending_changes` 字段，供 WebUI 展示“待重启生效”提示。
 > - `GET /api/settings` 与 `POST /api/reload` 响应包含只读 `pending_restart_fields: string[]`（需重启生效的 supd 自身配置项）。
 > - `GET /api/extensions/runs/{run_id}/logs` 响应包含只读 `truncated: bool`（标识 10MB 日志截断）。
+>
+> **v0.4.0 契约同步**：
+> - `POST /api/extensions/{name}/run` 的 `X-Supd-Trigger-Source` 请求头白名单收紧为仅接受 `webui` / `cli`（其他值回落为空，`schedule`/`lifecycle` 仅由内部路径注入）。
+> - `POST /api/services/{name}/start` 在服务处于 `stopping` 或生命周期锁忙时立即返回 `503 SERVICE_BUSY`。
+> - `GET /api/services/{name}/export` 与 `GET /api/extensions/{name}/export` 的 `Content-Disposition` 文件名附带 `-v<version>`（缺失版本时回退 `<name>.tar.gz`）。
+> - `POST /api/systems/import` 拒绝重复 `file` multipart 字段（返回 `400` 并清理临时文件）。
+> - `supd export` 未指定 `-o/--output` 时在错误提示中给出示例命令；`supd status` 表格模式同步输出版本与服务地址。
 
 ### 4.4 服务级扩展 API（`/api/services/{name}/extensions`）
 
