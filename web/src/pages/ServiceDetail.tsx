@@ -31,7 +31,7 @@ import { useTaskToast } from '@/components/ui/TaskToast'
 import { getTaskStatusMeta } from '@/lib/task-status'
 import { EnvParamsDrawer } from '@/components/EnvParamsDrawer'
 import { useHTTPProbe, type ProbedPortInfo } from '@/lib/http-probe'
-import { getErrorMessage } from '@/lib/error-utils'
+import { getErrorMessage, isNotFoundError } from '@/lib/error-utils'
 import { describeSaveFailure } from '@/lib/file-validation'
 import { validateIdentity, parseGroups, parseOptionalID } from '@/lib/identity-validation'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
@@ -344,9 +344,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
         )
         return res.content
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err)
-        const status = (err as { status?: number })?.status
-        if (status === 404 || msg.includes('FILE_NOT_FOUND') || msg.includes('not found') || msg.includes('不存在')) {
+        if (isNotFoundError(err)) {
           return ''
         }
         throw err
@@ -371,7 +369,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   })
 
   // 获取服务级扩展列表（E-EX-06：仅 404 降级为空，其余错误上抛 isError）
-  const { data: serviceExtensions, isError: serviceExtensionsError, error: serviceExtensionsErr } = useQuery({
+  const { data: serviceExtensions, isLoading: serviceExtensionsLoading, isError: serviceExtensionsError, error: serviceExtensionsErr } = useQuery({
     queryKey: ['service-extensions', serviceName],
     queryFn: async () => {
       try {
@@ -1326,16 +1324,24 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
           {/* E-09-001: 顶部工具栏 — 添加扩展按钮 */}
           <div className="flex items-center justify-between mb-3">
             <div className="text-xs text-[var(--color-text-tertiary)]">
-              {extensions.length > 0
-                ? `共 ${extensions.length} 个服务级扩展。触发器列出该扩展所有触发条件；动作按钮可直接运行对应 action。`
-                : '暂无服务级扩展，点击右侧"添加扩展"创建。'}
+              {serviceExtensionsLoading
+                ? '正在加载服务级扩展…'
+                : extensions.length > 0
+                  ? `共 ${extensions.length} 个服务级扩展。触发器列出该扩展所有触发条件；动作按钮可直接运行对应 action。`
+                  : '暂无服务级扩展，点击右侧"添加扩展"创建。'}
             </div>
             <Button variant="primary" size="sm" onClick={handleCreateExtension}>
               <Plus className="h-3.5 w-3.5" />
               添加扩展
             </Button>
           </div>
-          {serviceExtensionsError ? (
+          {serviceExtensionsLoading ? (
+            <Card>
+              <CardContent className="py-8 text-center text-sm text-[var(--color-text-tertiary)]">
+                正在加载扩展列表…
+              </CardContent>
+            </Card>
+          ) : serviceExtensionsError ? (
             <Card>
               <CardContent className="py-8 text-center text-sm text-[var(--color-text-error)]">
                 加载扩展列表失败：{getErrorMessage(serviceExtensionsErr, '未知错误')}

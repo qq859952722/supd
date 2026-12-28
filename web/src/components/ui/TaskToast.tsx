@@ -100,6 +100,7 @@ export function TaskToastProvider({ children }: { children: ReactNode }) {
       if (timeoutSeconds && timeoutSeconds > 0) body.timeout_seconds = timeoutSeconds
       const runPromise = apiPost(url, body)
 
+      const MAX_TASK_TOASTS = 10
       setNotifications((prev) => [
         ...prev,
         {
@@ -108,9 +109,9 @@ export function TaskToastProvider({ children }: { children: ReactNode }) {
           action,
           serviceName,
           dryRun,
-          status: 'pending',
+          status: 'pending' as const,
         },
-      ])
+      ].slice(-MAX_TASK_TOASTS))
 
       runPromise
         .then((result: any) => {
@@ -233,15 +234,19 @@ function TaskToastCard({
 }) {
   const { id, extensionName, action, serviceName, dryRun, status, runId, resultState, resultMsg, resultLevel } = notification
 
-  // running 状态时轮询特定 run_id 获取进度（A-03-001 修复：dry_run 与 404 立即停止轮询）
-  const { data: runData, error: runError } = useQuery({
+  // running 状态时轮询特定 run_id 获取进度（A-03-001：dry_run/404 停轮询；E-08-B：连续失败超限停轮询防假死）
+  const MAX_POLL_FAILURES = 3
+  const { data: runData, error: runError, failureCount } = useQuery({
     queryKey: ['task-run', runId],
     queryFn: () => apiGet<any>(`/api/extensions/runs/${runId}`, undefined, true),
     enabled: status === 'running' && !!runId && !dryRun,
-    retry: (failureCount, err: any) => (err?.status === 404 ? false : failureCount < 2),
+    retry: (fc, err: any) => (err?.status === 404 ? false : fc < 2),
     refetchInterval: (query) => {
       const err = query.state.error as any
       if (err?.status === 404) {
+        return false
+      }
+      if (query.state.errorUpdateCount >= MAX_POLL_FAILURES) {
         return false
       }
       const data = query.state.data
@@ -252,15 +257,17 @@ function TaskToastCard({
     },
   })
 
-  // 检测终态或 404，回调更新通知
+  // 检测终态、404 或连续轮询失败超限，回调更新通知
   useEffect(() => {
     if (status !== 'running') return
     if (runData && TERMINAL_STATES.has(runData.state)) {
       onComplete(id, runData.state, runData.result_msg || '', runData.result_level || '')
     } else if ((runError as any)?.status === 404) {
       onComplete(id, 'canceled', '运行记录不存在或已过期', 'warning')
+    } else if (runError && failureCount >= MAX_POLL_FAILURES) {
+      onComplete(id, 'failed', '轮询任务状态连续失败，请稍后在运行历史中查看结果', 'warning')
     }
-  }, [runData, runError, status, id, onComplete])
+  }, [runData, runError, failureCount, status, id, onComplete])
 
   const isRunning = status === 'pending' || status === 'running'
   const isDone = status === 'done'

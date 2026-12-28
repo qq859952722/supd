@@ -20,7 +20,7 @@ import { useTaskToast } from '@/components/ui/TaskToast'
 import { EnvParamsDrawer } from '@/components/EnvParamsDrawer'
 import { MonacoEditor } from '@/components/editor/MonacoEditor'
 import { t } from '@/lib/i18n'
-import { getErrorMessage } from '@/lib/error-utils'
+import { getErrorMessage, isNotFoundError } from '@/lib/error-utils'
 import { describeSaveFailure } from '@/lib/file-validation'
 import { validateIdentity, parseGroups, parseOptionalID } from '@/lib/identity-validation'
 import { getTaskStatusMeta } from '@/lib/task-status'
@@ -1186,7 +1186,7 @@ export function ConfigTab({
 
 // --- 扩展环境变量可视化编辑 ---
 
-function EnvTab({ name, envPath, service }: { name: string; envPath?: string; service?: string }) {
+export function EnvTab({ name, envPath, service }: { name: string; envPath?: string; service?: string }) {
   const queryClient = useQueryClient()
   // 两个独立状态：yamlContent（YAML 模式编辑）+ editEntries（可视化模式编辑）
   // 不再用 serialize→parse 往返，避免空 key 新增行被丢弃
@@ -1200,14 +1200,17 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
   // 如果没有 env_path，尝试构造路径 extensions/{name}/env.yaml
   const effectivePath = envPath || `extensions/${name}/env.yaml`
 
-  // env.yaml 可能不存在，使用 silent 模式避免弹 toast
-  const { data: fileContent, isLoading } = useQuery({
+  // env.yaml 可能不存在：仅 404/FILE_NOT_FOUND 视为空文件，其余错误上抛 isError 并禁用保存，防止覆盖真实配置
+  const { data: fileContent, isLoading, isError, refetch } = useQuery({
     queryKey: ['extension-env', name, effectivePath],
     queryFn: async () => {
       try {
         return await apiGet<{ path: string; content: string }>('/api/files', { path: effectivePath }, true)
-      } catch {
-        return { path: effectivePath, content: '' }
+      } catch (err: unknown) {
+        if (isNotFoundError(err)) {
+          return { path: effectivePath, content: '' }
+        }
+        throw err
       }
     },
     enabled: !!name,
@@ -1273,8 +1276,9 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
     setEditMode(mode)
   }
 
-  // 保存：根据当前模式取对应内容（E-03-04 校验重复环境变量键）
+  // 保存：根据当前模式取对应内容（E-03-04 校验重复环境变量键；读失败时严禁保存）
   const handleSave = () => {
+    if (isError || !initialized) return
     if (editMode === 'visual') {
       const dupErr = validateEnvEntries(editEntries)
       if (dupErr) {
@@ -1343,6 +1347,21 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
     )
   }
 
+  if (isError) {
+    return (
+      <Card>
+        <CardContent className="py-8 text-center space-y-3">
+          <div className="text-sm text-[var(--color-text-error)]">
+            环境变量文件加载失败，为防止覆盖原文件已禁用保存。
+          </div>
+          <Button size="sm" variant="default" onClick={() => refetch()}>
+            重试
+          </Button>
+        </CardContent>
+      </Card>
+    )
+  }
+
   return (
     <div className="space-y-4">
       {/* 模式切换 + 保存 */}
@@ -1387,7 +1406,7 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
               <MonacoEditor
                 value={yamlContent}
                 onChange={setYamlContent}
-                onSave={(val) => saveMutation.mutate(val)}
+                onSave={(val) => { if (!isError && initialized) saveMutation.mutate(val) }}
                 filename={`${name}-env.yaml`}
                 height="500px"
               />
@@ -1611,6 +1630,7 @@ function EnvTab({ name, envPath, service }: { name: string; envPath?: string; se
 function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
   // 扩展日志视图使用 useExtensionRunLog 本地状态流，不依赖 React Query 缓存
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+  const [visibleCount, setVisibleCount] = useState(50)
 
   // 默认选中最新一条（useEffect 避免渲染中 setState）
   useEffect(() => {
@@ -1644,9 +1664,9 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
           {/* 左侧：运行记录列表 */}
           <div className="w-72 border-r border-[var(--color-border-primary)] overflow-y-auto">
             <div className="sticky top-0 bg-[var(--color-surface-secondary)] border-b border-[var(--color-border-primary)] px-3 py-2 text-xs font-medium text-[var(--color-text-tertiary)]">
-              运行记录 ({tasks.length})
+              运行记录 ({Math.min(visibleCount, tasks.length)} / {tasks.length})
             </div>
-            {tasks.slice(0, 50).map((task) => {
+            {tasks.slice(0, visibleCount).map((task) => {
               const isSelected = task.run_id === selectedRunId
               const taskRunning = task.state === 'running' || task.state === 'pending'
               return (
@@ -1696,6 +1716,17 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
                 </button>
               )
             })}
+            {tasks.length > visibleCount && (
+              <div className="p-2 text-center">
+                <Button
+                  variant="default"
+                  size="sm"
+                  onClick={() => setVisibleCount((c) => c + 50)}
+                >
+                  加载更多（剩余 {tasks.length - visibleCount} 条）
+                </Button>
+              </div>
+            )}
           </div>
 
           {/* 右侧：日志内容 */}
@@ -1773,8 +1804,14 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
 
 export default function ExtensionDetailPage() {
   const { name } = useParams<{ name: string }>()
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams] = useSearchParams()
   const serviceParam = searchParams.get('service') || ''
+  if (!name) return null
+  return <ExtensionDetailPageContent key={`${name}:${serviceParam}`} name={name} serviceParam={serviceParam} />
+}
+
+function ExtensionDetailPageContent({ name, serviceParam }: { name: string; serviceParam: string }) {
+  const [searchParams, setSearchParams] = useSearchParams()
   const initialTab = searchParams.get('tab') || 'overview'
   const [activeTab, setActiveTab] = useState(initialTab)
   useEffect(() => {
@@ -1813,7 +1850,7 @@ export default function ExtensionDetailPage() {
     enabled: !!name,
   })
 
-  const { data: historyData, isLoading: loadingHistory } = useQuery({
+  const { data: historyData, isLoading: loadingHistory, isError: errorHistory, refetch: refetchHistory } = useQuery({
     queryKey: ['extension-runs', name, serviceParam],
     queryFn: () =>
       apiGet<TaskHistory[]>(
@@ -1919,7 +1956,18 @@ export default function ExtensionDetailPage() {
         </TabsContent>
 
         <TabsContent value="history">
-          {loadingHistory ? <SkeletonTable rows={5} cols={5} /> : <HistoryTab tasks={Array.isArray(historyData) ? historyData : []} />}
+          {loadingHistory ? (
+            <SkeletonTable rows={5} cols={5} />
+          ) : errorHistory ? (
+            <Card>
+              <CardContent className="py-8 text-center space-y-3">
+                <div className="text-sm text-[var(--color-text-error)]">运行历史加载失败</div>
+                <Button size="sm" variant="default" onClick={() => refetchHistory()}>重试</Button>
+              </CardContent>
+            </Card>
+          ) : (
+            <HistoryTab tasks={Array.isArray(historyData) ? historyData : []} />
+          )}
         </TabsContent>
       </Tabs>
     </div>

@@ -280,7 +280,7 @@ func detectCommonTopPrefix(f *os.File) (string, error) {
 	first := true
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -349,7 +349,7 @@ func unpackFromReader(r io.Reader, destDir, prefix string) error {
 
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -438,7 +438,7 @@ func ListEntries(r io.Reader) ([]string, error) {
 	const maxArchiveEntries = 10000
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -476,7 +476,7 @@ func FileContentFromArchive(r io.Reader, names []string) (map[string][]byte, err
 	var totalPreviewBytes int64
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

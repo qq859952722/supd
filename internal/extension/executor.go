@@ -26,17 +26,12 @@ import (
 	"github.com/supdorg/supd/internal/stream"
 )
 
-// maxRunResults runResults 容量硬编码上限（设计稿 Phase 0.4；不新增配置字段）。
-const maxRunResults = 500
-
 // Executor 扩展执行器
 // REQ-F-016: 11步执行流程编排
 type Executor struct {
-	logDir      string
-	baseDir     string
-	runResults  map[string]*RunResult // key=runID
-	insertOrder []string              // runID 插入序（用于有界淘汰，最旧在前）
-	mu          sync.RWMutex          // REQ-C-003: runResults 读写互斥
+	logDir  string
+	baseDir string
+	mu      sync.RWMutex // 保护运行期配置与运行时映射读写互斥
 
 	// REQ-F-028, REQ-F-029: runtime 别名解析
 	runtimes              map[string]string // config.yaml 声明的运行时
@@ -132,9 +127,8 @@ func (e *Executor) SetNotifySink(sink notification.NotifySink) {
 // REQ-F-016: 初始化执行器，logDir 为日志根目录（如 /var/log/supd）
 func NewExecutor(logDir, baseDir string) *Executor {
 	return &Executor{
-		logDir:     logDir,
-		baseDir:    baseDir,
-		runResults: make(map[string]*RunResult),
+		logDir:  logDir,
+		baseDir: baseDir,
 	}
 }
 
@@ -646,10 +640,6 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		result.ResultMsg = err.Error()
 		result.ResultLevel = "error"
 		result.FinishedAt = time.Now()
-		// A-03-001 修复：dry_run 失败分支同样跳过 storeResult，不污染运行结果缓存
-		if !tc.DryRun {
-			e.storeResult(result)
-		}
 		slog.Error("extension build context failed",
 			"extension", meta.Name,
 			"run_as", meta.RunAs,
@@ -686,9 +676,6 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 		result.ResultMsg = fmt.Sprintf("start process failed: %v", err)
 		result.ResultLevel = "error"
 		result.FinishedAt = time.Now()
-		if !tc.DryRun {
-			e.storeResult(result)
-		}
 		return result, fmt.Errorf("extension %s: start process failed: %w", meta.Name, err)
 	}
 	e.registerActiveProc(ec.runID, process)
@@ -892,10 +879,6 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 	}
 
 	result.FinishedAt = time.Now()
-	if !tc.DryRun {
-		e.storeResult(result)
-	}
-
 	return result, nil
 }
 
@@ -904,54 +887,6 @@ type waitResult struct {
 	exitCode int
 	signaled bool
 	sig      syscall.Signal
-}
-
-// GetResult 根据 runID 获取运行结果副本（B3-L1：避免并发读取与更新竞态）
-func (e *Executor) GetResult(runID string) *RunResult {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	r := e.runResults[runID]
-	if r == nil {
-		return nil
-	}
-	cp := *r
-	return &cp
-}
-
-// ListResults 列出所有运行结果副本（B3-L1：浅拷贝防止数据竞态）
-func (e *Executor) ListResults() []*RunResult {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	results := make([]*RunResult, 0, len(e.insertOrder))
-	for _, runID := range e.insertOrder {
-		if r, ok := e.runResults[runID]; ok && r != nil {
-			cp := *r
-			results = append(results, &cp)
-		}
-	}
-	return results
-}
-
-// storeResult 存储运行结果（内部方法，加写锁）
-// 有界淘汰：容量达 maxRunResults 时按插入序淘汰最旧记录（设计稿 Phase 0.4）。
-func (e *Executor) storeResult(result *RunResult) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.runResults == nil {
-		e.runResults = make(map[string]*RunResult)
-	}
-	if _, exists := e.runResults[result.RunID]; !exists {
-		// 新 runID：按插入序入队；容量已满时淘汰最旧记录。
-		if len(e.insertOrder) >= maxRunResults && len(e.runResults) >= maxRunResults {
-			oldest := e.insertOrder[0]
-			e.insertOrder = e.insertOrder[1:]
-			delete(e.runResults, oldest)
-		}
-		e.insertOrder = append(e.insertOrder, result.RunID)
-	}
-	e.runResults[result.RunID] = result
 }
 
 // dedupEnvLastWins 按环境变量 key 执行 last-wins 去重，

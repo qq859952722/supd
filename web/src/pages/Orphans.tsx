@@ -120,7 +120,7 @@ export default function OrphansPage() {
   })
 
   // E-10-01 修复：同页接入存储水位、服务目录物理块占用、Top3 子目录、配额与即时刷新
-  const { data: storageData, isFetching: storageFetching } = useQuery({
+  const { data: storageData, isFetching: storageFetching, isError: storageError, refetch: refetchStorage } = useQuery({
     queryKey: ['system-storage'],
     queryFn: () => apiGet<StorageOverviewResponse>('/api/system/storage', undefined, true),
     refetchInterval: activeTab === 'storage' ? 15_000 : false,
@@ -806,6 +806,8 @@ export default function OrphansPage() {
                       {storageData.partition.level === 'critical' ? '严重' : storageData.partition.level === 'warning' ? '告警' : '正常'}
                     </Badge>
                   </>
+                ) : storageError ? (
+                  <span className="text-[var(--color-text-error)]">分区存储水位加载失败</span>
                 ) : (
                   '正在加载分区存储水位…'
                 )}
@@ -831,7 +833,14 @@ export default function OrphansPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {(storageData?.services ?? []).length === 0 ? (
+                {storageError ? (
+                  <TableRow>
+                    <TableCell colSpan={5} className="text-center py-6 space-y-2">
+                      <div className="text-sm text-[var(--color-text-error)]">加载服务存储数据失败</div>
+                      <Button size="sm" variant="default" onClick={() => refetchStorage()}>重试</Button>
+                    </TableCell>
+                  </TableRow>
+                ) : (storageData?.services ?? []).length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={5} className="text-center text-sm text-[var(--color-text-tertiary)] py-6">
                       暂无服务存储数据

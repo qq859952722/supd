@@ -100,12 +100,8 @@ func mergeServiceYAMLAST(existingYAML []byte, req CreateServiceRequest, rawField
 		}
 	}
 	if !canMerge {
-		// 现有文件不存在或损坏时回退干净重建（autostart==nil 不写 null）
-		clean := serviceRequestToConfig(req)
-		if req.Autostart == nil {
-			delete(clean, "autostart")
-		}
-		return yaml.Marshal(clean)
+		// 现有文件不存在或损坏时回退干净重建（serviceRequestToConfig 已确保 autostart==nil 不写 null）
+		return yaml.Marshal(serviceRequestToConfig(req))
 	}
 
 	root := doc.Content[0]

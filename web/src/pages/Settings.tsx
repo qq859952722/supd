@@ -116,7 +116,7 @@ interface ReloadResponse {
 function ReloadConfigButton() {
   const queryClient = useQueryClient()
   const reloadMutation = useMutation({
-    mutationFn: () => apiPost<ReloadResponse>('/api/reload'),
+    mutationFn: () => apiPost<ReloadResponse>('/api/reload', undefined, true),
     onSuccess: (data) => {
       if (data.status === 'partial') {
         toast.warning(`配置重载完成（部分错误）：${data.scan_errors} 个错误`)
@@ -1169,7 +1169,7 @@ function RuntimeSettings() {
   const [uploadFile, setUploadFile] = useState<File | null>(null)
   const uploadFileInputRef = useRef<HTMLInputElement>(null)
 
-  const { data: runtimesData, isLoading } = useQuery({
+  const { data: runtimesData, isLoading, isError: runtimesError, refetch: refetchRuntimes } = useQuery({
     queryKey: ['settings-runtimes'],
     queryFn: () => apiGet<RuntimesResponse>('/api/runtimes', undefined, true),
   })
@@ -1264,6 +1264,11 @@ function RuntimeSettings() {
       <CardContent className="space-y-4">
         {isLoading ? (
           <p className="text-sm text-[var(--color-text-tertiary)]">{t.common.loading}</p>
+        ) : runtimesError ? (
+          <div className="flex items-center justify-between rounded border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-3 py-2 text-sm text-[var(--color-text-error)]">
+            <span>加载运行时列表失败</span>
+            <Button size="sm" variant="default" onClick={() => refetchRuntimes()}>重试</Button>
+          </div>
         ) : runtimes.length === 0 ? (
           <p className="text-sm text-[var(--color-text-tertiary)]">暂无运行时</p>
         ) : (

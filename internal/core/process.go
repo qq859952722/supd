@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,29 @@ import (
 	"syscall"
 	"time"
 )
+
+// 进程启停哨兵错误，供 API/CLI 层通过 errors.Is 精确归因（禁止文本子串匹配）。
+var (
+	ErrServiceAlreadyRunning = errors.New("service is already running")
+	ErrWorkdirNotFound       = errors.New("working directory not found")
+	ErrExecutableNotFound    = errors.New("executable not found")
+)
+
+func classifyStartError(name string, prefix string, dir string, err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Op == "chdir" && errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("process %s: %s: %w: %w", name, prefix, ErrWorkdirNotFound, err)
+	}
+	if errors.Is(err, os.ErrNotExist) && dir != "" {
+		if _, statErr := os.Stat(dir); statErr != nil && errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("process %s: %s: %w: %w", name, prefix, ErrWorkdirNotFound, err)
+		}
+	}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("process %s: %s: %w: %w", name, prefix, ErrExecutableNotFound, err)
+	}
+	return fmt.Errorf("process %s: %s: %w", name, prefix, err)
+}
 
 // managedPIDRegistry 记录由 core.StartProcess / StartIsolatedProcess 启动的受管子进程 PID
 // （含服务、扩展等），防止 PID 1 ZombieReaper 抢先 Wait4 收割导致 exec.Cmd.Wait() 报 ECHILD（A-13-001 修复）。
@@ -204,7 +228,7 @@ func StartProcess(name string, command []string, env []string, dir string, crede
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
-		return nil, fmt.Errorf("process %s: start failed: %w", name, err)
+		return nil, classifyStartError(name, "start failed", dir, err)
 	}
 	RegisterManagedPID(cmd.Process.Pid)
 	managedSpawnMu.RUnlock()

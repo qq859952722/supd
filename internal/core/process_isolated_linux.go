@@ -61,7 +61,7 @@ func StartIsolatedProcess(name string, spec nsenter.IsolationSpec, extraFiles ..
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
-		return nil, fmt.Errorf("process %s: start isolated failed: %w", name, err)
+		return nil, classifyStartError(name, "start isolated failed", "", err)
 	}
 	RegisterManagedPID(cmd.Process.Pid)
 	managedSpawnMu.RUnlock()

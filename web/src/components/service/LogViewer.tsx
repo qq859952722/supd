@@ -245,7 +245,13 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
             暂无日志记录
           </div>
         ) : (
-          filteredLogs.slice(-1000).map((log, idx) => {
+          <>
+            {filteredLogs.length > 1000 && (
+              <div className="mb-2 rounded border border-[var(--color-border-secondary)] bg-[var(--color-surface-secondary)] px-2.5 py-1 text-[11px] text-[var(--color-text-tertiary)]">
+                共 {filteredLogs.length} 条匹配日志，当前展示最新 1000 条（可通过筛选或搜索缩小范围）
+              </div>
+            )}
+            {filteredLogs.slice(-1000).map((log, idx) => {
             const time = new Date(log.timestamp * 1000)
             const timeStr = `${time.getHours().toString().padStart(2, '0')}:${time.getMinutes().toString().padStart(2, '0')}:${time.getSeconds().toString().padStart(2, '0')}`
             return (
@@ -262,7 +268,8 @@ export function LogViewer({ serviceName, logs: externalLogs }: LogViewerProps) {
                 <span className="text-[var(--color-text-primary)] break-all">{log.message}</span>
               </div>
             )
-          })
+          })}
+          </>
         )}
       </div>
       {/* E-05-02 修复：向上滚动后展示“回到最新”按钮 */}

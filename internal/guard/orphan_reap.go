@@ -2,6 +2,7 @@ package guard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -571,6 +572,9 @@ func (g *OrphanGuard) executeBatchKill(trees []OrphanProcessTree, force bool, ti
 	return g.executeBatchKillCtx(context.Background(), trees, force, timeout, action, reason)
 }
 
+// errOrphanAlreadyKilling 表示该孤儿树根正由另一并发路径执行查杀，调用方应计入 Skipped 而非 Killed。
+var errOrphanAlreadyKilling = errors.New("orphan process tree is already being killed")
+
 func (g *OrphanGuard) executeBatchKillCtx(ctx context.Context, trees []OrphanProcessTree, force bool, timeout time.Duration, action, reason string) KillResult {
 	res := KillResult{Requested: len(trees)}
 	for _, t := range trees {
@@ -579,6 +583,9 @@ func (g *OrphanGuard) executeBatchKillCtx(ctx context.Context, trees []OrphanPro
 		}
 		if err := g.killSingleOrphanTreeCtx(ctx, t, force, timeout); err != nil {
 			res.Skipped++
+			if errors.Is(err, errOrphanAlreadyKilling) {
+				continue
+			}
 			res.Errors = append(res.Errors, fmt.Sprintf("PID %d: %v", t.PID, err))
 			g.recordAudit(OrphanAuditEntry{
 				Time:          time.Now().Format(time.RFC3339),
@@ -634,7 +641,7 @@ func (g *OrphanGuard) killSingleOrphanTreeCtx(ctx context.Context, tree OrphanPr
 	}
 	if g.killingPIDs[tree.PID] {
 		g.mu.Unlock()
-		return nil
+		return errOrphanAlreadyKilling
 	}
 	g.killingPIDs[tree.PID] = true
 	g.mu.Unlock()

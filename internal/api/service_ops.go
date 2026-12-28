@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -82,11 +83,13 @@ func (s *Server) handleStartService(w http.ResponseWriter, r *http.Request) {
 			respondProviderError(w, err)
 			return
 		}
-		// 区分"服务已运行"（409 Conflict）、"命令不存在"（400）和其他启动失败（500）
-		errMsg := err.Error()
-		if strings.Contains(errMsg, "already running") {
-			respondError(w, errors.ErrServiceRunning, errMsg)
-		} else if strings.Contains(errMsg, "no such file") || strings.Contains(errMsg, "executable file not found") {
+		// 区分"服务已运行"（409 Conflict）、"工作目录/命令不存在"（400）和其他启动失败（500）
+		if stderrors.Is(err, core.ErrServiceAlreadyRunning) {
+			respondError(w, errors.ErrServiceRunning, err.Error())
+		} else if stderrors.Is(err, core.ErrWorkdirNotFound) {
+			slog.Warn("start service failed: working directory not found", "service", name, "error", err)
+			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("failed to start service %s: working directory not found", name))
+		} else if stderrors.Is(err, core.ErrExecutableNotFound) || stderrors.Is(err, exec.ErrNotFound) {
 			// N-01-I3 / H-04-1 修复：命令不存在属于配置错误，返回 400 且脱敏宿主机绝对路径
 			slog.Warn("start service failed: executable not found", "service", name, "error", err)
 			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("failed to start service %s: executable not found", name))

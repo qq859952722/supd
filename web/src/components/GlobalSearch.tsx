@@ -156,7 +156,25 @@ export function GlobalSearch({ open, onClose, onSearch, onSelect }: GlobalSearch
       <div className="absolute inset-0 bg-black/50" onClick={onClose} />
 
       {/* 搜索面板 */}
-      <div className="relative mx-auto mt-[15vh] max-w-xl">
+      <div
+        className="relative mx-auto mt-[15vh] max-w-xl"
+        onKeyDown={(e) => {
+          if (e.key !== 'Tab') return
+          const focusables = e.currentTarget.querySelectorAll<HTMLElement>(
+            'input, button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          )
+          if (focusables.length === 0) return
+          const first = focusables[0]!
+          const last = focusables[focusables.length - 1]!
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault()
+            last.focus()
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault()
+            first.focus()
+          }
+        }}
+      >
         <div className="overflow-hidden rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-primary)] shadow-lg">
           {/* 搜索输入框 */}
           <div className="flex items-center border-b border-[var(--color-border-primary)] px-3">
@@ -164,6 +182,10 @@ export function GlobalSearch({ open, onClose, onSearch, onSelect }: GlobalSearch
             <input
               ref={inputRef}
               type="text"
+              role="combobox"
+              aria-expanded={results.length > 0}
+              aria-controls="global-search-listbox"
+              aria-activedescendant={activeIndex >= 0 && activeIndex < results.length ? `global-search-opt-${activeIndex}` : undefined}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleKeyDown}
@@ -183,7 +205,7 @@ export function GlobalSearch({ open, onClose, onSearch, onSelect }: GlobalSearch
 
           {/* 搜索结果 */}
           {query.trim() && (
-            <div ref={listRef} className="max-h-[400px] overflow-y-auto p-2">
+            <div ref={listRef} id="global-search-listbox" role="listbox" className="max-h-[400px] overflow-y-auto p-2">
               {results.length === 0 ? (
                 <div className="py-8 text-center text-sm text-[var(--color-text-tertiary)]">
                   {t.search.noResults}
@@ -194,6 +216,9 @@ export function GlobalSearch({ open, onClose, onSearch, onSelect }: GlobalSearch
                   return (
                     <button
                       key={item.id}
+                      id={`global-search-opt-${index}`}
+                      role="option"
+                      aria-selected={index === activeIndex}
                       data-search-item
                       onClick={() => handleSelect(item)}
                       onMouseEnter={() => setActiveIndex(index)}

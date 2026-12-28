@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -23,6 +24,9 @@ const (
 	maxDirScanInodes   = 100_000
 	maxDirScanDuration = 3 * time.Second
 )
+
+// ErrServicesProviderUnavailable 当 StorageGuard 未注入服务列表 provider 时返回。
+var ErrServicesProviderUnavailable = errors.New("services provider unavailable")
 
 // SubdirUsage 服务目录下占用最高的子目录摘要。
 type SubdirUsage struct {
@@ -614,7 +618,7 @@ func (sg *StorageGuard) RefreshServiceCtx(ctx context.Context, serviceName strin
 		ctx = context.Background()
 	}
 	if sg.hooks.GetServices == nil {
-		return nil, fmt.Errorf("services provider unavailable")
+		return nil, ErrServicesProviderUnavailable
 	}
 	services := sg.hooks.GetServices()
 	if serviceName != "" {

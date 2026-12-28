@@ -24,7 +24,7 @@ jobs:
       - name: 设置 Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.26.x'
+          go-version-file: go.mod
           cache: true
 
       - name: 准备前端占位目录（供 //go:embed 编译）

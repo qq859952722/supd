@@ -1124,7 +1124,7 @@ func (b *Bootstrap) cleanupFailedReadiness(name string, sm *StateMachine, proc *
 	}
 	if proc != nil {
 		if err := proc.KillProcessGroup(); err != nil {
-			slog.Warn("KillProcessGroup failed after "+reason, "service", name, "error", err)
+			slog.Warn("KillProcessGroup failed", "reason", reason, "service", name, "error", err)
 		}
 		waitDone := make(chan struct{})
 		go func() {
@@ -1152,7 +1152,7 @@ func (b *Bootstrap) cleanupFailedReadiness(name string, sm *StateMachine, proc *
 	b.loggersMu.Unlock()
 	if staleLogger != nil {
 		if cerr := staleLogger.Close(); cerr != nil {
-			slog.Warn("close service logger after "+reason+" failed", "service", name, "error", cerr)
+			slog.Warn("close service logger failed", "reason", reason, "service", name, "error", cerr)
 		}
 	}
 }

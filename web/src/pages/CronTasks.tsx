@@ -329,7 +329,7 @@ export default function CronTasksPage() {
   })
 
   // REQ-D-004: 获取定时任务运行历史
-  const { data: historyData } = useQuery({
+  const { data: historyData, isLoading: historyLoading, isError: historyError, refetch: refetchHistory } = useQuery({
     queryKey: ['cron-history'],
     queryFn: () => apiGet<RunResult[] | null>('/api/cron/history'),
   })
@@ -749,6 +749,15 @@ export default function CronTasksPage() {
                                     ))}
                                   </TableBody>
                                 </Table>
+                              </div>
+                            ) : historyLoading ? (
+                              <div className="py-4 text-center text-xs text-[var(--color-text-tertiary)]">
+                                {t.common.loading}
+                              </div>
+                            ) : historyError ? (
+                              <div className="py-4 flex items-center justify-center gap-2 text-xs text-[var(--color-text-error)]">
+                                <span>加载执行历史失败</span>
+                                <Button variant="default" size="sm" onClick={() => refetchHistory()}>重试</Button>
                               </div>
                             ) : (
                               <div className="py-4 text-center text-xs text-[var(--color-text-tertiary)]">

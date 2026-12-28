@@ -199,7 +199,8 @@ func RunSupervisor(
 	if sourceTag == "api" {
 		sourceTag = "api-started"
 	}
-	slog.Debug("process exited ("+sourceTag+")",
+	slog.Debug("process exited",
+		"source", sourceTag,
 		"service", name,
 		"exitCode", exitCode,
 		"signaled", signaled,
@@ -231,16 +232,16 @@ func RunSupervisor(
 
 	// 5. 退避等待（可被 ctx 中断）
 	delay := engine.BackoffDuration()
-	slog.Info("restarting service after unexpected exit ("+sourceTag+")",
-		"service", name, "attempt", engine.Retries(), "delay", delay)
+	slog.Info("restarting service after unexpected exit",
+		"source", sourceTag, "service", name, "attempt", engine.Retries(), "delay", delay)
 	if !doBackoff(ctx, sm, name, delay) {
 		return // ctx 取消，stopping→down 已处理
 	}
 
 	// 6. 退避后再次检查（等待期间可能被手动停止）
 	if sm.Current() != StateStarting {
-		slog.Info("service state changed during backoff, skip restart ("+sourceTag+")",
-			"service", name, "state", sm.Current())
+		slog.Info("service state changed during backoff, skip restart",
+			"source", sourceTag, "service", name, "state", sm.Current())
 		return
 	}
 
@@ -400,8 +401,8 @@ func restartProcessLocked(ctx context.Context, name, sourceTag string, svcEntry 
 	defer unlock()
 	// A-07-1 修复：持锁后二次校验 ctx 与状态，消除退避后锁外检查窗口内的停止/重启竞态。
 	if ctx.Err() != nil || sm.Current() != StateStarting {
-		slog.Info("service state changed before restart lock acquired, skip restart ("+sourceTag+")",
-			"service", name, "state", sm.Current())
+		slog.Info("service state changed before restart lock acquired, skip restart",
+			"source", sourceTag, "service", name, "state", sm.Current())
 		return nil, nil, false
 	}
 	return doRestartProcess(name, svcEntry, sm, engine, callbacks, onRegistered)

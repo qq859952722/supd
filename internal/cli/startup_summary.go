@@ -22,6 +22,7 @@ type startupSummary struct {
 	GOOS              string
 	GOArch            string
 	PID               int
+	IdentityMode      string // "root" | "non-root"
 	WorkDir           string
 	ConfigPath        string
 	LogDir            string
@@ -43,6 +44,9 @@ func formatStartupSummary(s startupSummary) string {
 	fmt.Fprintf(&b, "supd %s (build %s, %s %s/%s)\n",
 		s.Version, s.BuildTime, s.GoVersion, s.GOOS, s.GOArch)
 	fmt.Fprintf(&b, "  pid:        %d\n", s.PID)
+	if s.IdentityMode != "" {
+		fmt.Fprintf(&b, "  identity:   %s\n", s.IdentityMode)
+	}
 	fmt.Fprintf(&b, "  workdir:    %s\n", s.WorkDir)
 	fmt.Fprintf(&b, "  config:     %s\n", s.ConfigPath)
 	fmt.Fprintf(&b, "  log dir:    %s\n", s.LogDir)
@@ -88,6 +92,7 @@ func logStartupSummary(s startupSummary) {
 		"go_version", s.GoVersion,
 		"os_arch", s.GOOS+"/"+s.GOArch,
 		"pid", s.PID,
+		"identity_mode", s.IdentityMode,
 		"workdir", s.WorkDir,
 		"config", s.ConfigPath,
 		"log_dir", s.LogDir,
@@ -112,8 +117,9 @@ func buildStartupSummary(version, buildTime, workDir, cfgPath, logDir string, no
 		GoVersion:  runtime.Version(),
 		GOOS:       runtime.GOOS,
 		GOArch:     runtime.GOARCH,
-		PID:        os.Getpid(),
-		WorkDir:    workDir,
+		PID:          os.Getpid(),
+		IdentityMode: config.CapabilitiesFor(os.Geteuid()).Mode,
+		WorkDir:      workDir,
 		ConfigPath: cfgPath,
 		LogDir:     logDir,
 	}

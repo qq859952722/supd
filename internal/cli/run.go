@@ -40,6 +40,7 @@ var (
 var runCmd = &cobra.Command{
 	Use:   "run",
 	Short: "启动 supd 监督器",
+	Args:  maximumNArgs(0),
 	Long:  "启动 supd 进程监督器。若工作目录不存在，自动调用 init 流程。",
 	Example: `  # 启动监督器（使用默认工作目录与默认监听 :7979）
   supd run
@@ -76,7 +77,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 	if tz != "Asia/Shanghai" {
 		// F-05-001 修复：明确提示双时区语义（cron 调度与 SUPD_TRIGGER_TIME 按规格固定 Asia/Shanghai）
-		slog.Info("时区配置提示：日志使用 TZ="+tz+"，但 cron 调度与 SUPD_TRIGGER_TIME 固定为 Asia/Shanghai")
+		slog.Info("时区配置提示：日志使用自定义 TZ，但 cron 调度与 SUPD_TRIGGER_TIME 固定为 Asia/Shanghai", "tz", tz)
 	}
 
 	dir := getWorkDir()
@@ -321,6 +322,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 	ensureBuiltinTjsLink(dir)
 	// 在 discovery/watcher 启动前恢复被异常中断的目录导入事务。
 	api.RecoverInterruptedImports(dir)
+	// 规格 §8.5：启动时检测有效用户，非 root 时记录警告并列出受限功能
+	if idCaps := config.CapabilitiesFor(os.Geteuid()); !idCaps.IsRoot {
+		slog.Warn("以非 root 身份运行 supd，部分能力受限",
+			"euid", idCaps.EUID,
+			"identity_mode", idCaps.Mode,
+			"restricted", idCaps.RestrictedReasons,
+		)
+	}
+
 	// 提前提升 RLIMIT_NOFILE 与设置 Subreaper，确保 autostart 服务继承高 FD 软限并由 supd 收养启动期孤儿
 	core.BumpNoFileLimit()
 	// WP1-01：--no-pid1 时严格不调用 PR_SET_CHILD_SUBREAPER（对齐规格 §2.1.9）

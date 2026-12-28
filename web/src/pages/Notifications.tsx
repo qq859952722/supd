@@ -106,7 +106,7 @@ export default function NotificationsPage() {
   // 展开详情（seq 正序不可变通知，打开即 markTopicRead）
   const [sinceSeq, setSinceSeq] = useState(0)
   const [accumulated, setAccumulated] = useState<Notification[]>([])
-  const { data: detailData, isFetching: detailFetching } = useQuery({
+  const { data: detailData, isFetching: detailFetching, isError: detailError, refetch: refetchDetail } = useQuery({
     queryKey: ['notification-topic', selectedId, sinceSeq],
     queryFn: () => getNotificationTopic(selectedId!, sinceSeq || undefined, 200),
     enabled: !!selectedId,
@@ -398,6 +398,11 @@ export default function NotificationsPage() {
                         <div className="flex items-center gap-2 py-3 text-sm text-[var(--color-text-tertiary)]">
                           <Loader2 className="h-4 w-4 animate-spin" />
                           {t.common.loading}
+                        </div>
+                      ) : detailError && accumulated.length === 0 ? (
+                        <div className="flex items-center justify-between py-3 text-sm text-[var(--color-text-error)]">
+                          <span>加载通知详情失败</span>
+                          <Button variant="default" size="sm" onClick={() => refetchDetail()}>重试</Button>
                         </div>
                       ) : accumulated.length === 0 ? (
                         <div className="py-3 text-sm text-[var(--color-text-tertiary)]">{t.notifications.noDetail}</div>

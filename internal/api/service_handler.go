@@ -809,7 +809,6 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 		"version":     req.Version,
 		"description": req.Description,
 		"icon":        req.Icon,
-		"autostart":   req.Autostart,
 		"command":     []string(req.Command),
 		"runtime":     req.Runtime,
 		"user":        req.User,
@@ -817,6 +816,9 @@ func serviceRequestToConfig(req CreateServiceRequest) map[string]any {
 		"workdir":     req.Workdir,
 		"depends_on":  req.DependsOn,
 		"tags":        req.Tags,
+	}
+	if req.Autostart != nil {
+		cfg["autostart"] = *req.Autostart
 	}
 	if req.System != "" {
 		cfg["system"] = req.System

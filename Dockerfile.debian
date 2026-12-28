@@ -106,7 +106,9 @@ ENV PATH="/etc/supd/runtimes:${PATH}"
 # 默认时区 Asia/Shanghai（日志时间戳、扩展脚本等容器内进程均按此时区）
 # Go 进程在启动时也会读取 TZ 设置 time.Local；docker run -e TZ=... 可覆盖
 ENV TZ=Asia/Shanghai
-USER supd
+# 默认以 root 运行（与 docker-compose.yml / README / 规格 §2795 推荐一致，支持 run_as 用户切换、dropbear-ssh 与虚拟系统隔离；
+# 如需非 root 最小权限模式，可通过 docker run --user supd 覆盖，supd 将在启动时输出受限能力警告）
+USER root
 EXPOSE 7979 2222
 VOLUME ["/etc/supd", "/var/log/supd"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

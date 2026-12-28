@@ -14,6 +14,7 @@ import (
 var reloadCmd = &cobra.Command{
 	Use:   "reload",
 	Short: "热重载配置",
+	Args:  maximumNArgs(0),
 	Long:  "手动触发配置热重载。通过 HTTP API 调用 POST /api/reload，重新扫描 services/ 与 extensions/ 目录并更新所有 providers。",
 	Example: `  # 手动触发配置热重载
   supd reload`,

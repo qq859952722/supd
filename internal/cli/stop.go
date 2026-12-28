@@ -31,6 +31,16 @@ func init() {
 // runStop 执行 stop 命令
 // REQ-F-039: supd stop <name> / supd stop --all
 func runStop(cmd *cobra.Command, args []string) error {
+	if stopAll && len(args) > 0 {
+		return fmt.Errorf("--all 不能与服务名称同时使用")
+	}
+	if !stopAll && len(args) == 0 {
+		return fmt.Errorf("请指定服务名称或使用 --all")
+	}
+	if len(args) > 1 {
+		return fmt.Errorf("最多指定 1 个服务名称，实际传入 %d 个", len(args))
+	}
+
 	client := getAPIClient()
 	if err := client.CheckSupdRunning(); err != nil {
 		return err
@@ -38,10 +48,6 @@ func runStop(cmd *cobra.Command, args []string) error {
 
 	if stopAll {
 		return stopAllServices(client)
-	}
-
-	if len(args) == 0 {
-		return fmt.Errorf("请指定服务名称或使用 --all")
 	}
 
 	return stopService(client, args[0])

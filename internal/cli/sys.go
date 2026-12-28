@@ -170,7 +170,7 @@ func runSysImport(cmd *cobra.Command, args []string) error {
 		_ = os.RemoveAll(sysDir)
 		return fmt.Errorf("生成 system.yaml 失败: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(sysDir, "system.yaml"), data, 0644); err != nil {
+	if err := atomicWriteFileCLI(filepath.Join(sysDir, "system.yaml"), data, 0644); err != nil {
 		_ = os.RemoveAll(sysDir)
 		return fmt.Errorf("写入 system.yaml 失败: %w", err)
 	}
@@ -215,12 +215,47 @@ func runSysClone(cmd *cobra.Command, args []string) error {
 		_ = os.RemoveAll(dstDir)
 		return fmt.Errorf("生成 system.yaml 失败: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(dstDir, "system.yaml"), data, 0644); err != nil {
+	if err := atomicWriteFileCLI(filepath.Join(dstDir, "system.yaml"), data, 0644); err != nil {
 		_ = os.RemoveAll(dstDir)
 		return fmt.Errorf("写入 system.yaml 失败: %w", err)
 	}
 
 	infof("虚拟系统 %q 已克隆至 %q", srcName, dstName)
+	return nil
+}
+
+func atomicWriteFileCLI(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".system-*.yaml.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 

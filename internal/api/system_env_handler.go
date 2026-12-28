@@ -770,7 +770,7 @@ func (s *Server) handleImportVirtualSystem(w http.ResponseWriter, r *http.Reques
 
 		for {
 			part, err := mr.NextPart()
-			if err == io.EOF {
+			if stderrors.Is(err, io.EOF) {
 				break
 			}
 			if err != nil {

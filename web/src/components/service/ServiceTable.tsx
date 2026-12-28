@@ -16,6 +16,7 @@ import { useNavigate } from 'react-router'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { useHTTPProbe, sortAndLimitPorts, type ProbedPortInfo } from '@/lib/http-probe'
 import { useServiceActions } from '@/hooks/useServiceActions'
+import { ForceStopConfirmDialog } from '@/components/service/ForceStopConfirmDialog'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
 import { getTaskStatusMeta } from '@/lib/task-status'
 
@@ -50,6 +51,7 @@ interface ServiceTableProps {
 
 // 服务操作按钮组
 function ServiceActions({ name, status }: { name: string; status: ServiceState }) {
+  const [confirmForceStop, setConfirmForceStop] = useState(false)
   const isRunning = status === 'up' || status === 'ready' || status === 'starting'
   const isStopped = status === 'pending' || status === 'down' || status === 'failed'
 
@@ -83,13 +85,20 @@ function ServiceActions({ name, status }: { name: string; status: ServiceState }
           清除失败
         </Button>
       )}
-      {/* F-03-002: stopping 状态卡住时提供"强制停止"按钮 */}
+      {/* F-03-002: stopping 状态卡住时提供"强制停止"按钮（规格 §4.1 二次确认弹窗） */}
       {status === 'stopping' && (
-        <Button variant="danger" size="sm" onClick={() => forceStopMutation.mutate()} disabled={forceStopMutation.isPending} title="服务停止超时，发送 SIGKILL 强制终止">
+        <Button variant="danger" size="sm" onClick={() => setConfirmForceStop(true)} disabled={forceStopMutation.isPending} title="服务停止超时，发送 SIGKILL 强制终止">
           {forceStopMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <XCircle className="h-3.5 w-3.5" />}
           强制停止
         </Button>
       )}
+      <ForceStopConfirmDialog
+        open={confirmForceStop}
+        serviceName={name}
+        isPending={forceStopMutation.isPending}
+        onConfirm={() => forceStopMutation.mutate()}
+        onClose={() => setConfirmForceStop(false)}
+      />
     </div>
   )
 }

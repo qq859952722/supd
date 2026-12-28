@@ -19,6 +19,7 @@ var (
 var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "初始化 supd 目录结构",
+	Args:  maximumNArgs(0),
 	Long:  "创建 supd 工作目录的完整结构，包括配置文件、环境变量文件、随机生成的 auth_token，以及覆盖核心特性的示例服务与扩展。",
 	Example: `  # 初始化默认工作目录（当前目录下的 supd_workdir/）
   supd init

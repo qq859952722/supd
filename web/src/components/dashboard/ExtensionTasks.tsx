@@ -65,7 +65,7 @@ export function ExtensionTasks() {
   const completed = allRuns.filter(r => ['success', 'failed', 'timeout', 'canceled', 'killed'].includes(r.state)).slice(0, 5)
   const scheduled = extensions.filter(e => e.enabled && (e.trigger_type === 'on_schedule'))
 
-  const isLoading = extLoading && runsLoading
+  const isLoading = extLoading || runsLoading
   const isError = extError || runsError
 
   return (

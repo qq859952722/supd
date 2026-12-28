@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -168,13 +169,18 @@ func (s *Server) handleRefreshStorage(w http.ResponseWriter, r *http.Request) {
 	if !decodeGuardBody(w, r, &req, true) {
 		return
 	}
-	entries, err := s.storageGuard.RefreshServiceCtx(r.Context(), strings.TrimSpace(req.Service))
+	svc := strings.TrimSpace(req.Service)
+	if svc != "" && !isValidServiceName(svc) {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid service name: %s", svc))
+		return
+	}
+	entries, err := s.storageGuard.RefreshServiceCtx(r.Context(), svc)
 	if err != nil {
 		if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
 			respondError(w, errors.ErrServiceBusy, err.Error())
 			return
 		}
-		if strings.Contains(err.Error(), "unavailable") {
+		if stderrors.Is(err, guard.ErrServicesProviderUnavailable) {
 			respondError(w, errors.ErrInternal, err.Error())
 			return
 		}

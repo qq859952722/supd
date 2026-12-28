@@ -15,6 +15,7 @@ import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
 import { useHTTPProbe, sortAndLimitPorts } from '@/lib/http-probe'
 import { useServiceActions } from '@/hooks/useServiceActions'
+import { ForceStopConfirmDialog } from '@/components/service/ForceStopConfirmDialog'
 import { stateVariantMap, formatUptime } from '@/lib/service-utils'
 import { getTaskStatusMeta } from '@/lib/task-status'
 
@@ -36,6 +37,7 @@ interface ServiceCardProps {
 
 export function ServiceCard({ name, status, uptime, restart_count, icon, tags, cpu_percent, memory_mb, dir_allocated_mb, dir_quota_exceeded, ports, config_errors, pending_changes }: ServiceCardProps) {
   const [showHistory, setShowHistory] = useState(false)
+  const [confirmForceStop, setConfirmForceStop] = useState(false)
   const isRunning = status === 'up' || status === 'ready' || status === 'starting'
   const isStopped = status === 'pending' || status === 'down' || status === 'failed'
   const probedPorts = useHTTPProbe(ports)
@@ -142,9 +144,9 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
                 清除失败
               </Button>
             )}
-            {/* F-03-002: stopping 状态卡住时提供"强制停止"按钮 */}
+            {/* F-03-002: stopping 状态卡住时提供"强制停止"按钮（规格 §4.1 二次确认弹窗） */}
             {status === 'stopping' && (
-              <Button variant="danger" size="sm" onClick={() => forceStopMutation.mutate()} disabled={forceStopMutation.isPending} title="服务停止超时，发送 SIGKILL 强制终止">
+              <Button variant="danger" size="sm" onClick={() => setConfirmForceStop(true)} disabled={forceStopMutation.isPending} title="服务停止超时，发送 SIGKILL 强制终止">
                 {forceStopMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <XCircle className="h-3.5 w-3.5" />}
                 强制停止
               </Button>
@@ -156,6 +158,13 @@ export function ServiceCard({ name, status, uptime, restart_count, icon, tags, c
           </div>
         </CardContent>
       </Card>
+      <ForceStopConfirmDialog
+        open={confirmForceStop}
+        serviceName={name}
+        isPending={forceStopMutation.isPending}
+        onConfirm={() => forceStopMutation.mutate()}
+        onClose={() => setConfirmForceStop(false)}
+      />
       {showHistory && (
         <ServiceCardHistoryDialog serviceName={name} onClose={() => setShowHistory(false)} />
       )}

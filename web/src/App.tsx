@@ -261,7 +261,7 @@ function AppLayout() {
       progress?: number
       started_at: string
       finished_at?: string
-    }>>('/api/extensions/runs?include_recent=false', undefined, true),
+    }>>('/api/extensions/runs?include_recent=true&limit=20', undefined, true),
     // G-03-001 修复：仅在存在运行/排队任务时 3s 轮询，空闲时降频至 15s 减轻全局载荷
     refetchInterval: (query) => {
       const list = query.state.data

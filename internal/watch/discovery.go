@@ -201,11 +201,11 @@ func ResolveEntryDir(baseDir, parentDir string, entry os.DirEntry) (string, bool
 	fullPath := filepath.Join(parentDir, entry.Name())
 	resolved, err := filepath.EvalSymlinks(fullPath)
 	if err != nil {
-		return "", false, fmt.Errorf("invalid symlink directory: %v", err)
+		return "", false, fmt.Errorf("invalid symlink directory: %w", err)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", false, fmt.Errorf("stat symlink target failed: %v", err)
+		return "", false, fmt.Errorf("stat symlink target failed: %w", err)
 	}
 	if !info.IsDir() {
 		return "", false, nil

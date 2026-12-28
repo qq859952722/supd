@@ -12,6 +12,7 @@ import (
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/logging"
+	"github.com/supdorg/supd/internal/nsenter"
 )
 
 // helper: 创建临时测试脚本
@@ -467,78 +468,6 @@ echo "line3"
 	}
 }
 
-// TestGetResult 测试结果查询
-// REQ-F-016: GetResult 查询任务状态
-func TestGetResult(t *testing.T) {
-	tmpDir := t.TempDir()
-	logDir := filepath.Join(tmpDir, "log")
-	scriptPath := createTestScript(t, tmpDir, "simple.sh", "echo hello")
-
-	executor := NewExecutor(logDir, tmpDir)
-	meta := testMeta("test-ext", scriptPath)
-	tc := TriggerContext{
-		EventType:     "on_demand",
-		TriggerSource: "cli",
-		TriggerUser:   "test-user",
-		ActionID:      "run",
-	}
-
-	result, err := executor.Execute(context.Background(), meta, tc, nil, 1800, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// 通过 GetResult 查询
-	stored := executor.GetResult(result.RunID)
-	if stored == nil {
-		t.Fatal("expected result to be stored")
-	}
-	if stored.RunID != result.RunID {
-		t.Errorf("expected run ID %s, got %s", result.RunID, stored.RunID)
-	}
-	if stored.State != result.State {
-		t.Errorf("expected state %s, got %s", result.State, stored.State)
-	}
-
-	// 查询不存在的 runID
-	missing := executor.GetResult("nonexistent")
-	if missing != nil {
-		t.Error("expected nil for nonexistent run ID")
-	}
-}
-
-// TestListResults 测试列出所有结果
-// REQ-F-016: ListResults 列出所有任务状态
-func TestListResults(t *testing.T) {
-	tmpDir := t.TempDir()
-	logDir := filepath.Join(tmpDir, "log")
-	scriptPath := createTestScript(t, tmpDir, "simple.sh", "echo hello")
-
-	executor := NewExecutor(logDir, tmpDir)
-	meta := testMeta("test-ext", scriptPath)
-	tc := TriggerContext{
-		EventType:     "on_demand",
-		TriggerSource: "cli",
-		TriggerUser:   "test-user",
-		ActionID:      "run",
-	}
-
-	result1, _ := executor.Execute(context.Background(), meta, tc, nil, 1800, nil)
-	result2, _ := executor.Execute(context.Background(), meta, tc, nil, 1800, nil)
-
-	results := executor.ListResults()
-	if len(results) != 2 {
-		t.Errorf("expected 2 results, got %d", len(results))
-	}
-
-	ids := map[string]bool{result1.RunID: true, result2.RunID: true}
-	for _, r := range results {
-		if !ids[r.RunID] {
-			t.Errorf("unexpected run ID %s", r.RunID)
-		}
-	}
-}
-
 // TestTaskStateConstants 测试7种任务状态常量
 // REQ-F-016, 2.2.10: 7种任务状态锁定
 func TestTaskStateConstants(t *testing.T) {
@@ -818,8 +747,11 @@ done
 	}
 }
 
-// 确保测试脚本存在
+// 确保测试脚本存在（nsenter 隔离 reexec 子进程不检查宿主 sh）
 func init() {
+	if len(os.Args) > 1 && os.Args[1] == nsenter.ReexecArg {
+		return
+	}
 	// 确保 sh 可用
 	if _, err := exec.LookPath("sh"); err != nil {
 		panic("sh not found in PATH")

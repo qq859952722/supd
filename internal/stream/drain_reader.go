@@ -5,6 +5,7 @@ package stream
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"strings"
 )
@@ -44,7 +45,7 @@ func ReadLines(r io.Reader, limit int, fn func(line string)) error {
 					overflow = true
 				}
 			}
-			if err == bufio.ErrBufferFull {
+			if errors.Is(err, bufio.ErrBufferFull) {
 				continue
 			}
 			if buf.Len() > 0 {
@@ -56,7 +57,7 @@ func ReadLines(r io.Reader, limit int, fn func(line string)) error {
 				}
 			}
 			if err != nil {
-				if err == io.EOF {
+				if errors.Is(err, io.EOF) {
 					return nil
 				}
 				return err

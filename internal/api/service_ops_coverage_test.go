@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -60,17 +61,24 @@ func TestStartService(t *testing.T) {
 	}
 
 	// 已运行 → 409
-	server.serviceOperator = &fakeServiceOperator{startErr: fmt.Errorf("service already running")}
+	server.serviceOperator = &fakeServiceOperator{startErr: fmt.Errorf("service svc-a: %w", core.ErrServiceAlreadyRunning)}
 	resp = doAPICall(t, server, http.MethodPost, "/api/services/svc-a/start", nil)
 	if resp.Code != http.StatusConflict {
 		t.Errorf("start already running: expected 409, got %d (body: %s)", resp.Code, resp.Body.String())
 	}
 
-	// 命令不存在 → 400
-	server.serviceOperator = &fakeServiceOperator{startErr: fmt.Errorf("exec: \"cmd\": executable file not found in $PATH")}
+	// 工作目录不存在 → 400 且文案准确指向 working directory 而非 executable
+	server.serviceOperator = &fakeServiceOperator{startErr: fmt.Errorf("process svc-a: %w", core.ErrWorkdirNotFound)}
 	resp = doAPICall(t, server, http.MethodPost, "/api/services/svc-a/start", nil)
-	if resp.Code != http.StatusBadRequest {
-		t.Errorf("start cmd not found: expected 400, got %d (body: %s)", resp.Code, resp.Body.String())
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "working directory not found") {
+		t.Errorf("start workdir not found: expected 400 with working directory not found, got %d (body: %s)", resp.Code, resp.Body.String())
+	}
+
+	// 命令不存在 → 400
+	server.serviceOperator = &fakeServiceOperator{startErr: fmt.Errorf("process svc-a: %w", core.ErrExecutableNotFound)}
+	resp = doAPICall(t, server, http.MethodPost, "/api/services/svc-a/start", nil)
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "executable not found") {
+		t.Errorf("start cmd not found: expected 400 with executable not found, got %d (body: %s)", resp.Code, resp.Body.String())
 	}
 
 	// ServiceError → 按 Code 映射（ErrRuntimeNotFound → 422）

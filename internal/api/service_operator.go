@@ -364,7 +364,7 @@ func (o *CoreServiceOperator) startServiceLocked(name string) error {
 	// 放行 stopping 会与 stopServiceLocked/ForceStopService 的退出路径竞争：进程被 fork 并覆盖
 	// ProcessMgr.Register，造成状态机与真实进程分裂（旧进程变孤儿、新进程无人监管）。
 	if st := sm.Current(); st == core.StateUp || st == core.StateReady || st == core.StateStarting {
-		return fmt.Errorf("service %s is already running (state: %s)", name, st)
+		return fmt.Errorf("service %s: %w (state: %s)", name, core.ErrServiceAlreadyRunning, st)
 	} else if st == core.StateStopping {
 		return errors.NewServiceError(errors.ErrServiceBusy, fmt.Sprintf("service %s is stopping, please wait", name))
 	}
