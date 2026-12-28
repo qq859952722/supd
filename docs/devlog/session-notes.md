@@ -13,7 +13,8 @@
 - **当前版本**：v0.3.8（v0.3.7 基线全量审计修复与 R1–R5 多轮独立对抗审计 0🔴/0🟠 收口；版本升级见 `version-upgrade-guide.md`）
 - **审计状态**：**2026-12-25 完成 v0.3.7 审计修复方案（v3.3）实施、两轮对抗式深审与 4 切片系统性彻底收口**：消除 `CommitSnapshot` 热重载新 SM 漏 `SetPublisher`、`ServiceLogger.Close` 正常 EOF 管道 FD 泄漏、`NewServiceLoggerWithHub` `CloseAll` 后 nil panic、`RunLogHub.SubscribeRun` 槽位泄漏、`RecordDeathHistory` 毫秒/秒单位错配、`OrphanGuard.recomputeIgnored` 白名单失效、`mergeServiceYAMLAST` 零值拒单、`ShutdownCoordinator` 委托 `StopServiceLocked`、`file_gate` 删普通文件/TOCTOU/Move 读上限、`CloneSystem` staging 原子化、`RefreshServiceCtx` 接入、`supd validate` 软链与 `ValidateServiceInDir` 统一、前端 `robfig/cron` 对齐+下次执行预览/`G-03-02` 全量缓存刷新/`F-04-01` 全视图统一/`MonacoEditor` 切 Tab 清理+静态规范守卫；全量门禁 + Skill 12/12 + `./supd` 重建与真机 E2E 全部验证通过（详见 [notes/2026-12-25.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-25.md)）
 
-- **审计状态**：**2026-12-27 完成 v0.3.8 审计报告全量修复收口与治理文档精简**：完成本轮治理修改评估、审计报告复核评审及 4 批次全量修复（1🔴 + 3🟠 + 18🟡 + 4 项高价值🔵），清理并强化 Go AST 与前端 CI 守卫（错误文本匹配/force-stop/include_recent 豁免全部归零），精简 `AGENTS.md` 与 `tmp/audit_plan.md`；全量验证通过（Go 17/17 包、`go vet` 0 警告、`unshare -rm` 隔离测试 PASS、`tsc` 0 错、前端 19 文件 123/123 PASS、`make verify-embed` `index-CcAruTEd.js` 一致）（详见 [notes/2026-12-27.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-27.md)）
+- **审计状态**：**2026-12-28 完成 v0.3.8 全量只读审计（63.84/100，3🔴/10🟠/51🟡/45🔵）+ 报告独立评估与根因/重构分析**（详见 [notes/2026-12-28.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-28.md)；报告 `tmp/audit/审计报告.md`、评估 `tmp/audit/评估与根因重构分析.md`）
+- **审计状态（上一轮）**：**2026-12-27 完成 v0.3.8 审计报告全量修复收口与治理文档精简**：完成本轮治理修改评估、审计报告复核评审及 4 批次全量修复（1🔴 + 3🟠 + 18🟡 + 4 项高价值🔵），清理并强化 Go AST 与前端 CI 守卫（错误文本匹配/force-stop/include_recent 豁免全部归零），精简 `AGENTS.md` 与 `tmp/audit_plan.md`；全量验证通过（Go 17/17 包、`go vet` 0 警告、`unshare -rm` 隔离测试 PASS、`tsc` 0 错、前端 19 文件 123/123 PASS、`make verify-embed` `index-CcAruTEd.js` 一致）（详见 [notes/2026-12-27.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-27.md)）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -125,19 +126,41 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-26 | **R4 审计 16 项（2🔴/6🟠/6🟡/2🔵）全量深彻修复 + 跨层契约/中途取消/R2 复审** | Phase 0 逐条亲自核实 R4 全部 16 项均属实；修复 2🔴（`/api/files` 422 `FileWriteResponse` 契约跨层断裂→新增 `file-validation.ts`+`apiPutFile`+4 入口接入行内标红；`StorageGuard` 中途取消仍提交残缺扫描→`ctx.Err()` 提交前守卫+取消不落盘+全仓透传 ctx）+6🟠（`Bootstrap.Cleanup` 经 `Runtime.CloseAllLoggers` 关日志器、`ForceStopService` 锁序、`startServiceLocked` 拒 stopping/检查 ok/回滚、`OrphanGuard` `lastServicePolicy` 无条件刷新、`file_gate` 补 `env.yaml`/`ExtensionDirs`/`moveDst`、新增 `identity-validation.ts` 统一 4 表单、原子构建 `verify-embed`）+6🟡（CloseLogger 去双重超时、`AcquireWithConfig` 消 TOCTOU、`cli/validate` 对齐 discovery/skip `.bak`/Abs、TaskToast `failed`、danger 文本色清零+静态守卫）+🔵；自查追加 `groups>0` 后端对齐、422 status 门限、validate 缺 manifest 报错、`EnvParamsDrawer` 漏网；新增 5 Go 测试文件+2 前端契约测试（变异测试验证 2 项守卫）；全量 17/17 包、116/116 前端、staticcheck 0、-race 0、内嵌哈希一致 | [notes/2026-12-26.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-26.md) |
 | 12-26 | **R5 质量评审 + 三轮独立对抗审计-修复闭环（0🔴/0🟠收敛）** | 评审 R4 检出 2🟠/5🟡/2🔵 并完成 3 轮全新独立只读对抗审计-修复循环（R1 5🟠→R2 1🟠→R3 **0🔴/0🟠**）：`file_gate` 抽 `matchGlobalExtensionPath`（`safeResolve`+最长前缀+祖先保护+去 `switch` 遮蔽）；`cli/validate` 删除复制实现改复用 `watch.ResolveEntryDir`/`IsBackupDir`/`IsPreservedDataOnlyDir`；`ForceStopService` 按 `*core.Process` `sync.Map` 去重并把 `StateStopping->StateDown` 收进 `cur==targetProc` 守卫；`ExtensionDetail` 提升 `configVisualDraft`/`configEditMode` 根治切 UID 弹回/吞逗号/切 Tab 丢草稿与保存闪烁；`ServiceForm` 补 `errors.group`/`errors.groups` 渲染与 `parseOptionalID`/`parseGroups`；启用 `.test.tsx` 增 jsdom 交互回归测试；最终 `verify-embed`（`index-CxAI1C9y.js`）/`vet`/`staticcheck`/`-race`/118 前端测试全绿 | [notes/2026-12-26.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-26.md) |
 | 12-27 | **v0.3.8 审计修复全量收口 + 守卫清零 + 规范与审计方案精简** | 评估治理层修改并补齐守卫漏检与路径错；分 4 批彻底修复全部 1🔴+3🟠+18🟡+4 高价值🔵（`EnvTab` 404-only+禁保存+`key`重挂载、`include_recent=true`、进程启动哨兵含 Linux ForkExec workdir 区分、`CapabilitiesFor`+非 root 警告+Dockerfile `USER root`、`autostart` SSOT、`errOrphanAlreadyKilling`、删 `Executor.runResults` 双轨、slog 结构化、CLI Args、3 项边界/pivot_root E2E 测试、`ForceStopConfirmDialog`、`TaskToast`/`GlobalSearch`/9 处三态与分页）；清理并强化双 CI 守卫（豁免清零）；精简 `AGENTS.md`/`audit_plan.md`；Go 17/17 包、`unshare -rm`、前端 19/19（123/123）、`verify-embed`（`index-CcAruTEd.js`）全绿 | [notes/2026-12-27.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-27.md) |
+| 12-28 | **v0.3.8 全量只读审计（63.84 🟡 阻塞发布）+ 报告评估与根因/重构分析** | 先删历史 `tmp/audit/` 仅留 `audit_plan.md`；Phase 0 门禁全绿（build/vet/staticcheck 0 警告、17/17 包、`-race -count=3` 0 竞态、覆盖 64.6%、隔离 5/5、前端 123/123、106 路由/26 码）；Phase 1 WP1~WP5 omp 并发≤5 + WP6~WP8 主审直查；Phase 2 **主审独立 E1 复现 8 项**（B-03-01 `-race` / H-06-01 `unshare -rm` 嵌套挂载 / A-15-01 symlink 配额 / A-06-1 崩溃自愈 apply pending / A-06-4 删 service.yaml 静默停服 / A-08-5 防抖饥饿对照 / A-05-01 重试计数 1-2-3-0 / C-02-01 stopping 中 start 阻塞 7s 后 202）+ 自我证伪 3 项；Phase 3 脚本计分 **63.84（🔴3/🟠10/🟡51/🔵45=109 项）**，A/B/H 熔断封顶；三个 🔴 = 指针别名 Data Race、`:ro` 嵌套子挂载可写、扫描失败当 0 落盘致配额失效；Phase 4 报告 429 行 + 自洽门禁 5/5 PASS + 26 引用 0 越界；**评估文档**复核结论真实、相关性实测严格归链仅 **18/109=16.5%**（草稿曾高估 60% 已修正）、真根因为「生命周期 3 套实现（`.Transition()` 39 处仅 8 处门控）+ 失败/空类型不可区分」、重构仅覆盖 **8/109=7.3%**（3🔴 各 1~2 行可止血，P0→P3 约 6~7 天，P1/P2 前须先补回归测试）；全程只读（`git status` 61 项 md5 一致），并先推送 `832eac9` | [notes/2026-12-28.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-28.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-26：R5 质量评审与三轮独立对抗审计-修复闭环 — 0 🔴 / 0 🟠 收敛）
+## 七、最近会话重点（2026-12-28：v0.3.8 全量只读审计 63.84/100 + 报告评估与根因/重构分析）
 
-- **触发**：用户要求对 R4 修复质量做三维度评审并剖析反复修补根因，随后指令「执行彻底修复，开展审计-修复多轮循环，每发现一项及以上 High 就追加一轮，直到不再发现 High」。
-- **三轮独立对抗审计收敛轨迹**（全程由全新只读后端/前端审计子代理独立对抗，禁止作者自审）：
-  - **初审 R5-0（2🟠/5🟡/2🔵）**：根治 `ExtensionDetail` 按键往返 YAML 致切 UID 弹回/吞逗号/`validateIdentity` 死代码、`file_gate` 自定义 `ExtensionDirs` 门禁缺失、`cli/validate` 复制 `discovery` 实现、`api-client`/`file-validation` 重复实现、`ServiceForm` 未复用 `parseOptionalID`/`parseGroups`。
-  - **独立审计 Round 1（5🟠/5🟡/5🔵）**：根治 `file_gate` 软链绕过/自定义扩展根与祖先目录可删移/最长前缀与 `switch` 遮蔽、`ServiceForm` 漏渲染 `errors.group`/`errors.groups`、`ExtensionDetail` 切 Tab 丢未保存可视化草稿（E-04-01 回归）与 `visual->yaml` 非法字段静默丢弃、`ForceStopService` 无 supervisor 挂等与 `StateStopping` 映射 500。
-  - **独立审计 Round 2（前端 0🔴/0🟠；后端 1🟠/2🟡/1🔵）**：根治 `ForceStopService` 超时异步回收中 `curSM.Transition(EventProcessExited)` 位于 `cur==targetProc` 守卫外导致旧进程误推新进程状态机、以 `sync.Map` 按 `*core.Process` 去重协程防 `2*N` 泄漏、`file_gate` 改用 `PathValidator.safeResolve` 统一解析默认 `extensions` 与未建子目录、前端提升 `configEditMode` 保护 YAML 模式。
-  - **独立审计 Round 3（后端 0🔴/0🟠 + 前端 0🔴/0🟠）**：正式收敛终止，并顺带完成最后 2 项细微打磨（`ExtensionDetail` 保存成功先 `setQueryData` 再清草稿消回闪、`file_gate` 空 `rawDir` 守卫）。
-- **验证**：`pnpm build` → `go build -tags '!dev'` → `make verify-embed`（`index-CxAI1C9y.js` 一致）、`go vet`/`staticcheck` 0 警告、5 核心包 `-race` 0 竞态、`tsc --noEmit` 0 错误、`vitest` **17/17 文件 118/118 用例 PASS**（含 jsdom 组件交互测试）。
-- **详情**：[notes/2026-12-26.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-26.md)
+- **触发**：用户「删除审计报告等所有过程性文件仅保留审计方案，逐项深入审计测试（严禁泛泛而过），形成详细报告，不直接修改项目」；随后「先推送 github，再评估报告是否合理真实、分析问题相关性、评估根因、分析是否需要重构」。
+- **推送（前置）**：工作区 61 项未提交改动（2026-12-27 修复收口 + 治理层固化）经全门禁（17/17 包、tsc 0 错、vitest 123/123、verify-embed 一致）后提交 `832eac9` 并推送 `1371d0d..832eac9`。
+- **审计结论**：**63.84 / 100，🟡 一般，阻塞发布**；**🔴3 / 🟠10 / 🟡51 / 🔵45（109 项）**；A/B/H 三类因含 🔴 熔断封顶 `0.30·W`。
+  - 🔴 `B-03-01`：`*RunResult` 指针别名 → HTTP `json.Marshal` 与 `UpdateProgress` 并发写（主审 `-race` 复现 `DATA RACE @ task_history.go:156`）
+  - 🔴 `H-06-01`：`:ro` 业务挂载只 remount 顶层（`MS_REMOUNT` 忽略 `MS_REC`），嵌套子挂载仍 rw（主审 `unshare -rm` 复现写入成功）
+  - 🔴 `A-15-01`：扫描失败/symlink 服务目录被当合法 0 **写入 storage_cache**，配额 1MB + `on_disk_exceeded: stop` 完全不触发（主审 overlay 复现）
+- **Phase 2 主审独立 E1 复现 8 项**：上述 3 项 + `A-06-1`（崩溃自愈应用 pending 违反 HD-2，OLD=3→NEW=2）/ `A-06-4`（删 `service.yaml` 静默停服且 `errors:0`）/ `A-08-5`（10Hz 持续写入 6s 零重载，对照组 500ms 正常）/ `A-05-01`（`retryAttempts=[1 2 3 0]`）/ `C-02-01`（stopping 中 start 阻塞 7024ms 后 202，规格要求 409）。自我证伪 3 项（N-03-01 剔除、E-EX-01 计数修正、O-05-01 结论改写）。
+- **报告评估**（`tmp/audit/评估与根因重构分析.md`）：结论**合理真实**（三个 🔴 逐路径复核成立；6 项未亲核 🟡 抽验一致；M3 类漏报反向扫描 11 候选全为带错误返回，无漏报）；仅 4 处表述需收紧（3 个 🔴 措辞强度 + A-13-1/G-06-01 台账补录），不影响评级。
+- **相关性（脚本实测，修正草稿高估）**：严格同根因 **18/109=16.5%**（5 链）、广义同层 **45/109=41.3%**、**完全独立 64 项=58.7%**；强相关簇仅 2 个（生命周期三实现、run 账本缺失）。
+- **根因**：真根因 `R2` 生命周期 3 套并行实现（`.Transition()` **39 处仅 8 处门控=21%**、副作用 **12 处**分散、`api` 引 `core` **52 符号**）+ `R3` 失败/空类型不可区分；M0~M5 为放大器；`R5` 验证缺口（`enter_linux.go` 9.6%）是 3🔴 存活原因。
+- **重构结论**：需要但**仅覆盖 8/109=7.3%**；3🔴 各 1~2 行可先止血（`task_history.go:73` / `enter_linux.go:434` / storage 扫描返回 err）；必须做的仅 `core/lifecycle.go` 唯一执行器（2~3 天）+ `RunEpisode` 账本（1~1.5 天）；90 项（82.6%）纯点修/补测；总计 P0→P3 约 6~7 天，P1/P2 前须先补回归测试。
+- **合规**：全程只读，`git status --porcelain` 首末均 61 项、md5 `9829bef7...` 一致；E2E 用 `/tmp/supd-audit-wd` + 端口 17979，实例已停、临时件已清；omp 5 实例权限审批逐条过目（全部 `/tmp` 隔离副本测试）。
+- **详情**：[notes/2026-12-28.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-28.md)
+
+### 更早会话重点（2026-12-27：v0.3.8 审计 + 反复修补根因治理层固化）
+
+- **审计结论**：v0.3.8（`1371d0d`）**90.43 / 100，🟡 一般（阻塞发布）**；**1🔴 / 3🟠 / 18🟡 / 22🔵**（44 项主问题）。
+  - 🔴 `E-04-01R`：`ExtensionDetail` EnvTab `catch { return {content:''} }` 吞掉全部错误 + 保存无门禁 → E1 实测 294 字节 `env.yaml`（含 `EXT_PASSWORD: secret123`）被清空为 0；对照页 `ServiceDetail.tsx:335-355` 已有正确实现（仅 404 返空 + `throw` + 禁保存）。
+  - 🟠 `R-03-01` 镜像 `USER supd` vs compose/README `--user 0:0` 且缺 §8.5 非 root 受限警告；🟠 `E-08-A` 浮窗 `include_recent=false` 丢弃终态；🟠 `C-02-01` `strings.Contains(err.Error())` 把 workdir 缺失误报为 executable not found。
+- **交付前自查事故（已披露）**：报告叙事段 11 处数字停留升级定级前（95.42/🟢 等）、`6.1/6.2` 声明数与表行数不符、`score.md` 停留初版 97.14、90.46 依赖已清理的 `/tmp/score.py` 不可复现。已落盘 `rescore_v38_final.py` 重算 **90.43** + `report_selfcheck_gate.py` 5 项门禁全 PASS，报告新增 §九「交付后更正记录」。
+- **治理层固化（用户四点决策全批）**：
+  1. `AGENTS.md`：§4.1 第 3 步「同模式排查与对齐（强制）」；§4.3 **单点收敛义务**例外（≥3 处分散或两处行为不一致必须收敛，含三道边界）+ **禁止静默降级为可写回默认值**（三问判据）+ **禁止放松审计守卫测试**。
+  2. `docs/devlog/anti-patterns.md` 新建：M0（元原因：治理条款阻止收敛）/ M1（SSOT 缺失）/ M2（点状修复未同层扫荡）/ M3（降级为可写回默认值）/ M4（两端契约只核一边）/ M5（规格明文无实现锚点）；每条含**实测过的检出命令** + 守卫映射。
+  3. `audit_plan.md` 升 **v4.1**（子项数与计分公式不变、分数与 v4.0 可比）：不变量 11→13；嗅探库 19→22 类；问题卡片 +3 字段（同模式全仓清单/根因收敛方案/回归守护测试）；新增「根因条目」章节（M0~M5）；R-03 +3 必检锚点；Phase2 +偏差到期复检；L-03 +变异测试；Phase3 计分脚本必须落盘；Phase4 +报告自洽性脚本门禁。
+  4. **两个 CI 棘轮守卫**（只降不升 + 变异证伪双向验证）：`internal/api/audit_guards_test.go`（错误文本匹配 ratchet 3+1 处、裸 `http.Error` 0 处）；`web/src/lib/audit-guards.test.ts`（catch-return-default 8 处、force-stop 无确认 2 处、`include_recent=false` 1 处）。
+- **验证**：`go build`/`vet` OK、`go test ./... -count=1` **17/17 包**、`tsc --noEmit` 0 错、前端 vitest **18 文件 121/121**、`pnpm build` 内嵌哈希一致、报告门禁 PASS。
+- **未修复**：全部业务缺陷（1🔴+3🟠+18🟡）仍在，须按报告 §九 优先级修复；修复时守卫会强制删除对应豁免条目。
+- **详情**：[notes/2026-12-27.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-27.md)
+
 
 ### 更早会话重点（2026-12-26：R4 审计 16 项全量深彻修复与对抗式复审）
 
@@ -152,21 +175,6 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 - **验证**：`go build/vet` 0 警告、`staticcheck` 0 警告、`go test ./... -count=1` **17/17 包 ok**、`-race`（guard/logging/core/api）0 竞态、前端 `tsc --noEmit` 0 错 + `vitest` **116/116 PASS**、原子构建内嵌一致、2 项变异测试确认守护有效。
 - **R2 复审**：4 个只读审计子代理全程处于多轮工具调用（>55 分钟未产出终稿，`output.txt` 仅 31 字节中止标记），已全部 `TaskStop` 中止、结论未采信；主 agent 亲自逐行复核 4 切片全部改动（15 处 `sm.Transition` 调用点锁序、`SetRotation` 关闭后安全、nil cfg、Close 幂等、后端身份规则对齐、`validate` vs `discovery` skip 规则），无新 🔴/🟠。
 - **详情**：[notes/2026-12-26.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-26.md)
-
-### 最近会话重点（2026-12-27：v0.3.8 审计 + 反复修补根因治理层固化）
-
-- **审计结论**：v0.3.8（`1371d0d`）**90.43 / 100，🟡 一般（阻塞发布）**；**1🔴 / 3🟠 / 18🟡 / 22🔵**（44 项主问题）。
-  - 🔴 `E-04-01R`：`ExtensionDetail` EnvTab `catch { return {content:''} }` 吞掉全部错误 + 保存无门禁 → E1 实测 294 字节 `env.yaml`（含 `EXT_PASSWORD: secret123`）被清空为 0；对照页 `ServiceDetail.tsx:335-355` 已有正确实现（仅 404 返空 + `throw` + 禁保存）。
-  - 🟠 `R-03-01` 镜像 `USER supd` vs compose/README `--user 0:0` 且缺 §8.5 非 root 受限警告；🟠 `E-08-A` 浮窗 `include_recent=false` 丢弃终态；🟠 `C-02-01` `strings.Contains(err.Error())` 把 workdir 缺失误报为 executable not found。
-- **交付前自查事故（已披露）**：报告叙事段 11 处数字停留升级定级前（95.42/🟢 等）、`6.1/6.2` 声明数与表行数不符、`score.md` 停留初版 97.14、90.46 依赖已清理的 `/tmp/score.py` 不可复现。已落盘 `rescore_v38_final.py` 重算 **90.43** + `report_selfcheck_gate.py` 5 项门禁全 PASS，报告新增 §九「交付后更正记录」。
-- **治理层固化（用户四点决策全批）**：
-  1. `AGENTS.md`：§4.1 第 3 步「同模式排查与对齐（强制）」；§4.3 **单点收敛义务**例外（≥3 处分散或两处行为不一致必须收敛，含三道边界）+ **禁止静默降级为可写回默认值**（三问判据）+ **禁止放松审计守卫测试**。
-  2. `docs/devlog/anti-patterns.md` 新建：M0（元原因：治理条款阻止收敛）/ M1（SSOT 缺失）/ M2（点状修复未同层扫荡）/ M3（降级为可写回默认值）/ M4（两端契约只核一边）/ M5（规格明文无实现锚点）；每条含**实测过的检出命令** + 守卫映射。
-  3. `audit_plan.md` 升 **v4.1**（子项数与计分公式不变、分数与 v4.0 可比）：不变量 11→13；嗅探库 19→22 类；问题卡片 +3 字段（同模式全仓清单/根因收敛方案/回归守护测试）；新增「根因条目」章节（M0~M5）；R-03 +3 必检锚点；Phase2 +偏差到期复检；L-03 +变异测试；Phase3 计分脚本必须落盘；Phase4 +报告自洽性脚本门禁。
-  4. **两个 CI 棘轮守卫**（只降不升 + 变异证伪双向验证）：`internal/api/audit_guards_test.go`（错误文本匹配 ratchet 3+1 处、裸 `http.Error` 0 处）；`web/src/lib/audit-guards.test.ts`（catch-return-default 8 处、force-stop 无确认 2 处、`include_recent=false` 1 处）。
-- **验证**：`go build`/`vet` OK、`go test ./... -count=1` **17/17 包**、`tsc --noEmit` 0 错、前端 vitest **18 文件 121/121**、`pnpm build` 内嵌哈希一致、报告门禁 PASS。
-- **未修复**：全部业务缺陷（1🔴+3🟠+18🟡）仍在，须按报告 §九 优先级修复；修复时守卫会强制删除对应豁免条目。
-- **详情**：[notes/2026-12-27.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-27.md)
 
 ### 更早会话重点（2026-12-25：v0.3.7 两轮对抗式深审与 4 切片系统性彻底收口）
 
