@@ -581,8 +581,16 @@ func (p *CoreExtensionProvider) RunExtension(ctx context.Context, name string, a
 		var result *extension.RunResult
 		var err error
 		if dryRun {
-			// A-03-03: dry_run 绕过生产 ConcurrencyManager，避免 replace 策略误杀正在运行的生产任务。
-			result, err = p.Executor.Execute(bgCtx, info.Meta, tc, nil, config.ExtensionHardLimitSeconds, onProgress)
+			// A-03-03 / R-N2: dry_run 绕过生产 ConcurrencyManager，但保留 4 层 env 合并与 TempEnv 覆盖。
+			var mergedEnv []string
+			if p.Dispatcher != nil {
+				mergedEnv = p.Dispatcher.BuildMergedEnv(tc)
+			} else if len(tc.TempEnv) > 0 {
+				for k, v := range tc.TempEnv {
+					mergedEnv = append(mergedEnv, k+"="+v)
+				}
+			}
+			result, err = p.Executor.Execute(bgCtx, info.Meta, tc, mergedEnv, config.ExtensionHardLimitSeconds, onProgress)
 		} else if p.Dispatcher != nil {
 			result, err = p.Dispatcher.ExecuteOnDemand(bgCtx, info.Meta, tc, resolvedActionID, onProgress)
 		} else {

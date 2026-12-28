@@ -167,3 +167,41 @@ func TestDebouncer_TwoBatches(t *testing.T) {
 		t.Fatal("timeout waiting for second batch")
 	}
 }
+
+// TestDebouncer_MaxLatencyForcesFlush_A08_5 验证 A-08-5：
+// 持续高频写入（间隔 < debounce）时，超过 DefaultMaxLatency 后必须强制 flush。
+func TestDebouncer_MaxLatencyForcesFlush_A08_5(t *testing.T) {
+	d := NewDebouncer(500 * time.Millisecond)
+	d.Start()
+	defer d.Stop()
+
+	flushed := make(chan []ChangeEvent, 1)
+	go func() {
+		flushed <- <-d.Events()
+	}()
+
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(150 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			d.Push(ChangeEvent{Path: "/etc/supd/a.yaml", Operation: "write", Timestamp: time.Now()})
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	select {
+	case batch := <-flushed:
+		close(stop)
+		if len(batch) == 0 {
+			t.Fatal("expected non-empty flushed batch")
+		}
+	case <-time.After(DefaultMaxLatency + 1500*time.Millisecond):
+		close(stop)
+		t.Fatalf("continuous writes did not flush within max latency (%v)", DefaultMaxLatency)
+	}
+}

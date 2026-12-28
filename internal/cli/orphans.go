@@ -46,8 +46,8 @@ var orphansKillCmd = &cobra.Command{
 
 var orphansCleanCmd = &cobra.Command{
 	Use:   "clean",
-	Short: "批量清理孤儿进程（默认仅清理已停服务残留，加 --all 清理全部未豁免孤儿）",
-	Long:  "批量终止容器内未豁免的孤儿进程树。\n副作用：默认仅清理已停服务残留；加 --all 会清理所有关联运行中服务的脱管进程树，--force/-f 直接发送 SIGKILL。",
+	Short: "批量清理孤儿进程（默认 scope=residual 仅清理已停服务残留，加 --all 即 scope=all 清理全部未豁免孤儿）",
+	Long:  "批量终止容器内未豁免的孤儿进程树（对应 API POST /api/system/orphans/kill）。\n副作用：默认 scope=residual 仅清理已停服务残留；加 --all（scope=all）会清理所有关联运行中服务的脱管进程树，--force/-f 直接发送 SIGKILL。",
 	Args:  exactArgs(0),
 	RunE:  runOrphansClean,
 }

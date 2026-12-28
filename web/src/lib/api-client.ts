@@ -46,7 +46,7 @@ const errorCodeMessages: Record<string, string> = {
 }
 
 /** 根据错误码获取中文提示，未匹配时返回 undefined */
-function getLocalizedErrorMessage(code: string): string | undefined {
+export function getLocalizedErrorMessage(code: string): string | undefined {
   return errorCodeMessages[code]
 }
 

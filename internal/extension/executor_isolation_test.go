@@ -109,3 +109,45 @@ func TestExecutorBuildExecContextVirtualSystemInheritance(t *testing.T) {
 		t.Fatalf("expected host extDir %q, got %q", extDir, ecOut.workDir)
 	}
 }
+
+// TestExecutorBuildExecContext_ImplicitCurrentUserNoCredentialSpec_RN1 验证 R-N1：
+// 隔离扩展在无 run_as（隐式当前用户，即使存在补充组）时不设置 CredentialSpec，避免非 root 无法启动。
+func TestExecutorBuildExecContext_ImplicitCurrentUserNoCredentialSpec_RN1(t *testing.T) {
+	baseDir := t.TempDir()
+	extDir := filepath.Join(baseDir, "extensions", "iso-ext")
+	mountSrc := filepath.Join(extDir, "data")
+	mountDst := filepath.Join(t.TempDir(), "mnt-data")
+	if err := os.MkdirAll(mountSrc, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mountDst, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := NewExecutor(t.TempDir(), baseDir)
+	meta := &config.ExtensionMeta{
+		Name:    "iso-ext",
+		Version: "1.0.0",
+		Entry:   "run.sh",
+		Mounts:  []string{"./data:" + mountDst + ":rw"},
+	}
+	config.SetExtensionDefaults(meta)
+
+	tc := TriggerContext{
+		EventType:     "on_demand",
+		TriggerSource: "webui",
+		WorkDir:       extDir,
+		ActionID:      "run",
+	}
+
+	ec, err := exec.buildExecContext("run-rn1", meta, tc, nil)
+	if err != nil {
+		t.Fatalf("buildExecContext failed: %v", err)
+	}
+	if ec.isolation == nil {
+		t.Fatal("expected non-nil IsolationSpec when mounts is set")
+	}
+	if ec.isolation.CredentialSpec != nil {
+		t.Fatalf("expected nil CredentialSpec for implicit current user, got %+v", ec.isolation.CredentialSpec)
+	}
+}

@@ -976,6 +976,60 @@ func TestConcurrencyManager_RemoveExtension_StopsPendingDebounce(t *testing.T) {
 	}
 }
 
+// TestConcurrencyManager_RemoveExtension_RetiredLifecycle_RN4 验证 R-N4：
+// 删除仍有运行中任务的扩展时：在途任务仍可 Cancel / WaitForAllRunning 可见；
+// 退役 tracker 拒收新任务；末任务结束后自动从 m.trackers 摘除防止永久泄漏。
+func TestConcurrencyManager_RemoveExtension_RetiredLifecycle_RN4(t *testing.T) {
+	mgr := NewConcurrencyManager()
+	tr := mgr.GetTracker("", "ext-retire", "run", PolicyParallel, 0)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan *RunResult, 1)
+	go func() {
+		res, _ := tr.Apply(context.Background(), "run-in-flight", func(ctx context.Context) (*RunResult, error) {
+			close(started)
+			select {
+			case <-release:
+				return &RunResult{RunID: "run-in-flight", State: TaskSuccess}, nil
+			case <-ctx.Done():
+				return &RunResult{RunID: "run-in-flight", State: TaskCanceled}, ctx.Err()
+			}
+		})
+		done <- res
+	}()
+
+	<-started
+	mgr.RemoveExtension("", "ext-retire")
+
+	// 1. 在途期间 tracker 仍保留在 map 中，HasAnyRunning 可见
+	if !mgr.HasAnyRunning() {
+		t.Fatal("expected HasAnyRunning=true while in-flight task is active after RemoveExtension")
+	}
+	// 2. 退役 tracker 拒收新任务
+	rejected, _ := tr.Apply(context.Background(), "run-after-retire", func(ctx context.Context) (*RunResult, error) {
+		t.Error("retired tracker should reject new tasks")
+		return &RunResult{RunID: "run-after-retire", State: TaskSuccess}, nil
+	})
+	if rejected == nil || rejected.State != TaskCanceled {
+		t.Fatalf("expected retired Apply canceled, got %+v", rejected)
+	}
+	// 3. 在途任务可通过 CancelRun 取消
+	if !mgr.CancelRun("run-in-flight") {
+		t.Fatal("expected CancelRun to find and cancel in-flight run on retired tracker")
+	}
+	<-done
+
+	// 4. 末任务结束后 tracker 自动从 map 摘除
+	key := trackerKey{ServiceName: "", ExtensionName: "ext-retire", ActionID: "run"}
+	mgr.mu.RLock()
+	_, stillPresent := mgr.trackers[key]
+	mgr.mu.RUnlock()
+	if stillPresent {
+		t.Fatal("expected retired tracker to be deleted from manager.trackers after last run finished")
+	}
+}
+
 // --- ConcurrencyManager.WaitForAllRunning 测试 ---
 
 // TestConcurrencyManager_WaitForAllRunning_NoTasks_ReturnsZero 边界：无任务时立即返回 0。

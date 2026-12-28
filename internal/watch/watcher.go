@@ -39,6 +39,7 @@ type Watcher struct {
 	disabled               atomic.Bool
 	disableMu              sync.RWMutex
 	disableReason          string
+	onDisable              func(reason string) // A-08-2: 禁用时回调（用于发布 system_resource_warning 事件）
 	// disableCh 在 disable() 时关闭，通知 forwardEvents goroutine 退出。
 	// 不能复用 done（done 由 Stop 经 stopOnce 关闭，重复 close 会 panic）。
 	// disable() 已有 CAS 守卫保证只执行一次，故 disableCh 也只会被关闭一次。
@@ -128,12 +129,20 @@ func (w *Watcher) Reason() string {
 	return w.disableReason
 }
 
+// SetOnDisable 设置 watcher 被禁用（如 inotify/FD 耗尽）时的通知回调（A-08-2）。
+func (w *Watcher) SetOnDisable(fn func(reason string)) {
+	w.disableMu.Lock()
+	w.onDisable = fn
+	w.disableMu.Unlock()
+}
+
 func (w *Watcher) disable(reason string) {
 	if !w.disabled.CompareAndSwap(false, true) {
 		return
 	}
 	w.disableMu.Lock()
 	w.disableReason = reason
+	cb := w.onDisable
 	w.disableMu.Unlock()
 	slog.Error("watcher disabled; automatic reload is unavailable", "reason", reason)
 	// 关闭 disableCh 通知 forwardEvents goroutine 退出。
@@ -144,6 +153,9 @@ func (w *Watcher) disable(reason string) {
 	// WP4-EX-2: 关闭 fsnotify 实例释放 inotify FD
 	if w.fswatcher != nil {
 		_ = w.fswatcher.Close()
+	}
+	if cb != nil {
+		cb(reason)
 	}
 }
 

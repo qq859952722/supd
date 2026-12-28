@@ -35,6 +35,9 @@ func acquireImportLock(key string) func() {
 	return mu.Unlock
 }
 
+// errImportStagingInvalid 哨兵错误：导入包校验失败（D-06-02 / D-06-03，替代文本前缀匹配）。
+var errImportStagingInvalid = stderrors.New("validate staging")
+
 type importTransactionConfig struct {
 	TargetDir string
 	Reader    io.Reader
@@ -77,7 +80,7 @@ func executeImportTransaction(cfg importTransactionConfig) (backupDir string, er
 	}
 	if cfg.Validator != nil {
 		if err := cfg.Validator(stagingDir); err != nil {
-			return "", fmt.Errorf("validate staging: %w", err)
+			return "", fmt.Errorf("%w: %w", errImportStagingInvalid, err)
 		}
 	}
 
@@ -143,11 +146,11 @@ func writeImportMarker(path string, marker importTransactionMarker) error {
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -313,8 +316,7 @@ func importErrorCode(err error) errors.ErrorCode {
 	if stderrors.Is(err, archive.ErrPathTraversal) {
 		return errors.ErrFileAccessDenied
 	}
-	message := err.Error()
-	if strings.Contains(message, "validate staging:") {
+	if stderrors.Is(err, errImportStagingInvalid) {
 		return errors.ErrServiceConfigInvalid
 	}
 	return errors.ErrInternal

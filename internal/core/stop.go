@@ -126,14 +126,14 @@ func StopServiceWithPreStopCtx(ctx context.Context, process *Process, config Sto
 			// C-01-002 修复：SIGKILL也失败，仍然尝试获取Wait结果
 			slog.Debug("KillProcessGroup failed after grace timeout", "error", err)
 		}
-		// A-07-001 修复：SIGKILL 后固定 5s 有界等待，与 L91/L141 一致，防止 D 状态进程配合总超时长期阻塞。
-		killWaitTimer := time.NewTimer(5 * time.Second)
+		// A-07-1 / R-N6: grace 超时后 SIGKILL 同样采用有界短等待（500ms），与总超时分支统一收敛。
+		killWaitTimer := time.NewTimer(500 * time.Millisecond)
 		defer killWaitTimer.Stop()
 		select {
 		case r := <-waitCh:
 			return r, nil
 		case <-killWaitTimer.C:
-			return StopResult{}, fmt.Errorf("stop service: process did not exit within 5s after SIGKILL")
+			return StopResult{}, fmt.Errorf("stop service: process did not exit within 500ms after SIGKILL")
 		case <-totalCtx.Done():
 			return StopResult{}, fmt.Errorf("stop service: total timeout exceeded after SIGKILL")
 		}

@@ -217,6 +217,15 @@ func (b *Bootstrap) Run(ctx context.Context) (*BootstrapResult, error) {
 	if err != nil {
 		return result, fmt.Errorf("step 6 init fsnotify watcher: %w", err)
 	}
+	if b.cfg.EventPublisher != nil {
+		pub := b.cfg.EventPublisher
+		watcher.SetOnDisable(func(reason string) {
+			pub.Publish("system_resource_warning", map[string]any{
+				"source": "watcher",
+				"reason": reason,
+			})
+		})
+	}
 	watcher.Start()
 	result.Watcher = watcher
 

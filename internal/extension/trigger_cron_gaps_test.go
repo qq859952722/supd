@@ -73,3 +73,38 @@ func TestCronTrigger_HandleResult_SchedulesRetry(t *testing.T) {
 		t.Fatalf("expected 1 scheduled retry attempt, got %d", got)
 	}
 }
+
+// TestCronTrigger_HandleResultForSchedule_ResetsAndIsolates_A05_01 验证 A-05-01 / A-05-03：
+// 同一扩展的两个 schedule 重试预算相互独立，且某 schedule 成功后重置其计数不影响另一 schedule。
+func TestCronTrigger_HandleResultForSchedule_ResetsAndIsolates_A05_01(t *testing.T) {
+	disp := NewDispatcher(nil, "", "", 0)
+	sched := NewCronScheduler(disp)
+	ct := NewCronTrigger(sched)
+	defer ct.ClearRetryState()
+
+	disc := &watch.DiscoveryResult{}
+	retry := &RetryConfig{MaxRetries: 3, IntervalMinutes: 100000}
+	failRes := &RunResult{ExtensionName: "ext", ActionID: "run", State: TaskFailed}
+	okRes := &RunResult{ExtensionName: "ext", ActionID: "run", State: TaskSuccess}
+
+	ct.HandleResultForSchedule(context.Background(), "*/5 * * * *", failRes, retry, disc)
+	ct.HandleResultForSchedule(context.Background(), "0 * * * *", failRes, retry, disc)
+
+	k1 := cronJobKey("", "ext", "run") + "@*/5 * * * *"
+	k2 := cronJobKey("", "ext", "run") + "@0 * * * *"
+	ct.mu.Lock()
+	a1, a2 := ct.retryAttempts[k1], ct.retryAttempts[k2]
+	ct.mu.Unlock()
+	if a1 != 1 || a2 != 1 {
+		t.Fatalf("expected isolated counts (1, 1), got (%d, %d)", a1, a2)
+	}
+
+	// schedule 1 成功 → 仅重置 k1
+	ct.HandleResultForSchedule(context.Background(), "*/5 * * * *", okRes, retry, disc)
+	ct.mu.Lock()
+	a1, a2 = ct.retryAttempts[k1], ct.retryAttempts[k2]
+	ct.mu.Unlock()
+	if a1 != 0 || a2 != 1 {
+		t.Fatalf("expected (0, 1) after schedule 1 success, got (%d, %d)", a1, a2)
+	}
+}

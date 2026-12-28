@@ -933,3 +933,33 @@ func mustJSON(v any) []byte {
 	}
 	return b
 }
+
+// TestWithTriggerMetaFromRequest_Whitelist_RN3 验证 R-N3：
+// X-Supd-Trigger-Source 仅接受规格 §2.2.5 中的外部来源 webui/cli，非法值回落为空。
+func TestWithTriggerMetaFromRequest_Whitelist_RN3(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"cli", "cli"},
+		{"webui", "webui"},
+		{"api", ""},
+		{"web", ""},
+		{"ui", ""},
+		{"operation", ""},
+		{"schedule", ""},
+		{"service_lifecycle", ""},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/api/extensions/x/run", nil)
+		req.Header.Set("X-Supd-Trigger-Source", tc.in)
+		ctx := withTriggerMetaFromRequest(req)
+		var got string
+		if meta, ok := ctx.Value(triggerMetaCtxKey{}).(triggerMeta); ok {
+			got = meta.source
+		}
+		if got != tc.want {
+			t.Errorf("source=%q: got %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

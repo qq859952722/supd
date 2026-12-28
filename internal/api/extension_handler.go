@@ -622,8 +622,13 @@ func (s *Server) handleExportExtension(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInternal, "failed to read extension export archive")
 		return
 	}
+	// D-06-02 / R-N7: 扩展导出文件名与服务导出及规格 §2.12.1 对齐（附带 -v<version>）。
+	exportFilename := name + ".tar.gz"
+	if info.Meta != nil && info.Meta.Version != "" {
+		exportFilename = fmt.Sprintf("%s-v%s.tar.gz", name, info.Meta.Version)
+	}
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.tar.gz", name))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", exportFilename))
 	_, _ = io.Copy(w, tmpArchive)
 	_ = tmpArchive.Close()
 }
@@ -1242,11 +1247,11 @@ type triggerMeta struct {
 }
 
 // withTriggerMetaFromRequest 从 HTTP 请求头提取触发来源与用户（A-05-1 修复：支持 CLI 传递 cli + 系统用户名）。
-// A-03-02: 校验 X-Supd-Trigger-Source 白名单，非法值回落为空（由下游取默认来源）。
+// A-03-02 / R-N3: 仅允许规格 §2.2.5 中的外部触发源（webui/cli）；schedule/lifecycle 仅由内部路径注入。
 func withTriggerMetaFromRequest(r *http.Request) context.Context {
 	src := strings.TrimSpace(r.Header.Get("X-Supd-Trigger-Source"))
 	switch src {
-	case "", "api", "cli", "web", "ui", "operation":
+	case "", "webui", "cli":
 	default:
 		src = ""
 	}

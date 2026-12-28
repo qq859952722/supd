@@ -398,3 +398,61 @@ func TestIsolationReadOnlyHostSystem(t *testing.T) {
 		t.Errorf("expected service dir writable, got data=%q err=%v", data, err)
 	}
 }
+
+// TestIsolationReadOnlyMountWithNestedSubmount 验证 H-06-01：
+// :ro 绑定挂载源目录内存在嵌套子挂载时，顶层与嵌套子挂载在容器内均必须为只读。
+func TestIsolationReadOnlyMountWithNestedSubmount(t *testing.T) {
+	if !nsenter.CheckCapSysAdmin() {
+		t.Skip("requires CAP_SYS_ADMIN (run inside unshare -rm or privileged container)")
+	}
+	helperBin := buildStaticHelper(t)
+
+	srcDir := t.TempDir()
+	nestedDir := filepath.Join(srcDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mount", "-t", "tmpfs", "tmpfs", nestedDir).CombinedOutput(); err != nil {
+		t.Skipf("cannot mount nested tmpfs in current environment: %v (%s)", err, out)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("umount", nestedDir).Run()
+	})
+
+	targetDir := t.TempDir()
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "ro-nested-svc")
+	if err := os.MkdirAll(svcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	svcEntry := &watch.ServiceEntry{
+		Name:       "ro-nested-svc",
+		ConfigPath: filepath.Join(svcDir, "service.yaml"),
+		Config: &config.ServiceConfig{
+			Name:    "ro-nested-svc",
+			Version: "1.0.0",
+			Command: config.CommandArgs{
+				helperBin, "inspect", "", filepath.Join(targetDir, "nested", "should-fail"),
+			},
+			Mounts: []string{srcDir + ":" + targetDir + ":ro"},
+		},
+	}
+
+	res, err := LaunchServiceProcess(ServiceLaunchOptions{
+		BaseDir:      baseDir,
+		ServiceEntry: svcEntry,
+	})
+	if err != nil {
+		t.Fatalf("LaunchServiceProcess nested ro mount failed: %v", err)
+	}
+	outBytes, _ := io.ReadAll(res.Process.StdoutPipe())
+	errBytes, _ := io.ReadAll(res.Process.StderrPipe())
+	exitCode, _, _ := res.Process.Wait()
+	if exitCode != 0 {
+		t.Fatalf("nested ro exit=%d stdout=%q stderr=%q", exitCode, outBytes, errBytes)
+	}
+	if !strings.Contains(string(outBytes), "RO_BLOCKED=true") {
+		t.Fatalf("expected nested submount write blocked (RO_BLOCKED=true), got %q", outBytes)
+	}
+}

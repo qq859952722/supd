@@ -562,3 +562,31 @@ func TestWatcher_SymlinkBaseDirAndTransientVanishedDir(t *testing.T) {
 	default:
 	}
 }
+
+// TestWatcher_DisableInvokesOnDisable_A08_2 验证 A-08-2：
+// watcher 被禁用时仅触发一次 onDisable 回调（供上层发布 system_resource_warning 事件）。
+func TestWatcher_DisableInvokesOnDisable_A08_2(t *testing.T) {
+	w, err := NewWatcher(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Start()
+	defer w.Stop()
+
+	calls := 0
+	var gotReason string
+	w.SetOnDisable(func(reason string) {
+		calls++
+		gotReason = reason
+	})
+
+	w.disable("ENOSPC: no space left on device")
+	w.disable("duplicate call ignored")
+
+	if calls != 1 {
+		t.Fatalf("expected onDisable called once, got %d", calls)
+	}
+	if !strings.Contains(gotReason, "ENOSPC") {
+		t.Fatalf("expected reason to contain ENOSPC, got %q", gotReason)
+	}
+}

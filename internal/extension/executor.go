@@ -353,7 +353,7 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		if warn != "" {
 			slog.Warn(warn, "extension", meta.Name, "run_id", runID)
 		}
-		if uid != uint32(os.Getuid()) || gid != uint32(os.Getgid()) || len(groups) > 0 {
+		if uid != uint32(os.Getuid()) || gid != uint32(os.Getgid()) {
 			gids := make([]int, len(groups))
 			for i, g := range groups {
 				gids[i] = int(g)

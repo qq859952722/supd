@@ -606,17 +606,8 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 	}
 	tracker := d.concurrencyMgr.GetTracker(trackerScope, meta.Name, actionID, cfg.Policy, cfg.DebounceMs)
 
-	// J-02-001: 构建合并后的环境变量（REQ-F-015 4层合并）
-	mergedEnvSlice := d.buildMergedEnv(tc)
-
-	// 合并运行时临时 Env（由前端"运行时参数编辑抽屉"传入）
-	// 追加到 mergedEnvSlice 之后，在 executor.go 中位于 supdEnv 之前，
-	// 确保：1) 覆盖 env.yaml 同名变量；2) 不能覆盖 SUPD_* 保护变量
-	if len(tc.TempEnv) > 0 {
-		for k, v := range tc.TempEnv {
-			mergedEnvSlice = append(mergedEnvSlice, fmt.Sprintf("%s=%s", k, v))
-		}
-	}
+	// J-02-001 / R-N2: 构建 4 层 env 合并结果并叠加运行时临时 TempEnv
+	mergedEnvSlice := d.BuildMergedEnv(tc)
 
 	// 通过 tracker 执行，应用并发策略（replace/serialize/parallel/debounce）
 	// 传入 ctx 作为父 context，确保外部取消能传播到扩展任务
@@ -725,6 +716,17 @@ func loadOptionalEnvFile(path string) *config.EnvFile {
 		return nil
 	}
 	return ef
+}
+
+// BuildMergedEnv 构建 4 层 env 合并结果并叠加运行时临时 TempEnv（供并发路径与 dry_run 共用）。
+func (d *Dispatcher) BuildMergedEnv(tc TriggerContext) []string {
+	mergedEnvSlice := d.buildMergedEnv(tc)
+	if len(tc.TempEnv) > 0 {
+		for k, v := range tc.TempEnv {
+			mergedEnvSlice = append(mergedEnvSlice, fmt.Sprintf("%s=%s", k, v))
+		}
+	}
+	return mergedEnvSlice
 }
 
 func (d *Dispatcher) buildMergedEnv(tc TriggerContext) []string {

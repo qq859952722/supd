@@ -1960,6 +1960,57 @@ func TestCoreExtensionProvider_RunExtension_DryRun(t *testing.T) {
 	}
 }
 
+// TestCoreExtensionProvider_RunExtension_DryRun_TempEnv_RN2 验证 R-N2：
+// dry_run=true 绕过 ConcurrencyManager 时，仍保留 4 层 env 合并与临时 TempEnv 覆盖。
+func TestCoreExtensionProvider_RunExtension_DryRun_TempEnv_RN2(t *testing.T) {
+	baseDir := t.TempDir()
+	extDir := filepath.Join(baseDir, "extensions", "trial-ext")
+	if err := os.MkdirAll(extDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(t.TempDir(), "out.txt")
+	script := filepath.Join(extDir, "run.sh")
+	body := "#!/bin/sh\nprintf '%s' \"$SUPD_TRIAL_MARK\" > \"" + outFile + "\"\n"
+	if err := os.WriteFile(script, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	meta := testBuildMeta("trial-ext", true)
+	meta.Entry = "run.sh"
+	meta.Runtime = ""
+	discovery := &watch.DiscoveryResult{
+		GlobalExts: map[string]*watch.ExtensionEntry{
+			"trial-ext": {
+				Name:       "trial-ext",
+				ConfigPath: filepath.Join(extDir, "meta.yaml"),
+				Meta:       meta,
+			},
+		},
+	}
+	logDir := t.TempDir()
+	exec := extension.NewExecutor(logDir, baseDir)
+	disp := extension.NewDispatcher(exec, baseDir, logDir, 60)
+	p := &CoreExtensionProvider{
+		Discovery:  discovery,
+		Executor:   exec,
+		Dispatcher: disp,
+		TaskMgr:    extension.NewTaskManager(7),
+	}
+	_, err := p.RunExtension(context.Background(), "trial-ext", "run", "", true, map[string]string{
+		"SUPD_TRIAL_MARK": "MARKER-123",
+	})
+	if err != nil {
+		t.Fatalf("RunExtension dryRun failed: %v", err)
+	}
+	p.WaitRuns()
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read dry_run output file: %v", err)
+	}
+	if string(got) != "MARKER-123" {
+		t.Fatalf("dry_run SUPD_TRIAL_MARK = %q, want %q", string(got), "MARKER-123")
+	}
+}
+
 // TestCoreExtensionProvider_GetExtensionStatus_NotFound 验证扩展不存在返回错误。
 func TestCoreExtensionProvider_GetExtensionStatus_NotFound(t *testing.T) {
 	p := &CoreExtensionProvider{

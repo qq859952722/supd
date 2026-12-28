@@ -115,6 +115,8 @@ type ActionTracker struct {
 	pendingRuns     []*pendingRunInfo           // serialize 时的有界 FIFO 队列
 	debouncePending *debouncePendingInfo        // debounce 时的待执行任务
 	debouncer       *Debouncer                  // debounce 时的定时器
+	retired         bool                        // 热重载删除扩展后标记为退役，拒收新任务
+	onRetiredIdle   func()                      // 退役且无在途任务时回调清理 map 条目
 	mu              sync.Mutex
 }
 
@@ -137,6 +139,10 @@ func NewActionTracker(policy ConcurrencyPolicy, debounceMs int) *ActionTracker {
 // parentCtx: 父 context，取消时会传播到任务 context
 func (t *ActionTracker) Apply(parentCtx context.Context, runID string, execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
 	t.mu.Lock()
+	if t.retired {
+		t.mu.Unlock()
+		return &RunResult{RunID: runID, State: TaskCanceled, ResultLevel: "warning", ResultMsg: "extension retired"}, nil
+	}
 	policy := t.policy
 	t.mu.Unlock()
 	switch policy {
@@ -161,6 +167,10 @@ func (t *ActionTracker) Apply(parentCtx context.Context, runID string, execute f
 // - Step 3: 5 秒后仍未退出则不再等待，旧 goroutine 在进程退出后自行结束
 func (t *ActionTracker) applyReplace(parentCtx context.Context, runID string, execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
 	t.mu.Lock()
+	if t.retired {
+		t.mu.Unlock()
+		return &RunResult{RunID: runID, State: TaskCanceled, ResultLevel: "warning", ResultMsg: "extension retired"}, nil
+	}
 
 	// Step 1: 取消所有运行中任务的 context
 	// executor.go 监听 ctx.Done() 后先发 SIGTERM，5s 不退再 SIGKILL（C-05-01 修复）
@@ -203,8 +213,11 @@ func (t *ActionTracker) applyReplace(parentCtx context.Context, runID string, ex
 	// 清理
 	info.markDone()
 	t.mu.Lock()
-	delete(t.runningRuns, runID)
+	idleCb := t.releaseRunLocked(runID)
 	t.mu.Unlock()
+	if idleCb != nil {
+		idleCb()
+	}
 
 	return result, err
 }
@@ -215,6 +228,10 @@ func (t *ActionTracker) applySerialize(parentCtx context.Context, runID string, 
 	resultCh := make(chan applyResult, 1)
 
 	t.mu.Lock()
+	if t.retired {
+		t.mu.Unlock()
+		return &RunResult{RunID: runID, State: TaskCanceled, ResultLevel: "warning", ResultMsg: "extension retired"}, nil
+	}
 
 	if len(t.runningRuns) == 0 {
 		// 无运行中任务，直接执行
@@ -233,7 +250,11 @@ func (t *ActionTracker) applySerialize(parentCtx context.Context, runID string, 
 		delete(t.runningRuns, runID)
 		// 检查是否有排队任务
 		t.startPendingRunLocked()
+		idleCb := t.takeRetiredIdleLocked()
 		t.mu.Unlock()
+		if idleCb != nil {
+			idleCb()
+		}
 
 		return result, err
 	}
@@ -269,6 +290,10 @@ func (t *ActionTracker) applySerialize(parentCtx context.Context, runID string, 
 // REQ-F-018, 2.2.7: parallel — 并行跑，不限数量
 func (t *ActionTracker) applyParallel(parentCtx context.Context, runID string, execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
 	t.mu.Lock()
+	if t.retired {
+		t.mu.Unlock()
+		return &RunResult{RunID: runID, State: TaskCanceled, ResultLevel: "warning", ResultMsg: "extension retired"}, nil
+	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	info := &runningTaskInfo{
@@ -283,8 +308,11 @@ func (t *ActionTracker) applyParallel(parentCtx context.Context, runID string, e
 
 	info.markDone()
 	t.mu.Lock()
-	delete(t.runningRuns, runID)
+	idleCb := t.releaseRunLocked(runID)
 	t.mu.Unlock()
+	if idleCb != nil {
+		idleCb()
+	}
 
 	return result, err
 }
@@ -296,6 +324,10 @@ func (t *ActionTracker) applyDebounce(parentCtx context.Context, runID string, e
 	resultCh := make(chan applyResult, 1)
 
 	t.mu.Lock()
+	if t.retired {
+		t.mu.Unlock()
+		return &RunResult{RunID: runID, State: TaskCanceled, ResultLevel: "warning", ResultMsg: "extension retired"}, nil
+	}
 
 	// B-05-001 修复：持锁复查策略与 debouncer 是否在热重载切换策略时变为 nil，避免 TOCTOU nil pointer panic
 	if t.policy != PolicyDebounce || t.debouncer == nil {
@@ -408,8 +440,11 @@ func (t *ActionTracker) executeDebouncePending(parentCtx context.Context) {
 	// 清理
 	info.markDone()
 	t.mu.Lock()
-	delete(t.runningRuns, pending.runID)
+	idleCb := t.releaseRunLocked(pending.runID)
 	t.mu.Unlock()
+	if idleCb != nil {
+		idleCb()
+	}
 
 	// 发送结果
 	pending.resultCh <- applyResult{result: result, err: err}
@@ -455,7 +490,11 @@ func (t *ActionTracker) startPendingRunLocked() {
 		delete(t.runningRuns, pending.runID)
 		// 递归检查是否有更多排队任务
 		t.startPendingRunLocked()
+		idleCb := t.takeRetiredIdleLocked()
 		t.mu.Unlock()
+		if idleCb != nil {
+			idleCb()
+		}
 
 		pending.resultCh <- applyResult{result: result, err: err}
 	}()
@@ -466,10 +505,10 @@ func (t *ActionTracker) startPendingRunLocked() {
 // serialize 时检查是否有 pendingRun，有则执行
 func (t *ActionTracker) RunCompleted(runID string, result *RunResult) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 
 	info, ok := t.runningRuns[runID]
 	if !ok {
+		t.mu.Unlock()
 		return
 	}
 
@@ -479,6 +518,11 @@ func (t *ActionTracker) RunCompleted(runID string, result *RunResult) {
 	// serialize 时检查是否有排队任务
 	if t.policy == PolicySerialize {
 		t.startPendingRunLocked()
+	}
+	idleCb := t.takeRetiredIdleLocked()
+	t.mu.Unlock()
+	if idleCb != nil {
+		idleCb()
 	}
 }
 
@@ -524,27 +568,56 @@ func (t *ActionTracker) CancelRunning(runID string) bool {
 	return false
 }
 
-// Stop 停止 tracker，取消 debounce timer 和 pending 任务
-// B-05-002: 热重载删除扩展时调用，避免 tracker 残留
-// 注意：不取消运行中任务（让它们自然完成），符合"热重载不影响运行中服务"原则
-func (t *ActionTracker) Stop() {
+// releaseRunLocked 移除 runID 并检查是否已退役且空闲。须在持有 t.mu 时调用。
+func (t *ActionTracker) releaseRunLocked(runID string) func() {
+	delete(t.runningRuns, runID)
+	return t.takeRetiredIdleLocked()
+}
+
+// takeRetiredIdleLocked 若 tracker 已退役且无运行/排队任务，取出并清空 onRetiredIdle 回调。
+func (t *ActionTracker) takeRetiredIdleLocked() func() {
+	if !t.retired || len(t.runningRuns) > 0 || len(t.pendingRuns) > 0 || t.debouncePending != nil {
+		return nil
+	}
+	cb := t.onRetiredIdle
+	t.onRetiredIdle = nil
+	return cb
+}
+
+// IsRetired 返回 tracker 是否已被热重载标记为退役。
+func (t *ActionTracker) IsRetired() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.retired
+}
 
-	// 停止 debounce timer
+// MarkRetired 将 tracker 标记为退役：停止 debounce、取消 pending、拒收新任务。
+// 若当前无运行中任务则立即返回 true；否则登记 onIdle 回调并在末任务退出后触发，返回 false。
+func (t *ActionTracker) MarkRetired(onIdle func()) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.retired = true
+	t.stopPendingLocked()
+	if len(t.runningRuns) == 0 {
+		return true
+	}
+	if onIdle != nil {
+		t.onRetiredIdle = onIdle
+	}
+	return false
+}
+
+// stopPendingLocked 停止 debounce timer 并取消所有排队/防抖待执行任务。须持 t.mu。
+func (t *ActionTracker) stopPendingLocked() {
 	if t.debouncer != nil {
 		t.debouncer.Stop()
 	}
-
-	// 取消 serialize 的全部 pending 任务。
 	for _, pending := range t.pendingRuns {
 		pending.resultCh <- applyResult{
 			result: &RunResult{RunID: pending.runID, State: TaskCanceled},
 		}
 	}
 	t.pendingRuns = nil
-
-	// 取消 debounce 的 pending 任务
 	if t.debouncePending != nil {
 		t.debouncePending.resultCh <- applyResult{
 			result: &RunResult{
@@ -554,8 +627,15 @@ func (t *ActionTracker) Stop() {
 		}
 		t.debouncePending = nil
 	}
+}
 
-	// 不取消 runningRuns（让运行中任务自然完成）
+// Stop 停止 tracker，取消 debounce timer 和 pending 任务
+// B-05-002: 热重载删除扩展时调用，避免 tracker 残留
+// 注意：不取消运行中任务（让它们自然完成），符合"热重载不影响运行中服务"原则
+func (t *ActionTracker) Stop() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.stopPendingLocked()
 }
 
 // HasRunning 是否有运行中的任务
@@ -601,7 +681,7 @@ func (m *ConcurrencyManager) GetTracker(serviceName, extName, actionID string, p
 	tracker, ok := m.trackers[key]
 	m.mu.RUnlock()
 
-	if ok {
+	if ok && !tracker.IsRetired() {
 		// A-04-001 修复：热重载修改 concurrency 策略或 debounce 秒数时同步刷新已有 tracker
 		tracker.UpdatePolicy(policy, debounceMs)
 		return tracker
@@ -612,7 +692,7 @@ func (m *ConcurrencyManager) GetTracker(serviceName, extName, actionID string, p
 
 	// Double-check after acquiring write lock
 	tracker, ok = m.trackers[key]
-	if ok {
+	if ok && !tracker.IsRetired() {
 		tracker.UpdatePolicy(policy, debounceMs)
 		return tracker
 	}
@@ -806,15 +886,22 @@ func (m *ConcurrencyManager) HasRunningExtensionForService(serviceName string) b
 
 // RemoveExtension 移除指定服务下指定扩展的所有 tracker（热重载删除扩展时调用）
 // B-05-002: 清理 trackers map 中指定扩展的条目，避免内存泄漏
-// B-05-01: 若 tracker 仍有运行中任务，则仅停止 debounce 并保留在 map 中，
-// 确保 Cancel / WaitForAllRunning 仍能追踪在途任务，直至其退出后再清理。
+// B-05-01 / R-N4: 若 tracker 仍有运行中任务，调用 MarkRetired 拒收新任务、停止 debounce，
+// 并保留在 map 中直至末任务退出后自动摘除（校验指针相等避免误删同名新扩展）。
 func (m *ConcurrencyManager) RemoveExtension(serviceName, extName string) {
 	m.mu.Lock()
 	for key, tracker := range m.trackers {
 		if key.ServiceName == serviceName && key.ExtensionName == extName {
-			tracker.Stop()
-			if !tracker.HasRunning() {
-				delete(m.trackers, key)
+			k := key
+			tr := tracker
+			if tr.MarkRetired(func() {
+				m.mu.Lock()
+				if m.trackers[k] == tr {
+					delete(m.trackers, k)
+				}
+				m.mu.Unlock()
+			}) {
+				delete(m.trackers, k)
 			}
 		}
 	}
