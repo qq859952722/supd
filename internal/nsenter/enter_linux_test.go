@@ -249,3 +249,85 @@ func TestApplyCredentialAndResolveExecBinary_C04(t *testing.T) {
 		t.Fatal("expected missing binary to fail")
 	}
 }
+
+// TestResolveExecBinary_DuplicatePATHLastWins_A1101 验证 A-11-01：
+// 环境变量含多个 PATH= 条目时，resolveExecBinary 必须按 last-wins 语义查找（与 dedupEnvLastWins / os/exec 一致）。
+func TestResolveExecBinary_DuplicatePATHLastWins_A1101(t *testing.T) {
+	dirOld := t.TempDir()
+	dirNew := t.TempDir()
+	oldBin := filepath.Join(dirOld, "dup-tool")
+	newBin := filepath.Join(dirNew, "dup-tool")
+	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\necho old\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newBin, []byte("#!/bin/sh\necho new\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := resolveExecBinary("dup-tool", []string{
+		"PATH=" + dirOld,
+		"FOO=bar",
+		"PATH=" + dirNew,
+	})
+	if err != nil {
+		t.Fatalf("resolveExecBinary failed: %v", err)
+	}
+	if got != newBin {
+		t.Fatalf("resolveExecBinary = %q, want last-wins %q (not %q)", got, newBin, oldBin)
+	}
+
+	// 最后一个 PATH= 为空时应回退默认系统 PATH，而非命中被覆盖的旧 dirOld
+	if gotEmpty, err := resolveExecBinary("dup-tool", []string{"PATH=" + dirOld, "PATH="}); err == nil {
+		t.Fatalf("expected dup-tool not found after empty PATH override, got %q", gotEmpty)
+	}
+}
+
+// TestSetupVirtualSystemRoot_RejectsForbiddenAndBrokenRootFS_H0601 验证 nsenter 终审落点（Sink）：
+// 在触发任何 unix.Mount 内核操作之前，Fail-Closed 拒绝核心目录禁区、危险软链、父目录软链、断链、非目录及缺失路径。
+func TestSetupVirtualSystemRoot_RejectsForbiddenAndBrokenRootFS_H0601(t *testing.T) {
+	tmp := t.TempDir()
+
+	leafEtc := filepath.Join(tmp, "leaf-etc")
+	if err := os.Symlink("/etc", leafEtc); err != nil {
+		t.Fatal(err)
+	}
+	parentEtc := filepath.Join(tmp, "parent-etc")
+	if err := os.Symlink("/etc", parentEtc); err != nil {
+		t.Fatal(err)
+	}
+	brokenLink := filepath.Join(tmp, "broken-rootfs")
+	if err := os.Symlink(filepath.Join(tmp, "does-not-exist"), brokenLink); err != nil {
+		t.Fatal(err)
+	}
+	regFile := filepath.Join(tmp, "reg-file")
+	if err := os.WriteFile(regFile, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		rootfs string
+	}{
+		{"empty", ""},
+		{"direct_root", "/"},
+		{"direct_etc", "/etc"},
+		{"direct_proc", "/proc"},
+		{"leaf_symlink_etc", leafEtc},
+		{"parent_symlink_etc", filepath.Join(parentEtc, "rootfs")},
+		{"broken_symlink", brokenLink},
+		{"regular_file", regFile},
+		{"missing_dir", filepath.Join(tmp, "missing-rootfs")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := setupVirtualSystemRoot(&IsolationSpec{RootFS: tc.rootfs})
+			if err == nil {
+				t.Fatalf("setupVirtualSystemRoot(%q) = nil, want error", tc.rootfs)
+			}
+			if !strings.Contains(err.Error(), "invalid rootfs") {
+				t.Fatalf("setupVirtualSystemRoot(%q) err = %v, want rejection before mount ('invalid rootfs')", tc.rootfs, err)
+			}
+		})
+	}
+}

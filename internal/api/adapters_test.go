@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
+	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
 	"github.com/supdorg/supd/internal/watch"
 )
@@ -1348,11 +1350,13 @@ func TestConfigRuntimeProvider_UploadRuntime_AtomicReplace(t *testing.T) {
 func testBuildMeta(name string, withActions bool) *config.ExtensionMeta {
 	enabled := true
 	meta := &config.ExtensionMeta{
-		Name:    name,
-		Version: "1.0.0",
-		Enabled: &enabled,
-		Runtime: "bash",
-		Entry:   "main.sh",
+		Name:           name,
+		Version:        "1.0.0",
+		Enabled:        &enabled,
+		Runtime:        "bash",
+		Entry:          "main.sh",
+		TimeoutSeconds: 600,
+		Concurrency:    "replace",
 	}
 	if withActions {
 		meta.Actions = []config.Action{{ID: "run", Label: "Run"}}
@@ -1856,7 +1860,7 @@ func TestCoreExtensionProvider_CreateExtension(t *testing.T) {
 	})
 }
 
-// TestCoreExtensionProvider_UpdateExtension_NotFound 验证更新不存在的扩展返回错误。
+// TestCoreExtensionProvider_UpdateExtension_NotFound 验证更新不存在的扩展返回 ErrExtensionNotFound（404 语义优先于 422）。
 func TestCoreExtensionProvider_UpdateExtension_NotFound(t *testing.T) {
 	p := &CoreExtensionProvider{
 		Discovery: &watch.DiscoveryResult{
@@ -1864,8 +1868,92 @@ func TestCoreExtensionProvider_UpdateExtension_NotFound(t *testing.T) {
 			Services:   map[string]*watch.ServiceEntry{},
 		},
 	}
-	if err := p.UpdateExtension("nonexistent", &config.ExtensionMeta{}, ""); err == nil {
-		t.Errorf("UpdateExtension on missing: expected error, got nil")
+	err := p.UpdateExtension("nonexistent", &config.ExtensionMeta{}, "")
+	if err == nil {
+		t.Fatalf("UpdateExtension on missing: expected error, got nil")
+	}
+	var se *errors.ServiceError
+	if !stderrors.As(err, &se) || se.Code != errors.ErrExtensionNotFound {
+		t.Errorf("UpdateExtension on missing: want ServiceError(%s), got %T %v", errors.ErrExtensionNotFound, err, err)
+	}
+}
+
+// TestCoreExtensionProvider_UpdateExtension_SinkValidation 验证 D-07-01 Sink 防线不可绕过：
+// nil / 空 ConfigPath / name 不匹配 / 非法 meta / 作用域违规均返回 *ServiceError(ErrServiceConfigInvalid) 且不写盘。
+func TestCoreExtensionProvider_UpdateExtension_SinkValidation(t *testing.T) {
+	discovery, transMetaPath, _ := testBuildMultiSameNameDiscovery(t)
+	globalDir := filepath.Join(t.TempDir(), "extensions", "gext")
+	if err := os.MkdirAll(globalDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	globalMetaPath := filepath.Join(globalDir, "meta.yaml")
+	origGlobal := []byte("name: gext\nversion: \"1.0.0\"\nentry: run.sh\ntimeout_seconds: 600\nconcurrency: replace\n")
+	if err := os.WriteFile(globalMetaPath, origGlobal, 0644); err != nil {
+		t.Fatal(err)
+	}
+	origTrans := []byte("name: shared-ext\nversion: \"1.0.0\"\nentry: run.sh\ntimeout_seconds: 600\nconcurrency: replace\n")
+	if err := os.WriteFile(transMetaPath, origTrans, 0644); err != nil {
+		t.Fatal(err)
+	}
+	discovery.GlobalExts["gext"] = &watch.ExtensionEntry{
+		Name:       "gext",
+		ConfigPath: globalMetaPath,
+		Meta:       testBuildMeta("gext", true),
+	}
+	discovery.GlobalExts["empty-path"] = &watch.ExtensionEntry{
+		Name:       "empty-path",
+		ConfigPath: "",
+	}
+	p := &CoreExtensionProvider{Discovery: discovery}
+
+	assertConfigInvalid := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		var se *errors.ServiceError
+		if !stderrors.As(err, &se) || se.Code != errors.ErrServiceConfigInvalid {
+			t.Fatalf("want *ServiceError(%s), got %T %v", errors.ErrServiceConfigInvalid, err, err)
+		}
+	}
+
+	t.Run("NilMeta", func(t *testing.T) {
+		assertConfigInvalid(t, p.UpdateExtension("gext", nil, ""))
+	})
+
+	t.Run("EmptyConfigPath", func(t *testing.T) {
+		assertConfigInvalid(t, p.UpdateExtension("empty-path", testBuildMeta("empty-path", true), ""))
+	})
+
+	t.Run("NameMismatch", func(t *testing.T) {
+		assertConfigInvalid(t, p.UpdateExtension("gext", testBuildMeta("other", true), ""))
+	})
+
+	t.Run("InvalidMeta", func(t *testing.T) {
+		assertConfigInvalid(t, p.UpdateExtension("gext", &config.ExtensionMeta{Name: "gext"}, ""))
+	})
+
+	t.Run("GlobalScopeViolation", func(t *testing.T) {
+		meta := testBuildMeta("gext", true)
+		tr := true
+		meta.InheritServiceEnv = &tr
+		assertConfigInvalid(t, p.UpdateExtension("gext", meta, ""))
+	})
+
+	t.Run("ServiceScopeViolationEvenWithEmptyServiceArg", func(t *testing.T) {
+		// 直调方传 service="" 时命中服务级扩展，仍须按 info.Service != "" 校验作用域
+		meta := testBuildMeta("shared-ext", true)
+		meta.Runtime = ""
+		meta.System = "alpine"
+		assertConfigInvalid(t, p.UpdateExtension("shared-ext", meta, ""))
+	})
+
+	// 所有被拒调用均不得修改磁盘原文件
+	if got, err := os.ReadFile(globalMetaPath); err != nil || string(got) != string(origGlobal) {
+		t.Errorf("global meta.yaml modified on rejected updates: got=%q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(transMetaPath); err != nil || string(got) != string(origTrans) {
+		t.Errorf("service meta.yaml modified on rejected updates: got=%q err=%v", got, err)
 	}
 }
 

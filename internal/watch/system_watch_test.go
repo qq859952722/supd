@@ -3,6 +3,7 @@ package watch
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
@@ -99,5 +100,74 @@ func TestClassifySystemAndServiceIsolationChanges(t *testing.T) {
 	svcChanges := ClassifyChange("/etc/supd/services/app/service.yaml", oldSvc, newSvc)
 	if len(svcChanges) != 1 || svcChanges[0].Category != CategoryNeedRestart {
 		t.Fatalf("unexpected service isolation classification: %+v", svcChanges)
+	}
+}
+
+func TestDiscoverSystems_RejectsBrokenAndForbiddenRootFSSymlink_H0601(t *testing.T) {
+	baseDir := t.TempDir()
+
+	// 1. 断链 rootfs 软链：应先报软链解析失败（而非含糊的 missing rootfs directory）
+	brokenDir := filepath.Join(baseDir, "systems", "broken-sys")
+	if err := os.MkdirAll(brokenDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenDir, "system.yaml"), []byte("name: broken-sys\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-supd-h0601-target", filepath.Join(brokenDir, "rootfs")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 指向 /etc 的叶软链：应拦截并报 forbidden
+	etcDir := filepath.Join(baseDir, "systems", "etc-sys")
+	if err := os.MkdirAll(etcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etcDir, "system.yaml"), []byte("name: etc-sys\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc", filepath.Join(etcDir, "rootfs")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 普通缺失 rootfs：仍应保持 "missing rootfs directory"
+	missingDir := filepath.Join(baseDir, "systems", "missing-sys")
+	if err := os.MkdirAll(missingDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(missingDir, "system.yaml"), []byte("name: missing-sys\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := NewDiscovery(baseDir, "").Scan()
+
+	brokenSE := res.Systems["broken-sys"]
+	if brokenSE == nil || brokenSE.ParseError == "" || brokenSE.ParseError == "missing rootfs directory" {
+		t.Fatalf("broken-sys ParseError = %q, want specific invalid/symlink rootfs error", func() string {
+			if brokenSE == nil {
+				return "<nil>"
+			}
+			return brokenSE.ParseError
+		}())
+	}
+
+	etcSE := res.Systems["etc-sys"]
+	if etcSE == nil || !strings.Contains(etcSE.ParseError, "forbidden") {
+		t.Fatalf("etc-sys ParseError = %q, want forbidden error", func() string {
+			if etcSE == nil {
+				return "<nil>"
+			}
+			return etcSE.ParseError
+		}())
+	}
+
+	missingSE := res.Systems["missing-sys"]
+	if missingSE == nil || missingSE.ParseError != "missing rootfs directory" {
+		t.Fatalf("missing-sys ParseError = %q, want %q", func() string {
+			if missingSE == nil {
+				return "<nil>"
+			}
+			return missingSE.ParseError
+		}(), "missing rootfs directory")
 	}
 }

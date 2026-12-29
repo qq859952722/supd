@@ -45,6 +45,11 @@ type RuntimeHooks struct {
 //
 // 铁律：严禁在持有 stateMu 期间执行 Wait、Readiness、I/O、logger.Close()、
 // sm.Close()、LogHub.RemoveService() 或任何外部钩子！
+type cancelEntry struct {
+	token  uint64
+	cancel context.CancelFunc
+}
+
 type ServiceRuntime struct {
 	baseDir string
 	logDir  string
@@ -53,7 +58,8 @@ type ServiceRuntime struct {
 	snapshot       atomic.Pointer[RuntimeSnapshot]
 	stateMachines  map[string]*StateMachine
 	restartEngines map[string]*RestartEngine
-	cancelFuncs    map[string]context.CancelFunc
+	cancelFuncs    map[string]cancelEntry
+	cancelSeq      atomic.Uint64
 	unloading      map[string]bool
 
 	loggersMu sync.Mutex
@@ -94,7 +100,7 @@ func NewServiceRuntime(
 		logDir:          logDir,
 		stateMachines:   make(map[string]*StateMachine),
 		restartEngines:  make(map[string]*RestartEngine),
-		cancelFuncs:     make(map[string]context.CancelFunc),
+		cancelFuncs:     make(map[string]cancelEntry),
 		unloading:       make(map[string]bool),
 		loggers:         make(map[string]*logging.ServiceLogger),
 		shutdownGraceCh: make(chan struct{}),
@@ -177,17 +183,24 @@ func (rt *ServiceRuntime) GetLogger(name string) *logging.ServiceLogger {
 	return rt.loggers[name]
 }
 
-// CloseLogger 摘除并关闭指定服务的活跃 ServiceLogger。
-// 排空/超时/强关全部由 ServiceLogger.Close() 内部实现（含 started 判定与 250ms+500ms 有界等待），
-// 外层不得再叠加 select 等待：否则未启动日志器白发 750ms，已启动日志器叠加成 1.5s 双重阻塞。
-func (rt *ServiceRuntime) CloseLogger(name string) {
+// DetachLogger 仅从 map 中摘除并返回指定服务的活跃 ServiceLogger（零阻塞，不执行 Close），
+// 供两段式清理在短临界区内解除所有权后于锁外关闭，避免持 LifecycleLocks 等待 250ms+500ms 排空。
+func (rt *ServiceRuntime) DetachLogger(name string) *logging.ServiceLogger {
 	if rt == nil {
-		return
+		return nil
 	}
 	rt.loggersMu.Lock()
 	l := rt.loggers[name]
 	delete(rt.loggers, name)
 	rt.loggersMu.Unlock()
+	return l
+}
+
+// CloseLogger 摘除并关闭指定服务的活跃 ServiceLogger。
+// 排空/超时/强关全部由 ServiceLogger.Close() 内部实现（含 started 判定与 250ms+500ms 有界等待），
+// 外层不得再叠加 select 等待：否则未启动日志器白发 750ms，已启动日志器叠加成 1.5s 双重阻塞。
+func (rt *ServiceRuntime) CloseLogger(name string) {
+	l := rt.DetachLogger(name)
 	if l == nil {
 		return
 	}
@@ -261,10 +274,7 @@ func (rt *ServiceRuntime) bindStateMachineMeta(name string, sm *StateMachine) {
 		svcName := name
 		pm := rt.ProcessMgr
 		sm.SetPIDProvider(func() int {
-			if p, ok := pm.Get(svcName); ok && p != nil {
-				return p.PID()
-			}
-			return 0
+			return pm.ActivePID(svcName)
 		})
 	}
 }
@@ -291,26 +301,59 @@ func (rt *ServiceRuntime) SeedFromBootstrap(
 		rt.restartEngines = engines
 	}
 	if cancels != nil {
-		copied := make(map[string]context.CancelFunc, len(cancels))
+		copied := make(map[string]cancelEntry, len(cancels))
 		for k, v := range cancels {
-			copied[k] = v
+			if v == nil {
+				continue
+			}
+			copied[k] = cancelEntry{token: rt.cancelSeq.Add(1), cancel: v}
 		}
 		rt.cancelFuncs = copied
 	}
 }
 
-// SetCancelFunc 唯一写入口：登记服务的 supervisor/readiness cancel 函数（根治 M3）。
-func (rt *ServiceRuntime) SetCancelFunc(name string, cancel context.CancelFunc) {
+// RegisterCancelFunc 登记服务的 supervisor/readiness cancel 函数并返回单调代次令牌。
+// cancel == nil 时删除条目并返回 0。
+func (rt *ServiceRuntime) RegisterCancelFunc(name string, cancel context.CancelFunc) uint64 {
 	if rt == nil {
-		return
+		return 0
+	}
+	if cancel == nil {
+		rt.stateMu.Lock()
+		delete(rt.cancelFuncs, name)
+		rt.stateMu.Unlock()
+		return 0
+	}
+	token := rt.cancelSeq.Add(1)
+	rt.stateMu.Lock()
+	if rt.cancelFuncs == nil {
+		rt.cancelFuncs = make(map[string]cancelEntry)
+	}
+	rt.cancelFuncs[name] = cancelEntry{token: token, cancel: cancel}
+	rt.stateMu.Unlock()
+	return token
+}
+
+// DeleteCancelFuncIfMatch 仅当 name 当前登记的令牌精确匹配 token 时才移除条目（不触发 cancel）。
+// 供 supervisor defer 安全清理自身条目，杜绝跨代误删新世代进程的 cancelFunc。
+func (rt *ServiceRuntime) DeleteCancelFuncIfMatch(name string, token uint64) bool {
+	if rt == nil || token == 0 {
+		return false
 	}
 	rt.stateMu.Lock()
-	if cancel == nil {
-		delete(rt.cancelFuncs, name)
-	} else {
-		rt.cancelFuncs[name] = cancel
+	entry, ok := rt.cancelFuncs[name]
+	if !ok || entry.token != token {
+		rt.stateMu.Unlock()
+		return false
 	}
+	delete(rt.cancelFuncs, name)
 	rt.stateMu.Unlock()
+	return true
+}
+
+// SetCancelFunc 唯一写入口：登记服务的 supervisor/readiness cancel 函数（根治 M3）。
+func (rt *ServiceRuntime) SetCancelFunc(name string, cancel context.CancelFunc) {
+	_ = rt.RegisterCancelFunc(name, cancel)
 }
 
 // CancelAndDelete 取消并移除服务的 cancel 函数（幂等）。
@@ -319,11 +362,11 @@ func (rt *ServiceRuntime) CancelAndDelete(name string) {
 		return
 	}
 	rt.stateMu.Lock()
-	cancel := rt.cancelFuncs[name]
+	entry := rt.cancelFuncs[name]
 	delete(rt.cancelFuncs, name)
 	rt.stateMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if entry.cancel != nil {
+		entry.cancel()
 	}
 }
 
@@ -389,6 +432,7 @@ func (rt *ServiceRuntime) MutateSystems(fn func(cur map[string]*watch.SystemEntr
 		Systems:    nextSys,
 		Errors:     oldDisc.Errors,
 	}
+	newDisc.SetPendingSeqs(oldDisc.PendingSeqsSnapshot())
 	nextSnap := &RuntimeSnapshot{
 		Config:          curSnap.Config,
 		Discovery:       newDisc,
@@ -441,10 +485,10 @@ func (rt *ServiceRuntime) CommitSnapshot(nextSnap *RuntimeSnapshot) {
 			if oldSM == nil {
 				delete(rt.stateMachines, name)
 				delete(rt.restartEngines, name)
-				if c, ok := rt.cancelFuncs[name]; ok {
+				if entry, ok := rt.cancelFuncs[name]; ok {
 					delete(rt.cancelFuncs, name)
-					if c != nil {
-						cancelsToRun = append(cancelsToRun, c)
+					if entry.cancel != nil {
+						cancelsToRun = append(cancelsToRun, entry.cancel)
 					}
 				}
 				postActions = append(postActions, unloadAction{name: name})
@@ -454,10 +498,10 @@ func (rt *ServiceRuntime) CommitSnapshot(nextSnap *RuntimeSnapshot) {
 			if (st == StatePending || st == StateDown || st == StateFailed) && !rt.unloading[name] {
 				delete(rt.stateMachines, name)
 				delete(rt.restartEngines, name)
-				if c, ok := rt.cancelFuncs[name]; ok {
+				if entry, ok := rt.cancelFuncs[name]; ok {
 					delete(rt.cancelFuncs, name)
-					if c != nil {
-						cancelsToRun = append(cancelsToRun, c)
+					if entry.cancel != nil {
+						cancelsToRun = append(cancelsToRun, entry.cancel)
 					}
 				}
 				postActions = append(postActions, unloadAction{name: name, sm: oldSM})
@@ -473,10 +517,10 @@ func (rt *ServiceRuntime) CommitSnapshot(nextSnap *RuntimeSnapshot) {
 			if _, exists := disc.Services[name]; !exists {
 				if _, hasSM := rt.stateMachines[name]; !hasSM {
 					delete(rt.restartEngines, name)
-					if c, ok := rt.cancelFuncs[name]; ok {
+					if entry, ok := rt.cancelFuncs[name]; ok {
 						delete(rt.cancelFuncs, name)
-						if c != nil {
-							cancelsToRun = append(cancelsToRun, c)
+						if entry.cancel != nil {
+							cancelsToRun = append(cancelsToRun, entry.cancel)
 						}
 					}
 					postActions = append(postActions, unloadAction{name: name})
@@ -553,9 +597,10 @@ func (rt *ServiceRuntime) WaitUnloads(ctx context.Context) {
 // 关机时（reason=="shutdown" 或 IsShuttingDown()）跳过逐服 OnAfterStop，统一交 Step 6 ShutdownSweep。
 func (rt *ServiceRuntime) StopServiceLocked(ctx context.Context, name, reason string) error {
 	sm, _ := rt.GetStateMachine(name)
+	var prevState ServiceState
 	if sm != nil {
-		st := sm.Current()
-		if st == StateDown || st == StatePending || st == StateFailed {
+		prevState = sm.Current()
+		if prevState == StateDown || prevState == StatePending || prevState == StateFailed {
 			return nil
 		}
 		sm.Transition(EventStopRequested)
@@ -565,7 +610,12 @@ func (rt *ServiceRuntime) StopServiceLocked(ctx context.Context, name, reason st
 
 	var proc *Process
 	if rt.ProcessMgr != nil {
-		proc, _ = rt.ProcessMgr.Get(name)
+		if alive, ok := rt.ProcessMgr.GetAlive(name); ok {
+			proc = alive
+		} else if stale, exists := rt.ProcessMgr.Get(name); exists && stale != nil {
+			rt.ProcessMgr.UnregisterIfMatch(name, stale)
+			rt.CloseLogger(name)
+		}
 	}
 
 	stopCfg := DefaultStopConfig()
@@ -597,15 +647,17 @@ func (rt *ServiceRuntime) StopServiceLocked(ctx context.Context, name, reason st
 		stopRes, stopErr = StopServiceWithPreStopCtx(ctx, proc, stopCfg, preStop)
 		duration = int64(time.Since(start).Seconds())
 		if rt.ProcessMgr != nil {
-			rt.ProcessMgr.Unregister(name)
+			rt.ProcessMgr.UnregisterIfMatch(name, proc)
 		}
 		rt.CloseLogger(name)
-	} else if preStop != nil {
-		_ = preStop(ctx)
 	}
 
 	if sm != nil {
-		if _, ok := sm.Transition(EventProcessExited); !ok {
+		ev := EventProcessExited
+		if proc == nil && prevState == StateStarting {
+			ev = EventBackoffAbort
+		}
+		if _, ok := sm.Transition(ev); !ok {
 			sm.ResetTo(StateDown)
 		}
 	}

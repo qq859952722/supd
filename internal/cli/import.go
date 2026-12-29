@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/supdorg/supd/internal/archive"
+	"github.com/supdorg/supd/internal/config"
 )
 
 // REQ-F-039: import 命令 — 导入服务/扩展
@@ -41,7 +42,8 @@ func detectArchiveIsExtension(path string) bool {
 		return false
 	}
 	defer f.Close()
-	files, err := archive.FileContentFromArchive(f, []string{"service.yaml", "meta.yaml"})
+	targets := append([]string{"service.yaml"}, config.ExtensionMetaFileNames...)
+	files, err := archive.FileContentFromArchive(f, targets)
 	if err != nil {
 		return false
 	}
@@ -51,7 +53,7 @@ func detectArchiveIsExtension(path string) bool {
 		base := filepath.Base(p)
 		if base == "service.yaml" {
 			hasService = true
-		} else if base == "meta.yaml" {
+		} else if config.IsExtensionMetaFileName(base) {
 			hasMeta = true
 		}
 	}

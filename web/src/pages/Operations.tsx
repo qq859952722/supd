@@ -27,6 +27,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { SkeletonTable } from '@/components/ui/Skeleton'
 import { toast } from '@/components/ui/Toast'
 import { getErrorMessage } from '@/lib/error-utils'
+import { getExtensionDetailPath } from '@/lib/extension-scope'
 import { t } from '@/lib/i18n'
 
 function fmtTime(ts: number): string {
@@ -856,7 +857,7 @@ function RunGroup({ title, runs }: { title: string; runs: OperationRun[] }) {
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 <RunStateBadge state={r.state} />
-                <Button variant="default" size="sm" title={t.operations.runLog} onClick={() => navigate(`/extensions/${encodeURIComponent(r.extension_name)}`)}>
+                <Button variant="default" size="sm" title={t.operations.runLog} onClick={() => navigate(getExtensionDetailPath(r.extension_name, r.service_name))}>
                   <FileText className="h-3 w-3" />
                   {t.operations.runLog}
                 </Button>

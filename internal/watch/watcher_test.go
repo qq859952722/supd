@@ -590,3 +590,265 @@ func TestWatcher_DisableInvokesOnDisable_A08_2(t *testing.T) {
 		t.Fatalf("expected reason to contain ENOSPC, got %q", gotReason)
 	}
 }
+
+// TestWatcher_ExternalExtensionDirNewChild_A0801 验证 A-08-01：
+// extension_dirs 位于 baseDir 外部时，运行期新建扩展子目录必须被自动 addWatch，写入 meta.yaml 可收到事件。
+func TestWatcher_ExternalExtensionDirNewChild_A0801(t *testing.T) {
+	baseDir := t.TempDir()
+	extRoot := t.TempDir() // 完全独立于 baseDir 之外
+
+	w, err := NewWatcher(baseDir, extRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Start()
+	defer w.Stop()
+
+	extDir := filepath.Join(extRoot, "new-ext")
+	if err := os.Mkdir(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.Events():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for external extension dir creation event")
+	}
+
+	time.Sleep(600 * time.Millisecond)
+	metaPath := filepath.Join(extDir, "meta.yaml")
+	if err := os.WriteFile(metaPath, []byte("name: new-ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case batch := <-w.Events():
+		for _, ev := range batch {
+			if ev.Path == metaPath {
+				return
+			}
+		}
+		t.Fatalf("expected event for %s, got batch: %+v", metaPath, batch)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for meta.yaml event inside newly created external extension dir")
+	}
+}
+
+// TestWatcher_ExternalExtensionDirEdgeCases_A0801 覆盖外部 extension_dirs 边界场景：
+// 1. 符号链接形式的外部 extRoot 运行期新建子目录并写入 meta.yml 能收到事件；
+// 2. 隐藏目录（.staging）不被 watch；
+// 3. 指向 extRoot 外部的符号链接子目录被边界校验拦截；
+// 4. 名为 data 的合法外部扩展被正常监听，而其深度 >=2 子目录不被监听。
+func TestWatcher_ExternalExtensionDirEdgeCases_A0801(t *testing.T) {
+	t.Run("symlink_external_ext_root_and_hidden_and_escape_and_data_named_ext", func(t *testing.T) {
+		baseDir := t.TempDir()
+		realExtRoot := t.TempDir()
+		outsideDir := t.TempDir()
+		linkParent := t.TempDir()
+		linkExtRoot := filepath.Join(linkParent, "ext-link")
+		if err := os.Symlink(realExtRoot, linkExtRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		// 启动期已存在名为 data 的合法外部扩展及其深层子目录 data/sub
+		dataExtDir := filepath.Join(realExtRoot, "data")
+		dataSubDir := filepath.Join(dataExtDir, "sub")
+		if err := os.MkdirAll(dataSubDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		w, err := NewWatcher(baseDir, linkExtRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Start()
+		defer w.Stop()
+
+		// 1) 名为 data 的合法外部扩展在启动期即已监控
+		dataMeta := filepath.Join(dataExtDir, "meta.yaml")
+		if err := os.WriteFile(dataMeta, []byte("name: data\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForEventPath := func(target string, timeout time.Duration) bool {
+			deadline := time.After(timeout)
+			for {
+				select {
+				case batch := <-w.Events():
+					for _, ev := range batch {
+						if ev.Path == target {
+							return true
+						}
+					}
+				case <-deadline:
+					return false
+				}
+			}
+		}
+		if !waitForEventPath(dataMeta, 3*time.Second) {
+			t.Fatalf("expected event for data-named external extension %s", dataMeta)
+		}
+
+		// 2) data/sub (深度 >=2) 不应被监听
+		deepFile := filepath.Join(dataSubDir, "noise.txt")
+		if err := os.WriteFile(deepFile, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if waitForEventPath(deepFile, 800*time.Millisecond) {
+			t.Fatalf("unexpected event for depth>=2 file %s", deepFile)
+		}
+
+		// 3) 符号链接外部 extRoot 下运行期新建子目录并写 meta.yml 应收到事件
+		newExt := filepath.Join(linkExtRoot, "dyn-ext")
+		if err := os.Mkdir(newExt, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realDynDir := filepath.Join(realExtRoot, "dyn-ext")
+		_ = waitForEventPath(realDynDir, 3*time.Second)
+		time.Sleep(600 * time.Millisecond)
+
+		metaYml := filepath.Join(realDynDir, "meta.yml")
+		if err := os.WriteFile(metaYml, []byte("name: dyn-ext\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !waitForEventPath(metaYml, 3*time.Second) {
+			t.Fatalf("expected event for meta.yml in new child under symlinked extRoot: %s", metaYml)
+		}
+
+		// 4) 隐藏目录 .staging 不应被 watch
+		stagingDir := filepath.Join(realExtRoot, ".staging")
+		if err := os.Mkdir(stagingDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = waitForEventPath(stagingDir, 1500*time.Millisecond)
+		stagingFile := filepath.Join(stagingDir, "meta.yaml")
+		if err := os.WriteFile(stagingFile, []byte("name: hidden\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if waitForEventPath(stagingFile, 800*time.Millisecond) {
+			t.Fatalf("unexpected event inside hidden dir %s", stagingFile)
+		}
+
+		// 5) 指向 extRoot 外部的符号链接子目录必须被边界校验拦截
+		escapeLink := filepath.Join(realExtRoot, "escape-ext")
+		if err := os.Symlink(outsideDir, escapeLink); err != nil {
+			t.Fatal(err)
+		}
+		_ = waitForEventPath(escapeLink, 1500*time.Millisecond)
+		outsideFile := filepath.Join(outsideDir, "meta.yaml")
+		if err := os.WriteFile(outsideFile, []byte("name: escape\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if waitForEventPath(outsideFile, 800*time.Millisecond) {
+			t.Fatalf("escape symlink target %s must not be watched", outsideFile)
+		}
+	})
+
+	t.Run("matchWatchRoot_longest_prefix_protects_baseDir_under_parent_extRoot", func(t *testing.T) {
+		parentDir := t.TempDir()
+		baseDir := filepath.Join(parentDir, "supd")
+		svcDir := filepath.Join(baseDir, "services", "web")
+		if err := os.MkdirAll(svcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		w := &Watcher{
+			baseDir:        baseDir,
+			extensionRoots: []string{parentDir},
+		}
+		matched, isExt, ok := w.matchWatchRoot(svcDir)
+		if !ok || isExt || matched != baseDir {
+			t.Fatalf("matchWatchRoot(%q) = (%q, isExt=%v, ok=%v), want (%q, false, true)", svcDir, matched, isExt, ok, baseDir)
+		}
+		if !w.shouldWatchDir(svcDir) {
+			t.Fatalf("expected baseDir service dir %q to remain watched when parentDir is an extRoot", svcDir)
+		}
+	})
+
+	t.Run("matchWatchRoot_equal_length_baseDir_tie_break", func(t *testing.T) {
+		baseDir := t.TempDir()
+		svcDir := filepath.Join(baseDir, "services", "web")
+		if err := os.MkdirAll(svcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		w := &Watcher{
+			baseDir:        baseDir,
+			extensionRoots: []string{baseDir},
+		}
+		matched, isExt, ok := w.matchWatchRoot(svcDir)
+		if !ok || isExt || matched != baseDir {
+			t.Fatalf("matchWatchRoot(%q) = (%q, isExt=%v, ok=%v), want (%q, false, true)", svcDir, matched, isExt, ok, baseDir)
+		}
+		if !w.shouldWatchDir(svcDir) {
+			t.Fatalf("expected baseDir service dir %q to remain watched when extension_dirs equals baseDir", svcDir)
+		}
+	})
+
+	t.Run("symlinked_default_extensions_dir_external_target", func(t *testing.T) {
+		for _, mode := range []string{"explicit_external_root", "default_extensions_dir"} {
+			t.Run(mode, func(t *testing.T) {
+				baseDir := t.TempDir()
+				extTarget := t.TempDir()
+				existingExt := filepath.Join(extTarget, "existing-ext")
+				if err := os.MkdirAll(existingExt, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(extTarget, filepath.Join(baseDir, "extensions")); err != nil {
+					t.Fatal(err)
+				}
+
+				var (
+					w   *Watcher
+					err error
+				)
+				if mode == "explicit_external_root" {
+					w, err = NewWatcher(baseDir, extTarget)
+				} else {
+					w, err = NewWatcher(baseDir)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.Start()
+				defer w.Stop()
+
+				waitForPath := func(target string, timeout time.Duration) bool {
+					deadline := time.After(timeout)
+					for {
+						select {
+						case batch := <-w.Events():
+							for _, ev := range batch {
+								if ev.Path == target {
+									return true
+								}
+							}
+						case <-deadline:
+							return false
+						}
+					}
+				}
+
+				// 启动期已有扩展目录修改 meta.yaml 应触发事件
+				existingMeta := filepath.Join(existingExt, "meta.yaml")
+				if err := os.WriteFile(existingMeta, []byte("name: existing-ext\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if !waitForPath(existingMeta, 3*time.Second) {
+					t.Fatalf("%s: expected startup watch event for %s", mode, existingMeta)
+				}
+
+				// 运行期新建扩展目录并写入 meta.yml 应触发事件
+				dynExt := filepath.Join(extTarget, "dyn-ext")
+				if err := os.Mkdir(dynExt, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				_ = waitForPath(dynExt, 3*time.Second)
+				time.Sleep(600 * time.Millisecond)
+
+				dynMeta := filepath.Join(dynExt, "meta.yml")
+				if err := os.WriteFile(dynMeta, []byte("name: dyn-ext\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if !waitForPath(dynMeta, 3*time.Second) {
+					t.Fatalf("%s: expected runtime watch event for %s", mode, dynMeta)
+				}
+			})
+		}
+	})
+}

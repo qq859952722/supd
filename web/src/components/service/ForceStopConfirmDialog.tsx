@@ -34,7 +34,8 @@ export function ForceStopConfirmDialog({
       aria-modal="true"
       aria-label={`确认强制停止 ${serviceName}`}
     >
-      <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => { if (!isPending) onClose() }} />
+      {/* 危险操作确认弹窗：点击遮罩不关闭（规格 §2.9.12） */}
+      <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
       <div className="relative z-10 w-full max-w-md rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-5 shadow-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[var(--color-text-error)]">

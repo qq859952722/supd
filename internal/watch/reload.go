@@ -17,9 +17,10 @@ import (
 // PendingChange 待生效的变更
 // REQ-F-027: "需重启服务"类型的变更标记为"待生效"，不自动重启服务，下次服务重启时应用
 type PendingChange struct {
-	ServiceName string            // 所属服务（全局配置为空）
+	ServiceName string             // 所属服务（全局配置为空）
 	Changes     []ClassifiedChange // 变更列表
-	DetectedAt  time.Time         // 检测时间
+	DetectedAt  time.Time          // 检测时间
+	Seq         uint64             // A-06-02: 单调递增代次，用于避免旧快照启动误清并发热重载的新待生效变更
 }
 
 // ReloadResult 热重载处理结果
@@ -36,6 +37,7 @@ type ReloadManager struct {
 	mu                 sync.RWMutex
 	discovery          *Discovery
 	pendingChanges     map[string]*PendingChange // key=服务名或"global"
+	nextSeq            uint64                    // A-06-02: 单调递增代次计数器（由 mu 保护）
 	supdPendingRestart []string                  // N-04-01: 需重启 supd 本身才能生效的 config.yaml 字段
 }
 
@@ -48,10 +50,14 @@ func NewReloadManager(discovery *Discovery) *ReloadManager {
 	}
 }
 
-// Reload 对比旧的 DiscoveryResult 和新的 DiscoveryResult，生成并提交 ReloadResult。
+// Reload 对比旧的 DiscoveryResult 和新的 DiscoveryResult，生成并提交 ReloadResult，
+// 同时将提交时刻的各服务 PendingChange 代次绑定至 newResult（A-06-02）。
 func (rm *ReloadManager) Reload(oldResult, newResult *DiscoveryResult) *ReloadResult {
 	result, pending := rm.ComputeReload(oldResult, newResult)
-	rm.CommitPendingChanges(pending, nil)
+	seqs := rm.CommitPendingChangesAndSnapshotSeqs(pending, nil)
+	if newResult != nil {
+		newResult.SetPendingSeqs(seqs)
+	}
 	return result
 }
 
@@ -89,6 +95,12 @@ func (rm *ReloadManager) CommitPendingChanges(pending []PendingChange, supdResta
 	if len(pending) == 0 && len(supdRestartFields) == 0 {
 		return
 	}
+	_ = rm.CommitPendingChangesAndSnapshotSeqs(pending, supdRestartFields)
+}
+
+// CommitPendingChangesAndSnapshotSeqs 在同一把锁内提交待生效变更与需重启 supd 字段，
+// 并返回此刻全部活跃 pendingChanges 的 key -> Seq 快照（即使本次 pending 为空也返回完整快照，A-06-02）。
+func (rm *ReloadManager) CommitPendingChangesAndSnapshotSeqs(pending []PendingChange, supdRestartFields []string) map[string]uint64 {
 	now := time.Now()
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
@@ -100,15 +112,21 @@ func (rm *ReloadManager) CommitPendingChanges(pending []PendingChange, supdResta
 		if key == "" {
 			key = "global"
 		}
+		// 即使同一字段连续修改且 mergeUniqueChanges 去重后切片长度不变，代次仍须无条件递增，
+		// 防止前一次启动尾部误清最新变更。
+		rm.nextSeq++
+		seq := rm.nextSeq
 		if existing, ok := rm.pendingChanges[key]; ok {
 			existing.Changes = mergeUniqueChanges(existing.Changes, pc.Changes)
 			existing.DetectedAt = now
+			existing.Seq = seq
 		} else {
 			copied := append([]ClassifiedChange(nil), pc.Changes...)
 			rm.pendingChanges[key] = &PendingChange{
 				ServiceName: pc.ServiceName,
 				Changes:     copied,
 				DetectedAt:  now,
+				Seq:         seq,
 			}
 		}
 	}
@@ -124,6 +142,42 @@ func (rm *ReloadManager) CommitPendingChanges(pending []PendingChange, supdResta
 			}
 		}
 	}
+	if len(rm.pendingChanges) == 0 {
+		return nil
+	}
+	seqs := make(map[string]uint64, len(rm.pendingChanges))
+	for k, pc := range rm.pendingChanges {
+		seqs[k] = pc.Seq
+	}
+	return seqs
+}
+
+// SnapshotPendingSeqs 返回当前所有活跃 pendingChanges 的 key -> Seq 副本（A-06-02）。
+func (rm *ReloadManager) SnapshotPendingSeqs() map[string]uint64 {
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	if len(rm.pendingChanges) == 0 {
+		return nil
+	}
+	seqs := make(map[string]uint64, len(rm.pendingChanges))
+	for k, pc := range rm.pendingChanges {
+		seqs[k] = pc.Seq
+	}
+	return seqs
+}
+
+// GetPendingSeq 返回指定服务当前待生效变更的代次（无待生效记录返回 0，A-06-02）。
+func (rm *ReloadManager) GetPendingSeq(serviceName string) uint64 {
+	key := serviceName
+	if key == "" {
+		key = "global"
+	}
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	if pc, ok := rm.pendingChanges[key]; ok {
+		return pc.Seq
+	}
+	return 0
 }
 
 // PendingSupdRestartFields 返回需重启 supd 才能生效的字段列表副本（N-04-01）。
@@ -356,6 +410,7 @@ func (rm *ReloadManager) GetPendingChanges(serviceName string) []PendingChange {
 			ServiceName: pc.ServiceName,
 			Changes:     append([]ClassifiedChange(nil), pc.Changes...),
 			DetectedAt:  pc.DetectedAt,
+			Seq:         pc.Seq,
 		}
 		return []PendingChange{cp}
 	}
@@ -372,6 +427,26 @@ func (rm *ReloadManager) ClearPendingChanges(serviceName string) {
 	rm.mu.Lock()
 	delete(rm.pendingChanges, key)
 	rm.mu.Unlock()
+}
+
+// ClearPendingChangesIfOlderThan 仅当指定服务的待生效变更代次 <= maxSeq 时清除（A-06-02）。
+// 返回 true 表示已清除或原本无待生效记录；返回 false 表示存在更新代次的变更而被保留。
+func (rm *ReloadManager) ClearPendingChangesIfOlderThan(serviceName string, maxSeq uint64) bool {
+	key := serviceName
+	if key == "" {
+		key = "global"
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	pc, ok := rm.pendingChanges[key]
+	if !ok {
+		return true
+	}
+	if pc.Seq <= maxSeq {
+		delete(rm.pendingChanges, key)
+		return true
+	}
+	return false
 }
 
 // ReloadConfig 对比全局配置变更并提交待生效与 supd 重启字段。

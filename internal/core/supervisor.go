@@ -134,10 +134,13 @@ type SupervisorCallbacks struct {
 	// GetProcess 获取当前已注册进程（用于代际安全 panic recover 核实归属）。
 	GetProcess func(name string) (*Process, bool)
 
-	// UnregisterProcess 注销崩溃收尾后的进程。
-	UnregisterProcess func(name string)
+	// UnregisterProcess 按进程指针精确归属注销进程（统一委托 ProcessManager.UnregisterIfMatch）。
+	UnregisterProcess func(name string, proc *Process) bool
 
-	// CloseLogger 关闭崩溃收尾后的日志器。
+	// DetachLogger 在短锁内零阻塞摘除服务日志器句柄，返回在锁外执行的去重关闭闭包。
+	DetachLogger func(name string) func()
+
+	// CloseLogger 保留作未注入 DetachLogger 时的兜底关闭回调（生产路径均注入 DetachLogger）。
 	CloseLogger func(name string)
 
 	// Source 标识服务来源（"cli"/"api"），用于 slog 日志区分
@@ -188,26 +191,50 @@ func RunSupervisor(
 		if callbacks.AcquireLifecycleLock != nil {
 			unlock = callbacks.AcquireLifecycleLock(name)
 		}
-		defer unlock()
-		if callbacks.GetProcess != nil {
+		if activeProc == nil {
+			// B32-AUD-02：退避前 cleanupBeforeBackoff 已注销旧进程；仅当未取消且无新世代接管时才收口至 failed。
+			if ctx.Err() != nil {
+				unlock()
+				return
+			}
+			if callbacks.GetProcess != nil {
+				if cur, ok := callbacks.GetProcess(name); ok && cur != nil {
+					unlock()
+					return
+				}
+			}
+		} else if callbacks.UnregisterProcess != nil {
+			if !callbacks.UnregisterProcess(name, activeProc) {
+				unlock()
+				return
+			}
+		} else if callbacks.GetProcess != nil {
 			cur, ok := callbacks.GetProcess(name)
 			if !ok || cur != activeProc {
+				unlock()
 				return
 			}
 		}
-		if activeProc != nil {
-			_ = activeProc.KillProcessGroup()
-			DrainProcessPipes(activeProc)
-			reapDetachedProcess(activeProc, 2*time.Second)
-		}
-		if callbacks.UnregisterProcess != nil {
-			callbacks.UnregisterProcess(name)
-		}
-		if callbacks.CloseLogger != nil {
-			callbacks.CloseLogger(name)
+		var closeDetached func()
+		if callbacks.DetachLogger != nil {
+			closeDetached = callbacks.DetachLogger(name)
 		}
 		if sm != nil {
 			sm.Transition(EventMaxRetries)
+		}
+		if activeProc != nil {
+			_ = activeProc.KillProcessGroup()
+		}
+		unlock()
+
+		if activeProc != nil {
+			DrainProcessPipes(activeProc)
+			reapDetachedProcess(activeProc, 2*time.Second)
+		}
+		if closeDetached != nil {
+			closeDetached()
+		} else if callbacks.DetachLogger == nil && callbacks.CloseLogger != nil {
+			callbacks.CloseLogger(name)
 		}
 	}()
 
@@ -230,6 +257,12 @@ func RunSupervisor(
 	// 传入 ctx：bootstrap 闭包用 Background()，service_operator 闭包用 ctx（与原行为一致）
 	handleProcessExit(ctx, name, exitCode, signaled, sig, sm, engine, proc, callbacks)
 
+	// B-01-01 防跨代污染：若本世代 supervisor ctx 已被取消（停服/readiness 失败/关机），
+	// 严禁读取可能已属于下一代进程的 StateMachine 状态或触发 DecideRestart。
+	if ctx.Err() != nil {
+		return
+	}
+
 	// 3. 检查是否需要重启
 	currentState := sm.Current()
 	if currentState != StateUp && currentState != StateReady && currentState != StateStarting {
@@ -240,14 +273,22 @@ func RunSupervisor(
 	action := DecideRestart(engine, sm, exitCode, signaled, sig)
 	switch action {
 	case RestartActionFailed:
-		sm.Transition(EventMaxRetries)
+		cleanupTerminalExit(ctx, name, proc, sm, EventMaxRetries, callbacks)
 		return
 	case RestartActionDown:
-		sm.Transition(EventNormalExit)
+		cleanupTerminalExit(ctx, name, proc, sm, EventNormalExit, callbacks)
 		return
 	case RestartActionAbort:
 		// P1 修复：EventRestartAllowed 状态转移失败（外部已改变状态），静默退出，不再二次触发 EventMaxRetries
 		return
+	}
+
+	// 4.5 B-01-02：进入退避等待前按归属注销旧进程并锁外关闭旧日志器，避免死进程滞留 ProcessMgr/PID/OrphanGuard
+	if !cleanupBeforeBackoff(ctx, name, proc, callbacks) {
+		return
+	}
+	if callbacks.UnregisterProcess != nil {
+		activeProc = nil
 	}
 
 	// 5. 退避等待（可被 ctx 中断）
@@ -364,10 +405,10 @@ func handleProcessExit(ctx context.Context, name string, exitCode int, signaled 
 		})
 	}
 
-	// A-02-001 修复：区分手动停止与意外崩溃，手动停止不算 failure（规格 §2.1.4）
+	// A-02-001 / B-01-01 修复：区分手动停止/主动取消与意外崩溃，主动取消或停服不算 failure（规格 §2.1.4）
 	// bootstrap 与 service_operator 闭包内统一使用 context.Background()，避免 StopService cancel 截断在途 on_failure 扩展
 	currentState := sm.Current()
-	if currentState != StateStopping && currentState != StateDown {
+	if ctx.Err() == nil && currentState != StateStopping && currentState != StateDown {
 		if exitCode != 0 || signaled {
 			if cb.RecordDeathHistory != nil {
 				dur := int64(0)
@@ -387,6 +428,78 @@ func handleProcessExit(ctx context.Context, name string, exitCode int, signaled 
 			}
 		}
 	}
+}
+
+// cleanupTerminalExit 在进程以终态退出（failed/down）时执行两段式归属清理（B-01-02）：
+// 短锁内复检 ctx.Err() → 按进程指针归属注销 → 零阻塞摘除 logger → 转移终态 → 解锁后锁外关闭旧日志器，
+// 防止与自动化收到终态事件后立即 StartService 的新世代发生竞态误伤，且杜绝持锁关闭日志阻塞。
+func cleanupTerminalExit(ctx context.Context, name string, proc *Process, sm *StateMachine, event StateEvent, cb SupervisorCallbacks) {
+	unlock := func() {}
+	if cb.AcquireLifecycleLock != nil {
+		unlock = cb.AcquireLifecycleLock(name)
+	}
+	if ctx.Err() != nil {
+		unlock()
+		return
+	}
+	if cb.UnregisterProcess != nil {
+		if proc != nil && !cb.UnregisterProcess(name, proc) {
+			unlock()
+			return
+		}
+	} else if cb.GetProcess != nil && proc != nil {
+		if cur, ok := cb.GetProcess(name); !ok || cur != proc {
+			unlock()
+			return
+		}
+	}
+	var closeDetached func()
+	if cb.DetachLogger != nil {
+		closeDetached = cb.DetachLogger(name)
+	}
+	if sm != nil {
+		sm.Transition(event)
+	}
+	unlock()
+
+	if closeDetached != nil {
+		closeDetached()
+	} else if cb.DetachLogger == nil && cb.CloseLogger != nil {
+		cb.CloseLogger(name)
+	}
+}
+
+// cleanupBeforeBackoff 在进入退避等待前按归属注销已退出旧进程并锁外关闭旧日志器（B-01-02）。
+// 返回 false 表示 ctx 已取消或进程已被新世代接管，应中止本轮退避重启。
+// 当 UnregisterProcess 与 DetachLogger 均未注入（如极简桩测试）时直接返回 true，不额外消耗 AcquireLifecycleLock。
+func cleanupBeforeBackoff(ctx context.Context, name string, proc *Process, cb SupervisorCallbacks) bool {
+	if cb.UnregisterProcess == nil && cb.DetachLogger == nil {
+		return true
+	}
+	unlock := func() {}
+	if cb.AcquireLifecycleLock != nil {
+		unlock = cb.AcquireLifecycleLock(name)
+	}
+	if ctx.Err() != nil {
+		unlock()
+		return false
+	}
+	if cb.UnregisterProcess != nil && proc != nil {
+		if !cb.UnregisterProcess(name, proc) {
+			unlock()
+			return false
+		}
+	}
+	var closeDetached func()
+	if cb.DetachLogger != nil {
+		closeDetached = cb.DetachLogger(name)
+	}
+	unlock()
+
+	if closeDetached != nil {
+		closeDetached()
+	}
+	return true
 }
 
 // doBackoff 退避等待（可被 ctx 中断），返回 true 表示等待结束可继续重启
@@ -546,7 +659,7 @@ func doRestartProcess(name string, svcEntry *watch.ServiceEntry, sm *StateMachin
 		slog.Warn("service state transition rejected after restart, killing process",
 			"service", name, "state", sm.Current())
 		if cb.UnregisterProcess != nil {
-			cb.UnregisterProcess(name)
+			cb.UnregisterProcess(name, newProc)
 		}
 		if preChecker != nil {
 			preChecker.Close()

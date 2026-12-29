@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -1484,4 +1485,249 @@ func TestExecuteOnDemand_SerializeQueueFull_ResultHasMetadata(t *testing.T) {
 			t.Fatalf("timeout waiting for pending task %d to complete", i)
 		}
 	}
+}
+
+type capturedEvent struct {
+	eventType string
+	payload   map[string]any
+}
+
+type captureEventPublisher struct {
+	mu     sync.Mutex
+	events []capturedEvent
+}
+
+func (p *captureEventPublisher) Publish(eventType string, payload any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	copied := map[string]any{}
+	if m, ok := payload.(map[string]any); ok {
+		for k, v := range m {
+			copied[k] = v
+		}
+	}
+	p.events = append(p.events, capturedEvent{
+		eventType: eventType,
+		payload:   copied,
+	})
+}
+
+func (p *captureEventPublisher) snapshot() []capturedEvent {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]capturedEvent, len(p.events))
+	copy(out, p.events)
+	return out
+}
+
+func TestDispatcher_TaskKilledPublishesExtensionCanceledEvent(t *testing.T) {
+	tmpDir := t.TempDir()
+	logDir := filepath.Join(tmpDir, "log")
+
+	// 进程立即自发 SIGKILL，触发真实 TaskKilled 路径且零等待。
+	killScript := createTestScript(t, tmpDir, "self_kill.sh", "kill -9 $$")
+
+	executor := NewExecutor(logDir, tmpDir)
+	dispatcher := NewDispatcher(executor, tmpDir, logDir, 1800)
+	pub := &captureEventPublisher{}
+	dispatcher.SetEventPublisher(pub)
+
+	meta := &config.ExtensionMeta{
+		Name:           "kill-ext",
+		Enabled:        boolPtr(true),
+		Entry:          killScript,
+		TimeoutSeconds: 30,
+		Concurrency:    "parallel",
+		Actions: []config.Action{
+			{ID: "run", Label: "Run", ButtonStyle: "default"},
+		},
+	}
+	tc := TriggerContext{
+		EventType:     "on_demand",
+		TriggerSource: "test",
+		ActionID:      "run",
+		WorkDir:       tmpDir,
+	}
+
+	res, err := dispatcher.ExecuteOnDemand(context.Background(), meta, tc, "run", nil)
+	if err != nil {
+		t.Fatalf("ExecuteOnDemand returned unexpected error: %v", err)
+	}
+	if res == nil {
+		t.Fatal("ExecuteOnDemand returned nil result")
+	}
+	if res.State != TaskKilled {
+		t.Fatalf("result.State = %q, want %q", res.State, TaskKilled)
+	}
+
+	events := pub.snapshot()
+	if len(events) != 2 {
+		t.Fatalf("published %d events, want 2: %+v", len(events), events)
+	}
+	if events[0].eventType != "extension_started" {
+		t.Errorf("events[0].eventType = %q, want extension_started", events[0].eventType)
+	}
+	if events[1].eventType != "extension_canceled" {
+		t.Errorf("events[1].eventType = %q, want extension_canceled", events[1].eventType)
+	}
+	for _, ev := range events {
+		if ev.eventType == "extension_completed" {
+			t.Errorf("unexpected extension_completed event published for TaskKilled: %+v", ev)
+		}
+	}
+	if got := events[1].payload["state"]; got != string(TaskKilled) {
+		t.Errorf("terminal event payload.state = %v, want %q", got, TaskKilled)
+	}
+	if got := events[1].payload["terminal_state"]; got != string(TaskKilled) {
+		t.Errorf("terminal event payload.terminal_state = %v, want %q", got, TaskKilled)
+	}
+	if got := events[1].payload["run_id"]; got != res.RunID {
+		t.Errorf("terminal event payload.run_id = %v, want %q", got, res.RunID)
+	}
+}
+
+func TestExtensionEventTypeForState(t *testing.T) {
+	// 规格 §2.9.7 锁定的 14 种事件集合（禁止新增）。
+	lockedEventTypes := map[string]bool{
+		"service_state":           true,
+		"service_died":            true,
+		"service_ready":           true,
+		"service_failed":          true,
+		"service_exited":          true,
+		"extension_started":       true,
+		"extension_completed":     true,
+		"extension_failed":        true,
+		"extension_canceled":      true,
+		"extension_timeout":       true,
+		"cron_triggered":          true,
+		"config_reloaded":         true,
+		"config_reload_failed":    true,
+		"system_resource_warning": true,
+	}
+
+	cases := []struct {
+		name  string
+		state TaskState
+		want  string
+	}{
+		{name: "success", state: TaskSuccess, want: "extension_completed"},
+		{name: "failed", state: TaskFailed, want: "extension_failed"},
+		{name: "canceled", state: TaskCanceled, want: "extension_canceled"},
+		{name: "killed", state: TaskKilled, want: "extension_canceled"},
+		{name: "timeout", state: TaskTimeout, want: "extension_timeout"},
+		{name: "pending_fail_closed", state: TaskPending, want: "extension_failed"},
+		{name: "running_fail_closed", state: TaskRunning, want: "extension_failed"},
+		{name: "empty_fail_closed", state: TaskState(""), want: "extension_failed"},
+		{name: "unknown_fail_closed", state: TaskState("unexpected"), want: "extension_failed"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extensionEventTypeForState(tc.state)
+			if got != tc.want {
+				t.Errorf("extensionEventTypeForState(%q) = %q, want %q", tc.state, got, tc.want)
+			}
+			if !lockedEventTypes[got] {
+				t.Errorf("eventType %q is not in locked 14-event set", got)
+			}
+		})
+	}
+}
+
+func TestDispatcher_TaskKilledEmitsErrorPayloadWhenResultMsgPresent(t *testing.T) {
+	now := time.Now()
+	meta := &config.ExtensionMeta{Name: "ext-a", TimeoutSeconds: 45}
+
+	t.Run("killed_with_result_msg_emits_error", func(t *testing.T) {
+		res := &RunResult{
+			RunID:         "run-killed-msg",
+			ExtensionName: "ext-a",
+			ActionID:      "act",
+			State:         TaskKilled,
+			ExitCode:      -1,
+			ResultMsg:     "killed after SIGTERM grace",
+			StartedAt:     now,
+			FinishedAt:    now.Add(150 * time.Millisecond),
+		}
+		eventType, payload := buildExtensionTerminalEvent(res, meta)
+		if eventType != "extension_canceled" {
+			t.Fatalf("eventType = %q, want extension_canceled", eventType)
+		}
+		if payload["state"] != string(TaskKilled) || payload["terminal_state"] != string(TaskKilled) {
+			t.Errorf("state/terminal_state = %v/%v, want killed/killed", payload["state"], payload["terminal_state"])
+		}
+		if payload["error"] != "killed after SIGTERM grace" {
+			t.Errorf("payload[error] = %v, want %q", payload["error"], "killed after SIGTERM grace")
+		}
+	})
+
+	t.Run("killed_with_empty_result_msg_omits_error", func(t *testing.T) {
+		res := &RunResult{
+			RunID:         "run-killed-empty",
+			ExtensionName: "ext-a",
+			ActionID:      "act",
+			State:         TaskKilled,
+			ExitCode:      -1,
+			ResultMsg:     "",
+			StartedAt:     now,
+			FinishedAt:    now.Add(10 * time.Millisecond),
+		}
+		eventType, payload := buildExtensionTerminalEvent(res, meta)
+		if eventType != "extension_canceled" {
+			t.Fatalf("eventType = %q, want extension_canceled", eventType)
+		}
+		if _, exists := payload["error"]; exists {
+			t.Errorf("payload should omit error key when ResultMsg is empty, got %v", payload["error"])
+		}
+	})
+
+	t.Run("canceled_with_result_msg_emits_error", func(t *testing.T) {
+		res := &RunResult{
+			RunID:         "run-canceled-msg",
+			ExtensionName: "ext-a",
+			ActionID:      "act",
+			State:         TaskCanceled,
+			ResultMsg:     "extension retired",
+		}
+		eventType, payload := buildExtensionTerminalEvent(res, meta)
+		if eventType != "extension_canceled" {
+			t.Fatalf("eventType = %q, want extension_canceled", eventType)
+		}
+		if payload["error"] != "extension retired" {
+			t.Errorf("payload[error] = %v, want %q", payload["error"], "extension retired")
+		}
+	})
+
+	t.Run("success_with_result_msg_omits_error", func(t *testing.T) {
+		res := &RunResult{
+			RunID:         "run-ok-msg",
+			ExtensionName: "ext-a",
+			ActionID:      "act",
+			State:         TaskSuccess,
+			ResultMsg:     "completed nicely",
+		}
+		eventType, payload := buildExtensionTerminalEvent(res, meta)
+		if eventType != "extension_completed" {
+			t.Fatalf("eventType = %q, want extension_completed", eventType)
+		}
+		if _, exists := payload["error"]; exists {
+			t.Errorf("success event should omit error key, got %v", payload["error"])
+		}
+	})
+
+	t.Run("timeout_includes_timeout_seconds", func(t *testing.T) {
+		res := &RunResult{
+			RunID:         "run-timeout",
+			ExtensionName: "ext-a",
+			ActionID:      "act",
+			State:         TaskTimeout,
+		}
+		eventType, payload := buildExtensionTerminalEvent(res, meta)
+		if eventType != "extension_timeout" {
+			t.Fatalf("eventType = %q, want extension_timeout", eventType)
+		}
+		if payload["timeout_seconds"] != 45 {
+			t.Errorf("payload[timeout_seconds] = %v, want 45", payload["timeout_seconds"])
+		}
+	})
 }

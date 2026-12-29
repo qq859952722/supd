@@ -432,36 +432,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// v0.3.0: 初始化单遍进程快照引擎、容器孤儿治理引擎与低唤醒目录空间防爆盘引擎
 	snapEngine := guard.NewProcessSnapshotEngine()
 	getGuardServices := func() map[string]guard.ServiceMeta {
-		out := make(map[string]guard.ServiceMeta)
-		procs := result.ProcessMgr.Snapshot()
 		sp, ok := apiServer.StateProvider()
 		if !ok {
-			return out
+			return map[string]guard.ServiceMeta{}
 		}
-		for name, st := range sp.ListServiceStates() {
-			meta := guard.ServiceMeta{
-				Name:       name,
-				State:      st.State,
-				PID:        st.PID,
-				ServiceDir: filepath.Join(dir, "services", name),
-			}
-			if st.ConfigPath != "" {
-				meta.ServiceDir = filepath.Dir(st.ConfigPath)
-			}
-			if st.Config != nil {
-				meta.SystemName = st.Config.System
-				meta.OrphanPolicy = st.Config.OrphanPolicy
-				meta.MaxDirSizeMB = st.Config.MaxDirSizeMB
-				meta.OnDiskExceeded = st.Config.OnDiskExceeded
-			}
-			if p, exists := procs[name]; exists && p != nil {
-				meta.PID = p.PID()
-				meta.PGID = p.PGID()
-				meta.MountNSInode = p.MountNSInode()
-			}
-			out[name] = meta
-		}
-		return out
+		return buildGuardServices(dir, result.ProcessMgr, sp.ListServiceStates())
 	}
 
 	orphanGuard := guard.NewOrphanGuard(dir, cfg.Settings.OrphanGuard, snapEngine, guard.OrphanGuardHooks{
@@ -556,7 +531,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	})
 	rt.Hooks.OnPreStop = func(pCtx context.Context, svcName string) error {
 		pid := 0
-		if p, ok := rt.ProcessMgr.Get(svcName); ok && p != nil {
+		if p, ok := rt.ProcessMgr.GetAlive(svcName); ok {
 			pid = p.PID()
 		}
 		serviceLifecycleTrigger.OnPreStop(pCtx, svcName, pid)
@@ -964,4 +939,44 @@ func injectProviders(server *api.Server, result *core.BootstrapResult, cfg *conf
 		pathValidator,
 	)
 	return svcOperator
+}
+
+// buildGuardServices 将服务状态表与 ProcessManager 活跃进程视图合成为 OrphanGuard/StorageGuard 的 ServiceMeta（B-01-02）。
+// 仅当服务处于活跃态（starting/up/ready/stopping）且 ProcessManager.GetAlive 命中存活进程时才填充 PID/PGID/MountNSInode，
+// 防止终态或退避期已退出进程的 PGID 注入 activePGIDs 导致残留子进程逃逸孤儿治理。
+func buildGuardServices(baseDir string, pm *core.ProcessManager, states map[string]api.ServiceStateInfo) map[string]guard.ServiceMeta {
+	out := make(map[string]guard.ServiceMeta, len(states))
+	for name, st := range states {
+		meta := guard.ServiceMeta{
+			Name:       name,
+			State:      st.State,
+			ServiceDir: filepath.Join(baseDir, "services", name),
+		}
+		if st.ConfigPath != "" {
+			meta.ServiceDir = filepath.Dir(st.ConfigPath)
+		}
+		if st.Config != nil {
+			meta.SystemName = st.Config.System
+			meta.OrphanPolicy = st.Config.OrphanPolicy
+			meta.MaxDirSizeMB = st.Config.MaxDirSizeMB
+			meta.OnDiskExceeded = st.Config.OnDiskExceeded
+		}
+		isActiveState := st.State == core.StateStarting ||
+			st.State == core.StateUp ||
+			st.State == core.StateReady ||
+			st.State == core.StateStopping
+		if isActiveState {
+			if pm != nil {
+				if p, ok := pm.GetAlive(name); ok {
+					meta.PID = p.PID()
+					meta.PGID = p.PGID()
+					meta.MountNSInode = p.MountNSInode()
+				}
+			} else if st.PID > 0 {
+				meta.PID = st.PID
+			}
+		}
+		out[name] = meta
+	}
+	return out
 }

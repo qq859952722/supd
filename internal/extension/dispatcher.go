@@ -706,34 +706,9 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 		}
 	}
 
-	// P-03-001 修复：根据执行结果发布对应事件
+	// P-03-001 / C-05-01 修复：根据执行结果发布对应事件
 	if pub := d.getEventPublisher(); pub != nil && result != nil {
-		eventType := "extension_completed"
-		switch result.State {
-		case TaskFailed:
-			eventType = "extension_failed"
-		case TaskCanceled:
-			eventType = "extension_canceled"
-		case TaskTimeout:
-			eventType = "extension_timeout"
-		}
-		payload := map[string]any{
-			"run_id":         result.RunID,
-			"extension":      result.ExtensionName,
-			"action":         result.ActionID,
-			"state":          string(result.State),
-			"terminal_state": string(result.State), // C-05-02: 保持 14 种事件不变，通过 terminal_state 区分 killed/canceled
-			"exit_code":      result.ExitCode,
-		}
-		if !result.StartedAt.IsZero() && !result.FinishedAt.IsZero() {
-			payload["duration_ms"] = result.FinishedAt.Sub(result.StartedAt).Milliseconds()
-		}
-		if result.State == TaskTimeout && meta != nil && meta.TimeoutSeconds > 0 {
-			payload["timeout_seconds"] = meta.TimeoutSeconds
-		}
-		if (result.State == TaskFailed || result.State == TaskCanceled) && result.ResultMsg != "" {
-			payload["error"] = result.ResultMsg
-		}
+		eventType, payload := buildExtensionTerminalEvent(result, meta)
 		pub.Publish(eventType, payload)
 	}
 
@@ -742,6 +717,47 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 		HandleExtensionFailure(result, slog.Default())
 	}
 	return result, err
+}
+
+// extensionEventTypeForState 将扩展终态映射为规格 §2.9.7 锁定的 14 种事件类型之一。
+// C-05-01 / C-05-02: TaskKilled 归入 extension_canceled（由 payload.terminal_state 区分 killed/canceled），
+// 严禁滑落为 extension_completed；未知态 Fail-Closed 映射为 extension_failed。
+func extensionEventTypeForState(state TaskState) string {
+	switch state {
+	case TaskSuccess:
+		return "extension_completed"
+	case TaskFailed:
+		return "extension_failed"
+	case TaskCanceled, TaskKilled:
+		return "extension_canceled"
+	case TaskTimeout:
+		return "extension_timeout"
+	default:
+		return "extension_failed"
+	}
+}
+
+// buildExtensionTerminalEvent 构造扩展终态事件的事件类型与载荷。
+func buildExtensionTerminalEvent(result *RunResult, meta *config.ExtensionMeta) (string, map[string]any) {
+	eventType := extensionEventTypeForState(result.State)
+	payload := map[string]any{
+		"run_id":         result.RunID,
+		"extension":      result.ExtensionName,
+		"action":         result.ActionID,
+		"state":          string(result.State),
+		"terminal_state": string(result.State), // C-05-02: 保持 14 种事件不变，通过 terminal_state 区分 killed/canceled
+		"exit_code":      result.ExitCode,
+	}
+	if !result.StartedAt.IsZero() && !result.FinishedAt.IsZero() {
+		payload["duration_ms"] = result.FinishedAt.Sub(result.StartedAt).Milliseconds()
+	}
+	if result.State == TaskTimeout && meta != nil && meta.TimeoutSeconds > 0 {
+		payload["timeout_seconds"] = meta.TimeoutSeconds
+	}
+	if (eventType == "extension_failed" || eventType == "extension_canceled") && result.ResultMsg != "" {
+		payload["error"] = result.ResultMsg
+	}
+	return eventType, payload
 }
 
 // buildMergedEnv 构建合并后的环境变量切片

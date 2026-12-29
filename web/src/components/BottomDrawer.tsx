@@ -10,6 +10,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router'
 import { ChevronUp, X, Loader2, CheckCircle2, AlertTriangle, Ban, Clock, XCircle, Zap } from 'lucide-react'
 import { t } from '@/lib/i18n'
+import { getExtensionDetailPath } from '@/lib/extension-scope'
 import { getTaskStatusMeta } from '@/lib/task-status'
 
 interface RunningTask {
@@ -70,7 +71,7 @@ function TaskItem({
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
           <Link
-            to={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
+            to={getExtensionDetailPath(task.extensionName, task.serviceName, 'history')}
             className="text-sm font-medium text-[var(--color-text-primary)] hover:text-[var(--color-brand-primary)] truncate"
             title={task.extensionName}
           >
@@ -89,7 +90,7 @@ function TaskItem({
               </p>
             )}
             <Link
-              to={task.serviceName ? `/extensions/${encodeURIComponent(task.extensionName)}?service=${encodeURIComponent(task.serviceName)}&tab=history` : `/extensions/${encodeURIComponent(task.extensionName)}?tab=history`}
+              to={getExtensionDetailPath(task.extensionName, task.serviceName, 'history')}
               className="shrink-0 text-[var(--color-brand-primary)] hover:underline"
             >
               查看日志

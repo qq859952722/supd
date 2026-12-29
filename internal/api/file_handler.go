@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
 )
 
@@ -224,8 +225,12 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 
 // isReloadableConfigFile 判断路径是否为受 watcher 监控的配置文件（包级兼容）。
 func isReloadableConfigFile(path string) bool {
-	switch strings.ToLower(filepath.Base(path)) {
-	case "service.yaml", "meta.yaml", "meta.yml", "env.yaml", "config.yaml", "system.yaml":
+	base := strings.ToLower(filepath.Base(path))
+	if config.IsExtensionMetaFileName(base) {
+		return true
+	}
+	switch base {
+	case "service.yaml", "env.yaml", "config.yaml", "system.yaml":
 		return true
 	default:
 		return false

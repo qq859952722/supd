@@ -244,6 +244,9 @@ func (p *CoreExtensionProvider) CreateExtension(meta *config.ExtensionMeta, serv
 }
 
 func (p *CoreExtensionProvider) UpdateExtension(name string, meta *config.ExtensionMeta, service string) error {
+	if meta == nil {
+		return errors.NewServiceError(errors.ErrServiceConfigInvalid, "extension metadata is required")
+	}
 	// 修复多服务同名扩展误操作：service 非空时按服务作用域精确查找，
 	// 避免写入到错误服务的 meta.yaml（configPath 来自查找结果）。
 	info, ok := p.GetExtensionForService(service, name)
@@ -251,7 +254,21 @@ func (p *CoreExtensionProvider) UpdateExtension(name string, meta *config.Extens
 		return errors.NewServiceError(errors.ErrExtensionNotFound, fmt.Sprintf("extension %s not found", name))
 	}
 
-	configPath := info.ConfigPath
+	configPath := strings.TrimSpace(info.ConfigPath)
+	if configPath == "" {
+		return errors.NewServiceError(errors.ErrServiceConfigInvalid, fmt.Sprintf("extension %s config path is empty", name))
+	}
+	// D-07-01 Sink 防线：无论经哪条入口调用，写盘前强制校验名称一致、schema 合法与作用域合法
+	if meta.Name != name {
+		return errors.NewServiceError(errors.ErrServiceConfigInvalid, fmt.Sprintf("extension name mismatch: target %q vs meta %q", name, meta.Name))
+	}
+	if err := config.ValidateExtension(meta); err != nil {
+		return errors.NewServiceError(errors.ErrServiceConfigInvalid, err.Error())
+	}
+	if err := config.ValidateExtensionForScope(meta, info.Service != ""); err != nil {
+		return errors.NewServiceError(errors.ErrServiceConfigInvalid, err.Error())
+	}
+
 	// service 参数在 UpdateExtension 中不用于定位文件（configPath 已定位），
 	// 保留参数以与 CreateExtension 接口一致
 
@@ -284,6 +301,7 @@ func (p *CoreExtensionProvider) refreshDiscoveryMeta(service, name string, meta 
 		Runtimes:   old.Runtimes,
 		Errors:     old.Errors,
 	}
+	next.SetPendingSeqs(old.PendingSeqsSnapshot())
 	if service != "" {
 		svc, ok := old.Services[service]
 		if !ok {
@@ -304,6 +322,7 @@ func (p *CoreExtensionProvider) refreshDiscoveryMeta(service, name string, meta 
 		}
 		extCopy := *ext
 		extCopy.Meta = meta
+		extCopy.ParseError = ""
 		nextExts[name] = &extCopy
 		svcCopy.Extensions = nextExts
 		nextSvcs[service] = &svcCopy
@@ -319,6 +338,7 @@ func (p *CoreExtensionProvider) refreshDiscoveryMeta(service, name string, meta 
 		}
 		extCopy := *ext
 		extCopy.Meta = meta
+		extCopy.ParseError = ""
 		nextGlobals[name] = &extCopy
 		next.GlobalExts = nextGlobals
 	}

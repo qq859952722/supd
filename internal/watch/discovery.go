@@ -53,12 +53,13 @@ type SystemEntry struct {
 
 // REQ-F-025: 发现结果
 type DiscoveryResult struct {
-	Services   map[string]*ServiceEntry   // key=服务名
-	GlobalExts map[string]*ExtensionEntry // key=扩展名
-	Runtimes   map[string]string          // key=运行时名, value=二进制路径
-	Systems    map[string]*SystemEntry    // key=虚拟系统名
-	Errors     []DiscoveryError           // 发现过程中的错误
-	systemsMu  sync.RWMutex               // 保护运行期 Systems map 引用并发读写
+	Services    map[string]*ServiceEntry   // key=服务名
+	GlobalExts  map[string]*ExtensionEntry // key=扩展名
+	Runtimes    map[string]string          // key=运行时名, value=二进制路径
+	Systems     map[string]*SystemEntry    // key=虚拟系统名
+	Errors      []DiscoveryError           // 发现过程中的错误
+	systemsMu   sync.RWMutex               // 保护运行期 Systems 与 pendingSeqs 引用并发读写
+	pendingSeqs map[string]uint64          // A-06-02: 本快照对应时刻的各服务 PendingChange 代次（COW，只读共享）
 }
 
 // SystemsSnapshot 返回 Systems map 的并发安全引用快照（map 内容采用 COW 更新，不可原地修改）。
@@ -79,6 +80,54 @@ func (r *DiscoveryResult) SetSystems(next map[string]*SystemEntry) {
 	r.systemsMu.Lock()
 	r.Systems = next
 	r.systemsMu.Unlock()
+}
+
+// SetPendingSeqs 为当前 Discovery 快照绑定对应时刻的各服务 PendingChange 代次（拷贝隔离，A-06-02）。
+func (r *DiscoveryResult) SetPendingSeqs(seqs map[string]uint64) {
+	if r == nil {
+		return
+	}
+	var cp map[string]uint64
+	if len(seqs) > 0 {
+		cp = make(map[string]uint64, len(seqs))
+		for k, v := range seqs {
+			cp[k] = v
+		}
+	}
+	r.systemsMu.Lock()
+	r.pendingSeqs = cp
+	r.systemsMu.Unlock()
+}
+
+// PendingSeq 返回该 Discovery 快照时刻指定服务的待生效变更代次（无或 nil 返回 0，A-06-02）。
+func (r *DiscoveryResult) PendingSeq(serviceName string) uint64 {
+	if r == nil {
+		return 0
+	}
+	key := serviceName
+	if key == "" {
+		key = "global"
+	}
+	r.systemsMu.RLock()
+	defer r.systemsMu.RUnlock()
+	return r.pendingSeqs[key]
+}
+
+// PendingSeqsSnapshot 返回 pendingSeqs 的只读副本，供 COW 浅拷贝保留代次戳（A-06-02）。
+func (r *DiscoveryResult) PendingSeqsSnapshot() map[string]uint64 {
+	if r == nil {
+		return nil
+	}
+	r.systemsMu.RLock()
+	defer r.systemsMu.RUnlock()
+	if len(r.pendingSeqs) == 0 {
+		return nil
+	}
+	cp := make(map[string]uint64, len(r.pendingSeqs))
+	for k, v := range r.pendingSeqs {
+		cp[k] = v
+	}
+	return cp
 }
 
 // UsableServices 返回所有配置有效的服务条目（过滤 nil 与 ParseError/Config==nil 损坏条目，R-01-01）。
@@ -298,8 +347,8 @@ func (d *Discovery) discoverSystems(result *DiscoveryResult) {
 			RootFSPath: rootfsPath,
 		}
 
-		if info, err := os.Stat(rootfsPath); err != nil || !info.IsDir() {
-			se.ParseError = "missing rootfs directory"
+		if err := config.ValidateRootFSSymlink(rootfsPath); err != nil {
+			se.ParseError = err.Error()
 			result.Errors = append(result.Errors, DiscoveryError{
 				Path:    rootfsPath,
 				Message: se.ParseError,
@@ -307,8 +356,8 @@ func (d *Discovery) discoverSystems(result *DiscoveryResult) {
 			result.Systems[sysName] = se
 			continue
 		}
-		if err := config.ValidateRootFSSymlink(rootfsPath); err != nil {
-			se.ParseError = err.Error()
+		if info, err := os.Stat(rootfsPath); err != nil || !info.IsDir() {
+			se.ParseError = "missing rootfs directory"
 			result.Errors = append(result.Errors, DiscoveryError{
 				Path:    rootfsPath,
 				Message: se.ParseError,

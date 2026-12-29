@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,9 @@ import (
 func (g *OrphanGuard) enforcePolicies(ctx context.Context, cfg config.OrphanGuardConfig, trees []OrphanProcessTree) {
 	if len(trees) == 0 {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	type killPlan struct {
@@ -110,7 +114,17 @@ func (g *OrphanGuard) enforcePolicies(ctx context.Context, cfg config.OrphanGuar
 		if ctx.Err() != nil {
 			return
 		}
-		err := g.killSingleOrphanTree(p.tree, false, killTimeout)
+		err := g.killSingleOrphanTreeCtx(ctx, p.tree, false, killTimeout)
+		if err != nil {
+			// A-14-01: 上下文取消（关机/Stop）直接早退，不写虚假失败审计、不向即将关闭的 store 发通知
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
+			// H-07-01 对齐 executeBatchKillCtx: 已被其他并发路径接管查杀时静默跳过，不记重复失败审计与事件
+			if errors.Is(err, errOrphanAlreadyKilling) {
+				continue
+			}
+		}
 		g.recordAudit(OrphanAuditEntry{
 			Time:          time.Now().Format(time.RFC3339),
 			PID:           p.tree.PID,
@@ -234,18 +248,25 @@ func (g *OrphanGuard) ShutdownSweep(ctx context.Context) KillResult {
 	if len(trees) == 0 {
 		return KillResult{}
 	}
+	const killMargin = 500 * time.Millisecond
 	graceTimeout := 2 * time.Second
+	force := false
 	if deadline, ok := ctx.Deadline(); ok {
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			return KillResult{}
 		}
-		if rem < graceTimeout {
-			graceTimeout = rem
+		if rem <= killMargin {
+			// 剩余预算不足以容纳优雅等待+强杀，直接强制 SIGKILL 避免孤儿泄漏至 docker stop 超时
+			force = true
+			graceTimeout = 0
+		} else if rem-killMargin < graceTimeout {
+			// 预留 killMargin 给 SIGSTOP + SIGKILL，避免优雅等待与 ctx 到期重合跳过强杀
+			graceTimeout = rem - killMargin
 		}
 	}
-	slog.Info("关机收尾：正在清扫容器残留孤儿进程", "count", len(trees), "grace_timeout", graceTimeout)
-	return g.executeBatchKillCtx(ctx, trees, false, graceTimeout, "shutdown_sweep", "supd 关机收尾全量清扫")
+	slog.Info("关机收尾：正在清扫容器残留孤儿进程", "count", len(trees), "grace_timeout", graceTimeout, "force", force)
+	return g.executeBatchKillCtx(ctx, trees, force, graceTimeout, "shutdown_sweep", "supd 关机收尾全量清扫")
 }
 
 func (g *OrphanGuard) findImmediateOrphans(match func(OrphanProcessTree) bool) []OrphanProcessTree {
@@ -259,7 +280,7 @@ func (g *OrphanGuard) findImmediateOrphans(match func(OrphanProcessTree) bool) [
 	activePGIDs := make(map[int]bool, len(services))
 	var roots []int
 	for _, sm := range services {
-		if sm.PID > 0 {
+		if isServiceMetaActive(sm) {
 			roots = append(roots, sm.PID)
 			if sm.PGID > 0 {
 				activePGIDs[sm.PGID] = true
@@ -426,8 +447,16 @@ func (g *OrphanGuard) OrphansByVirtualSystem() map[string]int {
 	return counts
 }
 
-// KillByRequest 执行 API/CLI 手动终止（支持指定 PID 列表，或 scope="residual"/"all"）。
+// KillByRequest 执行 API/CLI 手动终止（向后兼容包装，委托至 KillByRequestContext）。
 func (g *OrphanGuard) KillByRequest(targets []ProcKey, scope string, force bool) KillResult {
+	return g.KillByRequestContext(context.Background(), targets, scope, force)
+}
+
+// KillByRequestContext 执行可取消的 API/CLI 手动终止（支持指定 PID 列表，或 scope="residual"/"all"，A-14-EX-01）。
+func (g *OrphanGuard) KillByRequestContext(ctx context.Context, targets []ProcKey, scope string, force bool) KillResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g.mu.Lock()
 	killTimeout := time.Duration(g.cfg.KillTimeoutSeconds) * time.Second
 	if killTimeout <= 0 {
@@ -467,10 +496,12 @@ func (g *OrphanGuard) KillByRequest(targets []ProcKey, scope string, force bool)
 	if force {
 		reason = "管理员手动强制杀死 (SIGKILL)"
 	}
-	res := g.executeBatchKill(selected, force, killTimeout, "manual_kill", reason)
-	// A14-02 修复：手动杀指定目标后仅做只读快照刷新，避免顺带触发 auto_reap 误杀其他孤儿
-	g.ScanOnly(context.Background(), true)
-	g.NotifyLifecycleEvent("manual_kill")
+	res := g.executeBatchKillCtx(ctx, selected, force, killTimeout, "manual_kill", reason)
+	// A14-02 / A-14-EX-01：仅在 ctx 未取消时刷新只读快照，避免已断开请求继续阻塞，且不顺带触发 auto_reap
+	if ctx.Err() == nil {
+		g.ScanOnly(ctx, true)
+		g.NotifyLifecycleEvent("manual_kill")
+	}
 	return res
 }
 
@@ -585,25 +616,36 @@ func (g *OrphanGuard) UnignoreOrphan(pid int, startTicks int64, command string) 
 	return nil
 }
 
-func (g *OrphanGuard) executeBatchKill(trees []OrphanProcessTree, force bool, timeout time.Duration, action, reason string) KillResult {
-	return g.executeBatchKillCtx(context.Background(), trees, force, timeout, action, reason)
-}
-
 // errOrphanAlreadyKilling 表示该孤儿树根正由另一并发路径执行查杀，调用方应计入 Skipped 而非 Killed。
 var errOrphanAlreadyKilling = errors.New("orphan process tree is already being killed")
 
 func (g *OrphanGuard) executeBatchKillCtx(ctx context.Context, trees []OrphanProcessTree, force bool, timeout time.Duration, action, reason string) KillResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := KillResult{Requested: len(trees)}
-	for _, t := range trees {
+	if len(trees) == 0 {
+		return res
+	}
+
+	var resMu sync.Mutex
+	killOne := func(t OrphanProcessTree) {
 		if ctx.Err() != nil {
-			break
+			return
 		}
 		if err := g.killSingleOrphanTreeCtx(ctx, t, force, timeout); err != nil {
-			res.Skipped++
-			if errors.Is(err, errOrphanAlreadyKilling) {
-				continue
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
 			}
-			res.Errors = append(res.Errors, fmt.Sprintf("PID %d: %v", t.PID, err))
+			resMu.Lock()
+			res.Skipped++
+			if !errors.Is(err, errOrphanAlreadyKilling) {
+				res.Errors = append(res.Errors, fmt.Sprintf("PID %d: %v", t.PID, err))
+			}
+			resMu.Unlock()
+			if errors.Is(err, errOrphanAlreadyKilling) {
+				return
+			}
 			g.recordAudit(OrphanAuditEntry{
 				Time:          time.Now().Format(time.RFC3339),
 				PID:           t.PID,
@@ -616,40 +658,75 @@ func (g *OrphanGuard) executeBatchKillCtx(ctx context.Context, trees []OrphanPro
 				Success:       false,
 				Error:         err.Error(),
 			})
-		} else {
-			res.Killed++
-			res.ReleasedMemMB += t.MemoryMB
-			g.recordAudit(OrphanAuditEntry{
-				Time:          time.Now().Format(time.RFC3339),
-				PID:           t.PID,
-				Command:       t.Command,
-				OriginService: t.OriginService,
-				VirtualSystem: t.VirtualSystem,
-				RiskCategory:  t.RiskCategory,
-				Action:        action,
-				Reason:        reason,
-				ReleasedMemMB: t.MemoryMB,
-				Success:       true,
-			})
+			return
 		}
+		resMu.Lock()
+		res.Killed++
+		res.ReleasedMemMB += t.MemoryMB
+		resMu.Unlock()
+		g.recordAudit(OrphanAuditEntry{
+			Time:          time.Now().Format(time.RFC3339),
+			PID:           t.PID,
+			Command:       t.Command,
+			OriginService: t.OriginService,
+			VirtualSystem: t.VirtualSystem,
+			RiskCategory:  t.RiskCategory,
+			Action:        action,
+			Reason:        reason,
+			ReleasedMemMB: t.MemoryMB,
+			Success:       true,
+		})
 	}
+
+	if len(trees) == 1 {
+		killOne(trees[0])
+		return res
+	}
+
+	// 多棵孤儿树有限并发查杀（共享同一份 graceTimeout 窗口，避免 O(N × graceTimeout) 串行耗尽关机预算）
+	const maxBatchKillWorkers = 8
+	workers := len(trees)
+	if workers > maxBatchKillWorkers {
+		workers = maxBatchKillWorkers
+	}
+	jobs := make(chan OrphanProcessTree, len(trees))
+	for _, t := range trees {
+		jobs <- t
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for t := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				killOne(t)
+			}
+		}()
+	}
+	wg.Wait()
 	return res
 }
 
-// killSingleOrphanTree 防 PID 复用与防 fork 逃逸的安全查杀实现。
-func (g *OrphanGuard) killSingleOrphanTree(tree OrphanProcessTree, force bool, graceTimeout time.Duration) error {
-	return g.killSingleOrphanTreeCtx(context.Background(), tree, force, graceTimeout)
-}
-
-// killSingleOrphanTreeCtx 安全查杀单个孤儿进程树（Q-01-001）。
+// killSingleOrphanTreeCtx 安全查杀单个孤儿进程树（Q-01-001 / A-14-01 唯一查杀落点）。
 // 前置条件：拒绝 PID<=1/自身/受管 PID，按 killingPIDs 互斥，并二次校验 StartTimeTicks 防 PID 复用。
 // 副作用：SIGSTOP 冻结后收集整棵子树发信号并释放，避免 fork 逃逸。
 func (g *OrphanGuard) killSingleOrphanTreeCtx(ctx context.Context, tree OrphanProcessTree, force bool, graceTimeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if tree.PID <= 1 || tree.PID == g.supdPID {
 		return fmt.Errorf("refuse to signal protected pid %d", tree.PID)
 	}
 	if core.IsManagedPID(tree.PID) {
 		return fmt.Errorf("pid %d is managed", tree.PID)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// H-07-2 修复：按树根 PID 互斥，防止并发清理路径交叉发送 SIGSTOP/SIGCONT。
 	g.mu.Lock()
@@ -717,7 +794,10 @@ func (g *OrphanGuard) killSingleOrphanTreeCtx(ctx context.Context, tree OrphanPr
 		}
 	}
 
-	// 2. 强杀阶段：先 SIGSTOP 冻结防 fork 逃逸，重扫子进程后统一 SIGKILL
+	// 2. 强杀阶段：先校验 ctx 未取消（防关机取消后误发 SIGSTOP 留下冻结进程），再 SIGSTOP 冻结防 fork 逃逸
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, tk := range targets {
 		if verifyProcKey(tk, g.snapEngine.pageSize) {
 			_ = syscall.Kill(tk.PID, syscall.SIGSTOP)

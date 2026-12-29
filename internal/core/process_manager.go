@@ -56,6 +56,27 @@ func (pm *ProcessManager) Unregister(name string) {
 	}
 }
 
+// UnregisterIfMatch 仅当 name 当前注册的进程指针精确等于 proc 时才注销并删除 PID 文件。
+// 返回 true 表示匹配并完成注销；pm == nil、proc == nil 或已被新世代进程替换时返回 false。
+func (pm *ProcessManager) UnregisterIfMatch(name string, proc *Process) bool {
+	if pm == nil || proc == nil {
+		return false
+	}
+	pm.mu.Lock()
+	cur, ok := pm.procs[name]
+	if !ok || cur != proc {
+		pm.mu.Unlock()
+		return false
+	}
+	delete(pm.procs, name)
+	// 在 pm.mu 叶子锁内执行轻量 os.Remove，杜绝解锁后并发 Register 写入的新 PID 文件被误删
+	if pm.pidFileDir != "" {
+		removePIDFile(pm.pidFileDir, name)
+	}
+	pm.mu.Unlock()
+	return true
+}
+
 // Get 获取进程
 func (pm *ProcessManager) Get(name string) (*Process, bool) {
 	pm.mu.RLock()
@@ -64,15 +85,49 @@ func (pm *ProcessManager) Get(name string) (*Process, bool) {
 	return p, ok
 }
 
-// HasPID 判断指定 PID 是否属于当前受管服务进程
+// GetAlive 获取指定服务的活跃进程；未注册、为 nil 或 Done() 已关闭时返回 (nil, false)。
+// 兼容单测中 done == nil 的占位 *Process（select 走 default 视为活跃）。
+func (pm *ProcessManager) GetAlive(name string) (*Process, bool) {
+	if pm == nil {
+		return nil, false
+	}
+	pm.mu.RLock()
+	p, ok := pm.procs[name]
+	pm.mu.RUnlock()
+	if !ok || p == nil {
+		return nil, false
+	}
+	select {
+	case <-p.Done():
+		return nil, false
+	default:
+		return p, true
+	}
+}
+
+// ActivePID 返回指定服务当前活跃进程的 PID；未注册或已退出时返回 0。
+func (pm *ProcessManager) ActivePID(name string) int {
+	if p, ok := pm.GetAlive(name); ok {
+		return p.PID()
+	}
+	return 0
+}
+
+// HasPID 判断指定 PID 是否属于当前受管服务活跃进程（排除已退出残留条目）。
 func (pm *ProcessManager) HasPID(pid int) bool {
-	if pid <= 0 {
+	if pm == nil || pid <= 0 {
 		return false
 	}
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	for _, p := range pm.procs {
-		if p != nil && p.PID() == pid {
+		if p == nil || p.PID() != pid {
+			continue
+		}
+		select {
+		case <-p.Done():
+			continue
+		default:
 			return true
 		}
 	}

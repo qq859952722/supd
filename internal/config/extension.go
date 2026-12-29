@@ -202,17 +202,24 @@ func (m *ExtensionMeta) IsEnabled() bool {
 	return m != nil && (m.Enabled == nil || *m.Enabled)
 }
 
+// ExtensionMetaFileNames 扩展清单允许的文件名（按优先级排序：meta.yaml 优先于 meta.yml）。
+var ExtensionMetaFileNames = []string{"meta.yaml", "meta.yml"}
+
+// IsExtensionMetaFileName 判断文件名（basename）是否为合法扩展清单文件名（meta.yaml 或 meta.yml）。
+// 调用方若需大小写不敏感匹配（如文件 API 门禁），可传入 strings.ToLower(base)。
+func IsExtensionMetaFileName(base string) bool {
+	return base == "meta.yaml" || base == "meta.yml"
+}
+
 // ResolveExtensionMetaPath 解析扩展目录内的 meta 文件路径（优先 meta.yaml，兼容 meta.yml）。
 func ResolveExtensionMetaPath(extDir string) (string, bool) {
-	yamlPath := filepath.Join(extDir, "meta.yaml")
-	if _, err := os.Stat(yamlPath); err == nil {
-		return yamlPath, true
+	for _, name := range ExtensionMetaFileNames {
+		p := filepath.Join(extDir, name)
+		if _, err := os.Stat(p); err == nil {
+			return p, true
+		}
 	}
-	ymlPath := filepath.Join(extDir, "meta.yml")
-	if _, err := os.Stat(ymlPath); err == nil {
-		return ymlPath, true
-	}
-	return yamlPath, false
+	return filepath.Join(extDir, ExtensionMetaFileNames[0]), false
 }
 
 // ExtensionEnvPath 根据 meta.yaml/meta.yml 路径派生同级 env.yaml 路径（A-08-EX-01）。

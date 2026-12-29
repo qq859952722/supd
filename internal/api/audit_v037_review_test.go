@@ -208,6 +208,9 @@ func TestUpdateSystem_RejectsDangerousSymlinkBeforeWrite(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when rootfs symlink points to /etc")
 	}
+	if strings.Contains(err.Error(), baseDir) {
+		t.Fatalf("UpdateSystem error leaks host BaseDir %q: %v", baseDir, err)
+	}
 	after, _ := os.ReadFile(cfgPath)
 	if string(after) != orig {
 		t.Fatalf("system.yaml must not be mutated before symlink check fails, got:\n%s", string(after))
@@ -401,9 +404,105 @@ func TestCloneSystem_RejectsDangerousSymlink(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected CloneSystem to reject rootfs symlink pointing to /etc")
 	}
+	if strings.Contains(err.Error(), baseDir) || strings.Contains(err.Error(), ".staging") {
+		t.Fatalf("CloneSystem error leaks host BaseDir or staging path: %v", err)
+	}
 	if _, statErr := os.Stat(filepath.Join(baseDir, "systems", "dstsys")); !os.IsNotExist(statErr) {
 		t.Fatal("expected dstsys directory to be cleaned up on rejection")
 	}
+}
+
+func TestImportSystem_RejectsForbiddenSystemsSymlinkBeforeMkdir_H0601(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"systems_symlink_etc", "/etc"},
+		{"systems_broken_symlink", "/nonexistent-supd-h0601-systems"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			if err := os.Symlink(tc.target, filepath.Join(baseDir, "systems")); err != nil {
+				t.Fatal(err)
+			}
+			dummyArchive := filepath.Join(baseDir, "dummy.tar")
+			if err := os.WriteFile(dummyArchive, []byte("not-a-tar"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			p := &CoreVirtualSystemProvider{BaseDir: baseDir}
+			_, err := p.importSystemFromArchiveFile("demo-h0601", "test", dummyArchive)
+			if err == nil {
+				t.Fatalf("importSystemFromArchiveFile succeeded for %s, want ErrInvalidRequest", tc.name)
+			}
+			var svcErr *errors.ServiceError
+			if !stderrors.As(err, &svcErr) || svcErr.Code != errors.ErrInvalidRequest {
+				t.Fatalf("err = %v, want ServiceError with code %s (rejected before MkdirAll/extract)", err, errors.ErrInvalidRequest)
+			}
+			if strings.Contains(err.Error(), baseDir) || strings.Contains(err.Error(), ".staging") {
+				t.Fatalf("importSystemFromArchiveFile error leaks host BaseDir %q: %v", baseDir, err)
+			}
+		})
+	}
+}
+
+func TestVirtualSystemProvider_SanitizeRelativeStagingAndBuildItemParseError_H0601(t *testing.T) {
+	t.Run("sanitizeSystemErr_relative_baseDir_and_stagingDir", func(t *testing.T) {
+		parent := t.TempDir()
+		relBase := "wd_rel"
+		absBase := filepath.Join(parent, relBase)
+		stagingRel := filepath.Join(relBase, "systems", ".staging-clone-999")
+		stagingAbs := filepath.Join(absBase, "systems", ".staging-clone-999")
+		if err := os.MkdirAll(stagingAbs, 0755); err != nil {
+			t.Fatal(err)
+		}
+		oldWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(oldWD) }()
+		if err := os.Chdir(parent); err != nil {
+			t.Fatal(err)
+		}
+
+		p := &CoreVirtualSystemProvider{BaseDir: relBase}
+		rawErr := stderrors.New(`invalid virtual system rootfs: resolve rootfs "` + filepath.Join(stagingAbs, "rootfs") + `": no such file`)
+		got := p.sanitizeSystemErr(rawErr, [2]string{stagingRel, "<staging>"})
+		if strings.Contains(got, parent) || strings.Contains(got, ".staging-clone-999") {
+			t.Fatalf("sanitizeSystemErr leaked parent or staging path: %s", got)
+		}
+		want := `invalid virtual system rootfs: resolve rootfs "<staging>/rootfs": no such file`
+		if got != want {
+			t.Fatalf("sanitizeSystemErr = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("buildItem_sanitizes_parse_error_baseDir", func(t *testing.T) {
+		baseDir := t.TempDir()
+		rootfsPath := filepath.Join(baseDir, "systems", "broken", "rootfs")
+		p := &CoreVirtualSystemProvider{
+			BaseDir: baseDir,
+			Discovery: &watch.DiscoveryResult{
+				Systems: map[string]*watch.SystemEntry{
+					"broken": {
+						Name:       "broken",
+						RootFSPath: rootfsPath,
+						ParseError: `invalid virtual system rootfs: resolve rootfs "` + rootfsPath + `": no such file`,
+					},
+				},
+			},
+		}
+		items := p.ListSystems()
+		if len(items) != 1 {
+			t.Fatalf("expected 1 system, got %d", len(items))
+		}
+		if strings.Contains(items[0].ParseError, baseDir) {
+			t.Fatalf("ListSystems ParseError leaked host BaseDir %q: %s", baseDir, items[0].ParseError)
+		}
+		if !strings.Contains(items[0].ParseError, "systems/broken/rootfs") {
+			t.Fatalf("expected relative path preserved in ParseError, got: %s", items[0].ParseError)
+		}
+	})
 }
 
 func TestMergeServiceYAMLAST_ZeroValuesClearConflictingIdentity(t *testing.T) {

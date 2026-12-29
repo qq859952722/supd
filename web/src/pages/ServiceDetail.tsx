@@ -15,11 +15,12 @@ import { Button } from '@/components/ui/Button'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
 import { Input } from '@/components/ui/Input'
-import { Select } from '@/components/ui/Select'
+import { ConcurrencySelect, validateConcurrency } from '@/components/common/ConcurrencySelect'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
 import { LogViewer } from '@/components/service/LogViewer'
 import { ProcessTree } from '@/components/service/ProcessTree'
 import { EnvEditor } from '@/components/service/EnvEditor'
+import { ForceStopConfirmDialog } from '@/components/service/ForceStopConfirmDialog'
 import { parseEnvYaml } from '@/lib/env-yaml'
 import { MonacoEditor } from '@/components/editor/MonacoEditor'
 import { ServiceForm, serializeServiceConfig, parseServiceYaml, type ServiceConfig } from '@/components/service/ServiceForm'
@@ -277,7 +278,6 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   useEscapeKey(showSignalDialog, () => setShowSignalDialog(false))
   useEscapeKey(showExportDialog, () => setShowExportDialog(false))
   useEscapeKey(showDeleteDialog, () => setShowDeleteDialog(false))
-  useEscapeKey(showForceStopDialog, () => setShowForceStopDialog(false))
   useEscapeKey(showExtFormDialog, () => setShowExtFormDialog(false))
   useEscapeKey(!!showExtDeleteDialog, () => setShowExtDeleteDialog(null))
   useEscapeKey(!!extLogExt, () => { setExtLogExt(null); setExtLogSelectedRunId(null) })
@@ -581,6 +581,11 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
       })
       const firstErr = Object.values(identityErrs)[0]
       if (firstErr) { toast.error(`身份参数无效：${firstErr}`); return }
+    }
+    const concurrencyErr = validateConcurrency(extForm.concurrency)
+    if (concurrencyErr) {
+      toast.error(`并发策略无效：${concurrencyErr}`)
+      return
     }
     const base: Record<string, unknown> = editingExtName && extFormOriginal ? { ...extFormOriginal } : {}
     // 清理旧的互斥身份字段，避免切换模式后同时残留 run_as 与 run_as_uid
@@ -1818,38 +1823,14 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
         </div>
       )}
 
-      {/* 强制停止确认弹窗 — 危险操作，点击遮罩不关闭 */}
-      {showForceStopDialog && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t.service.forceStop}
-        >
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" />
-          <div className="relative z-10 w-full max-w-sm rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] p-6 shadow-md">
-            <DialogHeader>
-              <DialogTitle>{t.service.forceStop}</DialogTitle>
-            </DialogHeader>
-            <p className="text-sm text-[var(--color-text-secondary)]">
-              确定要强制停止服务 <span className="font-semibold text-[var(--color-text-primary)]">{serviceName}</span> 吗？将直接发送 SIGKILL 信号，可能导致数据损坏。
-            </p>
-            <DialogFooter>
-              <Button variant="default" onClick={() => setShowForceStopDialog(false)}>{t.common.cancel}</Button>
-              <Button
-                variant="danger"
-                onClick={() => {
-                  forceStopMutation.mutate()
-                  setShowForceStopDialog(false)
-                }}
-                disabled={forceStopMutation.isPending}
-              >
-                {t.service.forceStop}
-              </Button>
-            </DialogFooter>
-          </div>
-        </div>
-      )}
+      {/* 强制停止确认弹窗 — 复用共享 ForceStopConfirmDialog（规格 §2.9.12 / §4.1） */}
+      <ForceStopConfirmDialog
+        open={showForceStopDialog}
+        serviceName={serviceName}
+        isPending={forceStopMutation.isPending}
+        onConfirm={() => forceStopMutation.mutate()}
+        onClose={() => setShowForceStopDialog(false)}
+      />
 
       {/* 扩展创建/编辑对话框 — 可视化表单，头部含保存按钮 */}
       {showExtFormDialog && (
@@ -1974,37 +1955,12 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                   </div>
                   <div>
                     <label className="text-xs text-[var(--color-text-tertiary)]">并发策略</label>
-                    <Select
-                      className="mt-1 w-full"
-                      value={extForm?.concurrency?.startsWith('debounce:') ? 'debounce' : (extForm?.concurrency ?? 'replace')}
-                      onChange={(e) => {
-                        const v = e.target.value
-                        setExtForm(f => f ? { ...f, concurrency: v === 'debounce' ? 'debounce:5s' : v } : f)
-                      }}
-                      options={[
-                        { value: 'replace', label: 'replace — 替换(新任务终止旧任务)' },
-                        { value: 'serialize', label: 'serialize — 串行排队' },
-                        { value: 'parallel', label: 'parallel — 并行执行' },
-                        { value: 'debounce', label: 'debounce — 防抖（自定义秒数）' },
-                      ]}
+                    <ConcurrencySelect
+                      className="mt-1"
+                      compact
+                      value={extForm?.concurrency ?? 'replace'}
+                      onChange={(v) => setExtForm(f => f ? { ...f, concurrency: v } : f)}
                     />
-                    {extForm?.concurrency?.startsWith('debounce:') && (
-                      <div className="mt-1.5 flex items-center gap-2">
-                        <span className="text-xs text-[var(--color-text-tertiary)]">防抖秒数</span>
-                        <Input
-                          type="number"
-                          min={1}
-                          max={3600}
-                          value={parseInt(extForm.concurrency.replace(/^debounce:|s$/g, ''), 10) || 5}
-                          onChange={(e) => {
-                            const sec = Math.max(1, Number(e.target.value) || 5)
-                            setExtForm(f => f ? { ...f, concurrency: `debounce:${sec}s` } : f)
-                          }}
-                          className="h-7 w-24 text-xs"
-                        />
-                        <span className="text-xs text-[var(--color-text-tertiary)]">秒</span>
-                      </div>
-                    )}
                   </div>
                 </div>
 

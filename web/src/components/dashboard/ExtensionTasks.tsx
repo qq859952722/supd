@@ -2,6 +2,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { apiGet } from '@/lib/api-client'
 import { t } from '@/lib/i18n'
+import { getExtensionDetailPath, getExtensionScopeKey } from '@/lib/extension-scope'
 import { getTaskStatusMeta } from '@/lib/task-status'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Badge } from '@/components/ui/Badge'
@@ -101,7 +102,7 @@ export function ExtensionTasks() {
               {running.slice(0, 5).map((run) => (
                 <Link
                   key={run.run_id}
-                  to={`/extensions/${encodeURIComponent(run.extension_name)}${run.service_name ? `?service=${encodeURIComponent(run.service_name)}` : ''}`}
+                  to={getExtensionDetailPath(run.extension_name, run.service_name)}
                   className="flex items-center justify-between rounded border border-[var(--color-border-primary)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
                 >
                   <span className="font-mono text-[var(--color-text-primary)]">
@@ -131,7 +132,7 @@ export function ExtensionTasks() {
               {completed.map((run) => (
                 <Link
                   key={run.run_id}
-                  to={`/extensions/${encodeURIComponent(run.extension_name)}${run.service_name ? `?service=${encodeURIComponent(run.service_name)}` : ''}`}
+                  to={getExtensionDetailPath(run.extension_name, run.service_name)}
                   className="flex items-center justify-between rounded border border-[var(--color-border-primary)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
                 >
                   <span className="font-mono text-[var(--color-text-primary)]">
@@ -165,8 +166,8 @@ export function ExtensionTasks() {
             <div className="space-y-1">
               {scheduled.slice(0, 5).map((ext) => (
                 <Link
-                  key={ext.name}
-                  to={`/extensions/${encodeURIComponent(ext.name)}`}
+                  key={getExtensionScopeKey(ext.name, ext.service)}
+                  to={getExtensionDetailPath(ext.name, ext.service)}
                   className="flex items-center justify-between rounded border border-[var(--color-border-primary)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
                 >
                   <span className="font-mono text-[var(--color-text-primary)]">{ext.name}</span>

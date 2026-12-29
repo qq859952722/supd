@@ -82,7 +82,7 @@ README 应维护当前有效结论，不堆积已完成待办或冗长尝试过�
 > **`actions[].operations` 字段**：可选字符串数组，操作 ID 匹配 `^[a-z][a-z0-9-]*$`；同一扩展内（action 集合展平后）重复 ID 为配置错误（`extension_validate.go` 校验）；**全局扩展** action 的 operations 注册操作按钮（进入操作中心"操作"页）；**服务扩展** action 的 operations 绑定响应指定操作（不生成按钮，仅在操作的服务阶段按所属服务执行一次）。不同全局扩展注册同 ID 时合并取"稳定排序第一项"并 warning（`operation_registry.go`）。运行详情见 `references/05_env_spec.md` §4 与示例 `examples/11-operation-global-ext/`、`examples/12-operation-responder-ext/`。
 
 > **身份配置说明**（§2.2.13）：
-> - **User 模式**（`run_as`）：通过用户名查找，值为 `root` / `<用户名>` / 空。
+> - **User 模式**（`run_as`）：通过用户名查找，值为 `root` / `<用户名>` / `service` / 空；启用或继承虚拟系统时延迟至 `pivot_root` 切根后查询虚拟系统内 `/etc/passwd` 与 `/etc/group`（§2.16.3），不查询宿主机用户库。
 > - **UID 模式**（`run_as_uid`/`run_as_gid`/`run_as_groups`）：直接指定数字，不查 `/etc/passwd`。`run_as_gid=0` 表示等于 `run_as_uid`。
 > - **互斥**：`run_as` 与 `run_as_uid` 不能同时指定，配置校验报错。
 > - **继承规则**：`run_as`/`run_as_uid` 为空时，服务级扩展继承所属服务的身份，全局扩展继承 supd 启动用户。
@@ -220,7 +220,7 @@ echo '正常打印执行日志'
 
 ### 协议格式规范
 
-- **`::progress:: <0-100> "<message>"`**：百分比必须为 0-100 整数，消息必须用双引号包裹；终态结果 `RunResult.Progress` 会回填最后一次解析到的进度值（`extension_completed` / `extension_timeout` 事件载荷附带 `terminal_state`）。
+- **`::progress:: <0-100> "<message>"`**：百分比必须为 0-100 整数，消息必须用双引号包裹；终态结果 `RunResult.Progress` 会回填最后一次解析到的进度值（扩展终态事件 `extension_completed` / `extension_failed` / `extension_canceled` / `extension_timeout` 载荷均附带 `terminal_state`，其中 `killed` 归入 `extension_canceled` 并以 `terminal_state: "killed"` 区分）。
 - **`::result:: <success|warning|error> "<message>"`**：状态严格三选一，消息必须用双引号包裹。
 - **`::notify:: <info|success|warning|error> "<content>"`**：通知中心唯一协议（设计稿 §六.1），仅从 stdout 解析；来源（服务/扩展/action/run_id）由 supd 侧填充，脚本不可伪造，写入操作关联 Topic 或默认服务 Topic。content 所见即所得（首尾双引号内原样保留，不做转义还原）；单行总长超过 **8KB**（8192 字节）不生成通知，整体按截断普通日志处理。
 - **`::result::` 多次输出**：以最后一次为准（一个 run 内允许多次输出 result，最终态用最后一条）。

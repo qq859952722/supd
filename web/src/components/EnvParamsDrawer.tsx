@@ -17,6 +17,8 @@ import {
   type EnvEntry,
 } from '@/lib/env-yaml'
 import { describeSaveFailure } from '@/lib/file-validation'
+import { isNotFoundError } from '@/lib/error-utils'
+import { getExtensionEnvPath } from '@/lib/extension-scope'
 import { Save, Play, Eye, EyeOff, KeyRound } from 'lucide-react'
 
 interface EnvParamsDrawerProps {
@@ -40,35 +42,53 @@ export function EnvParamsDrawer({
   const { runExtension } = useTaskToast()
   const [entries, setEntries] = useState<EnvEntry[]>([])
   const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState(false)
+  const [reloadSeq, setReloadSeq] = useState(0)
   const [showSecrets, setShowSecrets] = useState(false)
   const [saving, setSaving] = useState(false)
 
-  // 构造 env.yaml 路径
-  const effectivePath = useMemo(() => {
-    if (envPath) return envPath
-    if (serviceName) return `services/${serviceName}/extensions/${extensionName}/env.yaml`
-    return `extensions/${extensionName}/env.yaml`
-  }, [envPath, serviceName, extensionName])
+  // 构造 env.yaml 路径（统一经 extension-scope SSOT）
+  const effectivePath = useMemo(
+    () => getExtensionEnvPath(extensionName, serviceName, envPath),
+    [extensionName, serviceName, envPath],
+  )
 
-  // 打开时加载 env.yaml
+  // 打开或目标路径变化时加载 env.yaml（仅 404/FILE_NOT_FOUND 视为空列表，其余错误展示错误态并禁用保存）
   useEffect(() => {
-    if (!open || loaded) return
+    if (!open) return
+    let cancelled = false
+    setLoaded(false)
+    setLoadError(false)
+    setEntries([])
     apiGet<{ content: string }>('/api/files', { path: effectivePath }, true)
       .then((res) => {
+        if (cancelled) return
         setEntries(parseEnvYaml(res.content || 'env: {}\n'))
+        setLoadError(false)
         setLoaded(true)
       })
-      .catch(() => {
-        // env.yaml 不存在时显示空列表
+      .catch((err: unknown) => {
+        if (cancelled) return
+        if (isNotFoundError(err)) {
+          setEntries([])
+          setLoadError(false)
+          setLoaded(true)
+          return
+        }
         setEntries([])
+        setLoadError(true)
         setLoaded(true)
       })
-  }, [open, loaded, effectivePath])
+    return () => {
+      cancelled = true
+    }
+  }, [open, effectivePath, reloadSeq])
 
   // 关闭时重置状态
   useEffect(() => {
     if (!open) {
       setLoaded(false)
+      setLoadError(false)
       setEntries([])
       setShowSecrets(false)
     }
@@ -80,6 +100,7 @@ export function EnvParamsDrawer({
 
   // 保存：序列化为 YAML 并 PUT 到 /api/files
   const handleSave = async () => {
+    if (!loaded || loadError) return
     setSaving(true)
     try {
       const content = serializeEnvYaml(entries)
@@ -98,6 +119,7 @@ export function EnvParamsDrawer({
 
   // 运行：构造 env map，仅本次生效（不保存）
   const handleRun = () => {
+    if (!loaded || loadError) return
     const envMap: Record<string, string> = {}
     for (const e of entries) {
       if (e.enabled && e.key) {
@@ -120,9 +142,9 @@ export function EnvParamsDrawer({
       open={open}
       onOpenChange={onOpenChange}
       title="运行参数"
-      description={hasVariables ? '修改变量值后保存或运行' : '该扩展未定义环境变量'}
+      description={!loaded ? '正在加载环境变量...' : loadError ? '环境变量文件加载失败' : hasVariables ? '修改变量值后保存或运行' : '该扩展未定义环境变量'}
       footer={
-        hasVariables ? (
+        loaded && !loadError && hasVariables ? (
           <div className="flex justify-end gap-2">
             <Button variant="default" size="sm" onClick={() => setShowSecrets((v) => !v)} title={showSecrets ? '隐藏敏感值' : '显示敏感值'}>
               {showSecrets ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -141,6 +163,15 @@ export function EnvParamsDrawer({
     >
       {!loaded ? (
         <div className="py-8 text-center text-sm text-[var(--color-text-tertiary)]">加载中...</div>
+      ) : loadError ? (
+        <div className="py-8 text-center space-y-3">
+          <div className="text-sm text-[var(--color-text-error)]">
+            环境变量文件加载失败，为防止覆盖原文件已禁用保存。
+          </div>
+          <Button size="sm" variant="default" onClick={() => setReloadSeq((n) => n + 1)}>
+            重试
+          </Button>
+        </div>
       ) : !hasVariables ? (
         <div className="py-8 text-center text-sm text-[var(--color-text-tertiary)]">
           此扩展未定义环境变量。

@@ -309,45 +309,45 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 			respondError(w, errors.ErrExtensionNotFound, "extension not found")
 			return
 		}
-		if existing.Meta != nil {
-			// R-1 修复：通过 JSON 往返深拷贝 existing.Meta，避免 json.Unmarshal 浅拷贝原地篡改共享切片/指针
-			var merged config.ExtensionMeta
-			baseBytes, merr := json.Marshal(existing.Meta)
-			if merr != nil {
-				respondError(w, errors.ErrInternal, "failed to clone existing extension metadata")
+		if existing.Meta == nil {
+			respondError(w, errors.ErrServiceConfigInvalid, "extension metadata is corrupted or unavailable; use full update to repair meta.yaml")
+			return
+		}
+		// R-1 修复：通过 JSON 往返深拷贝 existing.Meta，避免 json.Unmarshal 浅拷贝原地篡改共享切片/指针
+		var merged config.ExtensionMeta
+		baseBytes, merr := json.Marshal(existing.Meta)
+		if merr != nil {
+			respondError(w, errors.ErrInternal, "failed to clone existing extension metadata")
+			return
+		}
+		if uerr := json.Unmarshal(baseBytes, &merged); uerr != nil {
+			respondError(w, errors.ErrInternal, "failed to clone existing extension metadata")
+			return
+		}
+		if err := json.Unmarshal(rawBody, &merged); err != nil {
+			respondError(w, errors.ErrInvalidRequest, err.Error())
+			return
+		}
+		// 保留 TimeoutOmitted 语义：该字段带 json:"-"，未显式传 timeout_seconds 时继承原值，避免硬上限下调误拒部分更新；
+		// 显式传入 timeout_seconds: 0 时直接拒绝（E-01 / K-02-1）。
+		var rawFields map[string]json.RawMessage
+		if err := json.Unmarshal(rawBody, &rawFields); err == nil {
+			if _, hasTimeout := rawFields["timeout_seconds"]; !hasTimeout {
+				merged.TimeoutOmitted = existing.Meta.TimeoutOmitted
+			} else if err := config.ApplyTimeoutPresenceJSON(rawBody, &merged); err != nil {
+				respondError(w, errors.ErrServiceConfigInvalid, err.Error())
 				return
 			}
-			if uerr := json.Unmarshal(baseBytes, &merged); uerr != nil {
-				respondError(w, errors.ErrInternal, "failed to clone existing extension metadata")
-				return
-			}
-			if err := json.Unmarshal(rawBody, &merged); err != nil {
-				respondError(w, errors.ErrInvalidRequest, err.Error())
-				return
-			}
-			// 保留 TimeoutOmitted 语义：该字段带 json:"-"，未显式传 timeout_seconds 时继承原值，避免硬上限下调误拒部分更新；
-			// 显式传入 timeout_seconds: 0 时直接拒绝（E-01 / K-02-1）。
-			var rawFields map[string]json.RawMessage
-			if err := json.Unmarshal(rawBody, &rawFields); err == nil {
-				if _, hasTimeout := rawFields["timeout_seconds"]; !hasTimeout {
-					merged.TimeoutOmitted = existing.Meta.TimeoutOmitted
-				} else if err := config.ApplyTimeoutPresenceJSON(rawBody, &merged); err != nil {
-					respondError(w, errors.ErrServiceConfigInvalid, err.Error())
-					return
-				}
-			}
-			merged.Name = existing.Meta.Name
-			meta = merged
-			if existing.Meta.Version != "" {
-				if err := config.ValidateExtension(&meta); err != nil {
-					respondError(w, errors.ErrServiceConfigInvalid, err.Error())
-					return
-				}
-				if err := config.ValidateExtensionForScope(&meta, serviceQuery != ""); err != nil {
-					respondError(w, errors.ErrServiceConfigInvalid, err.Error())
-					return
-				}
-			}
+		}
+		merged.Name = existing.Meta.Name
+		meta = merged
+		if err := config.ValidateExtension(&meta); err != nil {
+			respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+			return
+		}
+		if err := config.ValidateExtensionForScope(&meta, existing.Service != ""); err != nil {
+			respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+			return
 		}
 	} else {
 		// 完整更新：校验路径名与请求体 name 一致，走正常校验流程
@@ -710,20 +710,36 @@ func (s *Server) handleImportExtension(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	// 从压缩包提取 meta.yaml（basename 匹配，可能含子目录下的 meta.yaml）
-	fileContents, err := archive.FileContentFromArchive(file, []string{"meta.yaml"})
+	// 从压缩包提取 meta.yaml / meta.yml（basename 匹配，可能含子目录下的清单文件）
+	fileContents, err := archive.FileContentFromArchive(file, config.ExtensionMetaFileNames)
 	if err != nil {
 		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid archive: %v", err))
 		return
 	}
 
-	// 取顶层 meta.yaml（路径最短者，避免子目录 lib/meta.yaml 干扰）
+	// 取顶层 meta.yaml / meta.yml（路径深度最浅优先；同深度 meta.yaml 优先于 meta.yml，字典序兜底消非确定性）
+	primaryMeta := config.ExtensionMetaFileNames[0]
 	var metaData []byte
+	var bestPath string
 	minDepth := 9999
 	for path, data := range fileContents {
-		depth := strings.Count(filepath.Clean(path), string(os.PathSeparator))
+		clean := filepath.Clean(path)
+		depth := strings.Count(clean, string(os.PathSeparator))
+		base := filepath.Base(clean)
+		bestBase := filepath.Base(bestPath)
+		better := false
 		if depth < minDepth {
+			better = true
+		} else if depth == minDepth {
+			if base == primaryMeta && bestBase != primaryMeta {
+				better = true
+			} else if base == bestBase && clean < bestPath {
+				better = true
+			}
+		}
+		if better {
 			minDepth = depth
+			bestPath = clean
 			metaData = data
 		}
 	}
@@ -1061,6 +1077,10 @@ func (s *Server) handleUpdateServiceExtension(w http.ResponseWriter, r *http.Req
 	rawBody, err := decodeJSONBodyWithRaw(r, &meta)
 	if err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())
+		return
+	}
+	if meta.Name != extName {
+		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension name mismatch: path %q vs body %q", extName, meta.Name))
 		return
 	}
 

@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -229,4 +230,266 @@ mounts:
 	if err := ValidateExtensionForScope(ext, true); err != nil {
 		t.Fatalf("expected valid service extension override, got: %v", err)
 	}
+}
+
+func TestValidateRootFSSymlink_H0601(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. 合法实体目录、合法外部目录软链、普通尚未创建的目录
+	realRootFS := filepath.Join(tmp, "systems", "deb", "rootfs")
+	if err := os.MkdirAll(realRootFS, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRootFSSymlink(realRootFS); err != nil {
+		t.Fatalf("valid real rootfs rejected: %v", err)
+	}
+
+	sharedTarget := filepath.Join(tmp, "volume1", "shared-rootfs")
+	if err := os.MkdirAll(sharedTarget, 0755); err != nil {
+		t.Fatal(err)
+	}
+	validLink := filepath.Join(tmp, "systems", "linked", "rootfs")
+	if err := os.MkdirAll(filepath.Dir(validLink), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sharedTarget, validLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRootFSSymlink(validLink); err != nil {
+		t.Fatalf("valid external rootfs symlink rejected: %v", err)
+	}
+
+	// 普通尚未创建的 rootfs 在配置校验层应放行
+	missingOrdinary := filepath.Join(tmp, "systems", "not-created", "rootfs")
+	if err := ValidateRootFSSymlink(missingOrdinary); err != nil {
+		t.Fatalf("ordinary missing rootfs should be allowed by ValidateRootFSSymlink, got: %v", err)
+	}
+
+	// /etc/supd/... 同构子路径不应被误杀（仅精确禁止 /etc，禁止 /etc/* 子树会误杀默认工作目录 /etc/supd）
+	if err := ValidateRootFSSymlink("/etc/supd/systems/nonexistent-h0601-test/rootfs"); err != nil {
+		t.Fatalf("/etc/supd subtree must not be forbidden, got: %v", err)
+	}
+
+	// 2. 直接传入核心系统目录（非软链）必须拒绝
+	for _, forbidden := range []string{"/", "/etc", "/proc", "/proc/self", "/sys", "/dev"} {
+		if err := ValidateRootFSSymlink(forbidden); err == nil {
+			t.Errorf("ValidateRootFSSymlink(%q) = nil, want error", forbidden)
+		}
+	}
+
+	// 3. 叶软链指向核心目录（含相对路径软链）必须拒绝
+	for i, target := range []string{"/", "/etc", "/proc", "/sys", "/dev"} {
+		linkDir := filepath.Join(tmp, "leaf-forbidden", string(rune('a'+i)))
+		if err := os.MkdirAll(linkDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(linkDir, "rootfs")
+		if err := os.Symlink(target, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateRootFSSymlink(linkPath); err == nil {
+			t.Errorf("leaf symlink -> %q returned nil, want error", target)
+		}
+	}
+	relDir := filepath.Join(tmp, "leaf-rel")
+	if err := os.MkdirAll(relDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	relToRoot, err := filepath.Rel(relDir, "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relLink := filepath.Join(relDir, "rootfs")
+	if err := os.Symlink(relToRoot, relLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRootFSSymlink(relLink); err == nil {
+		t.Errorf("relative leaf symlink -> / returned nil, want error")
+	}
+
+	// 4. 父目录软链指向核心目录（无论子路径 rootfs 是否存在）必须拒绝
+	for i, target := range []string{"/", "/etc", "/proc"} {
+		parentLink := filepath.Join(tmp, "parent-evil-"+string(rune('a'+i)))
+		if err := os.Symlink(target, parentLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateRootFSSymlink(filepath.Join(parentLink, "rootfs")); err == nil {
+			t.Errorf("parent symlink -> %q with child rootfs returned nil, want error", target)
+		}
+	}
+
+	// 5. 断链软链（叶断链、父断链）与循环软链必须 Fail-Closed 拒绝
+	brokenLeaf := filepath.Join(tmp, "broken-leaf-rootfs")
+	if err := os.Symlink(filepath.Join(tmp, "no-such-target"), brokenLeaf); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRootFSSymlink(brokenLeaf); err == nil {
+		t.Errorf("broken leaf symlink returned nil, want error")
+	}
+
+	brokenParent := filepath.Join(tmp, "broken-parent")
+	if err := os.Symlink(filepath.Join(tmp, "no-such-parent"), brokenParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRootFSSymlink(filepath.Join(brokenParent, "rootfs")); err == nil {
+		t.Errorf("broken parent symlink returned nil, want error")
+	}
+
+	loopA := filepath.Join(tmp, "loop-a")
+	loopB := filepath.Join(tmp, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRootFSSymlink(loopA); err == nil {
+		t.Errorf("cyclic symlink returned nil, want error")
+	}
+
+	// 6. 非目录普通文件 rootfs 必须拒绝
+	regFile := filepath.Join(tmp, "file-rootfs")
+	if err := os.WriteFile(regFile, []byte("not a dir"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRootFSSymlink(regFile); err == nil {
+		t.Errorf("regular file rootfs returned nil, want error")
+	}
+}
+
+func TestValidateRootFSPath_H0601(t *testing.T) {
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 合法实体目录返回规范绝对路径
+	realRootFS := filepath.Join(tmp, "systems", "deb", "rootfs")
+	if err := os.MkdirAll(realRootFS, 0755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ValidateRootFSPath(realRootFS)
+	if err != nil {
+		t.Fatalf("ValidateRootFSPath(realRootFS) failed: %v", err)
+	}
+	wantReal := filepath.Join(realTmp, "systems", "deb", "rootfs")
+	if got != wantReal {
+		t.Fatalf("ValidateRootFSPath(realRootFS) = %q, want %q", got, wantReal)
+	}
+
+	// 合法外部目录软链返回解析后的真实目录
+	sharedTarget := filepath.Join(tmp, "volume1", "shared-rootfs")
+	if err := os.MkdirAll(sharedTarget, 0755); err != nil {
+		t.Fatal(err)
+	}
+	validLink := filepath.Join(tmp, "systems", "linked", "rootfs")
+	if err := os.MkdirAll(filepath.Dir(validLink), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sharedTarget, validLink); err != nil {
+		t.Fatal(err)
+	}
+	gotLink, err := ValidateRootFSPath(validLink)
+	if err != nil {
+		t.Fatalf("ValidateRootFSPath(validLink) failed: %v", err)
+	}
+	wantShared := filepath.Join(realTmp, "volume1", "shared-rootfs")
+	if gotLink != wantShared {
+		t.Fatalf("ValidateRootFSPath(validLink) = %q, want %q", gotLink, wantShared)
+	}
+
+	// 普通不存在路径：返回 os.ErrNotExist 且不包含 ErrInvalidRootFS
+	missing := filepath.Join(tmp, "systems", "not-exist", "rootfs")
+	if _, err := ValidateRootFSPath(missing); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidRootFS) {
+		t.Fatalf("ValidateRootFSPath(missing) err = %v, want os.ErrNotExist without ErrInvalidRootFS", err)
+	}
+
+	// 非法路径一律包装 ErrInvalidRootFS
+	brokenLeaf := filepath.Join(tmp, "broken-leaf")
+	if err := os.Symlink(filepath.Join(tmp, "nope"), brokenLeaf); err != nil {
+		t.Fatal(err)
+	}
+	parentEtc := filepath.Join(tmp, "parent-etc")
+	if err := os.Symlink("/etc", parentEtc); err != nil {
+		t.Fatal(err)
+	}
+	regFile := filepath.Join(tmp, "reg-file")
+	if err := os.WriteFile(regFile, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{
+		"",
+		"   ",
+		"/",
+		"/etc",
+		"/proc",
+		"/proc/nonexistent-h0601",
+		"/sys",
+		"/dev",
+		brokenLeaf,
+		filepath.Join(parentEtc, "rootfs"),
+		filepath.Join(parentEtc, "ssl", "rootfs"),
+		regFile,
+	} {
+		if _, err := ValidateRootFSPath(bad); !errors.Is(err, ErrInvalidRootFS) {
+			t.Errorf("ValidateRootFSPath(%q) err = %v, want ErrInvalidRootFS", bad, err)
+		}
+	}
+}
+
+func TestSanitizeBaseDir_RelativeAndSymlink_H0601(t *testing.T) {
+	t.Run("relative_baseDir_strips_full_abs_path_first", func(t *testing.T) {
+		parent := t.TempDir()
+		relName := "test_workdir"
+		wd := filepath.Join(parent, relName)
+		if err := os.MkdirAll(wd, 0755); err != nil {
+			t.Fatal(err)
+		}
+		oldWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(oldWD) }()
+		if err := os.Chdir(parent); err != nil {
+			t.Fatal(err)
+		}
+
+		msg := `invalid virtual system rootfs: resolve rootfs "` + filepath.Join(wd, "systems", "evil", "rootfs") + `": no such file`
+		got := SanitizeBaseDir(relName, msg)
+		if strings.Contains(got, parent) {
+			t.Fatalf("SanitizeBaseDir(relative) leaked host parent %q: %s", parent, got)
+		}
+		want := `invalid virtual system rootfs: resolve rootfs "systems/evil/rootfs": no such file`
+		if got != want {
+			t.Fatalf("SanitizeBaseDir(relative) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("symlink_baseDir_strips_physical_target_path", func(t *testing.T) {
+		tmp := t.TempDir()
+		realBase := filepath.Join(tmp, "vol1", "supd-real")
+		if err := os.MkdirAll(realBase, 0755); err != nil {
+			t.Fatal(err)
+		}
+		linkBase := filepath.Join(tmp, "supd-link")
+		if err := os.Symlink(realBase, linkBase); err != nil {
+			t.Fatal(err)
+		}
+		realResolved, err := filepath.EvalSymlinks(realBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msg := `invalid virtual system rootfs: rootfs "` + filepath.Join(realResolved, "systems", "evil", "rootfs") + `" is not a directory`
+		got := SanitizeBaseDir(linkBase, msg)
+		if strings.Contains(got, tmp) || strings.Contains(got, "supd-real") {
+			t.Fatalf("SanitizeBaseDir(symlink) leaked physical path: %s", got)
+		}
+		want := `invalid virtual system rootfs: rootfs "systems/evil/rootfs" is not a directory`
+		if got != want {
+			t.Fatalf("SanitizeBaseDir(symlink) = %q, want %q", got, want)
+		}
+	})
 }

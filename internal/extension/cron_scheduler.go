@@ -87,8 +87,12 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 	}
 	// 存储重试配置（nil 也存，覆盖旧值）
 	s.retryConfigs[key] = retryCfg
-	// 读取 cronTrigger（在锁内读取，jobFunc 闭包使用快照）
+	// 读取 cronTrigger 与当前重试世代号（在锁内读取，jobFunc 闭包使用快照，防在途首次执行跨热重载复活重试）
 	cronTrigger := s.cronTrigger
+	var jobGen uint64
+	if cronTrigger != nil {
+		jobGen = cronTrigger.currentRetryGen()
+	}
 
 	// REQ-D-004: 创建 cron job，到期时触发扩展执行（经 safego.Run 隔离单次 panic）
 	jobFunc := func() {
@@ -193,7 +197,7 @@ func (s *CronScheduler) AddJobForService(serviceName, extName, actionID, schedul
 			)
 		}
 		if result != nil && retryCfg != nil && cronTrigger != nil {
-			cronTrigger.HandleResultForSchedule(ctx, schedule, result, retryCfg, discovery)
+			cronTrigger.handleResultForSchedule(ctx, schedule, result, retryCfg, discovery, true, jobGen)
 		}
 		})
 	}

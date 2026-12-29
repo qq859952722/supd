@@ -1,6 +1,7 @@
 package core
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -150,5 +151,97 @@ func TestResolveWorkdir_RealisticAdguardHomeScenario(t *testing.T) {
 	// 验证不含 .. 残留（已 Clean）
 	if strings.Contains(got, "..") {
 		t.Errorf("ResolveWorkdir result should be cleaned, got %q containing ..", got)
+	}
+}
+
+func TestResolveHostWorkdir_G0601(t *testing.T) {
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "demo")
+	dataSubdir := filepath.Join(svcDir, "data")
+	siblingDir := filepath.Join(baseDir, "services", "sibling")
+	if err := os.MkdirAll(dataSubdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siblingDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(svcDir, "service.yaml")
+	entry := &watch.ServiceEntry{ConfigPath: cfgPath}
+
+	cases := []struct {
+		name      string
+		svcConfig *config.ServiceConfig
+		svcEntry  *watch.ServiceEntry
+		want      string
+	}{
+		{
+			name:      "nil_entry",
+			svcConfig: &config.ServiceConfig{Name: "demo"},
+			svcEntry:  nil,
+			want:      "",
+		},
+		{
+			name:      "empty_config_path",
+			svcConfig: &config.ServiceConfig{Name: "demo"},
+			svcEntry:  &watch.ServiceEntry{ConfigPath: ""},
+			want:      "",
+		},
+		{
+			name:      "nil_config_returns_service_root",
+			svcConfig: nil,
+			svcEntry:  entry,
+			want:      svcDir,
+		},
+		{
+			name:      "virtual_system_empty_workdir_returns_service_root",
+			svcConfig: &config.ServiceConfig{Name: "demo", System: "deb12", Workdir: ""},
+			svcEntry:  entry,
+			want:      svcDir,
+		},
+		{
+			name:      "virtual_system_container_abs_workdir_returns_service_root",
+			svcConfig: &config.ServiceConfig{Name: "demo", System: "deb12", Workdir: "/app"},
+			svcEntry:  entry,
+			want:      svcDir,
+		},
+		{
+			name:      "virtual_system_existing_relative_subdir_returns_subdir",
+			svcConfig: &config.ServiceConfig{Name: "demo", System: "deb12", Workdir: "./data"},
+			svcEntry:  entry,
+			want:      dataSubdir,
+		},
+		{
+			name:      "virtual_system_missing_relative_subdir_falls_back_to_service_root",
+			svcConfig: &config.ServiceConfig{Name: "demo", System: "deb12", Workdir: "./not-exist"},
+			svcEntry:  entry,
+			want:      svcDir,
+		},
+		{
+			name:      "virtual_system_dotdot_escape_falls_back_to_service_root",
+			svcConfig: &config.ServiceConfig{Name: "demo", System: "deb12", Workdir: "../sibling"},
+			svcEntry:  entry,
+			want:      svcDir,
+		},
+		{
+			name:      "host_service_relative_matches_ResolveWorkdir",
+			svcConfig: &config.ServiceConfig{Name: "demo", Workdir: "./data"},
+			svcEntry:  entry,
+			want:      ResolveWorkdir(&config.ServiceConfig{Name: "demo", Workdir: "./data"}, entry),
+		},
+		{
+			name:      "host_service_abs_matches_ResolveWorkdir",
+			svcConfig: &config.ServiceConfig{Name: "demo", Workdir: "/var/lib/demo"},
+			svcEntry:  entry,
+			want:      ResolveWorkdir(&config.ServiceConfig{Name: "demo", Workdir: "/var/lib/demo"}, entry),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveHostWorkdir(tc.svcConfig, tc.svcEntry)
+			if got != tc.want {
+				t.Errorf("ResolveHostWorkdir = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

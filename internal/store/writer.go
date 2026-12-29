@@ -69,17 +69,17 @@ func (w *writer) run() {
 
 func (w *writer) execute(c *command) {
 	err := c.run(w.db)
-	if c.result != nil {
-		c.result <- err
-	}
 	if err != nil {
 		w.owner.recordFailure(err)
-		return
+	} else {
+		w.owner.recordSuccess()
+		if c.bumpSeq {
+			w.owner.seq.Add(1)
+			w.owner.signalChange()
+		}
 	}
-	w.owner.recordSuccess()
-	if c.bumpSeq {
-		w.owner.seq.Add(1)
-		w.owner.signalChange()
+	if c.result != nil {
+		c.result <- err
 	}
 }
 

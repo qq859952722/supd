@@ -2,12 +2,14 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
@@ -254,10 +256,7 @@ func (b *Bootstrap) Run(ctx context.Context) (*BootstrapResult, error) {
 		svcName := name
 		pm := result.ProcessMgr
 		sm.SetPIDProvider(func() int {
-			if p, ok := pm.Get(svcName); ok && p != nil {
-				return p.PID()
-			}
-			return 0
+			return pm.ActivePID(svcName)
 		})
 		if svcEntry.Config != nil && !isAutostart(svcEntry.Config) {
 			sm.ResetTo(StateDown)
@@ -487,7 +486,9 @@ func (b *Bootstrap) startAutostartServices(ctx context.Context) error {
 // 返回 (进程, 日志器, 重启引擎, cancelFunc, 错误)，进程/日志器/引擎/cancelFunc 在主 goroutine 中注册到 map
 func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *watch.ServiceEntry) (*Process, *logging.ServiceLogger, *RestartEngine, context.CancelFunc, error) {
 	unlock := b.cfg.LifecycleLocks.Lock(name)
-	defer unlock()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock) }
+	defer releaseLock()
 	result := b.result
 	svcConfig := svcEntry.Config
 	sm := result.StateMachines[name]
@@ -590,7 +591,7 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 	// 状态转移: starting → up
 	// REQ-F-004: 规则2 starting→up，进程启动后立即进入
 	if _, ok := sm.Transition(EventProcessStarted); !ok {
-		result.ProcessMgr.Unregister(name)
+		result.ProcessMgr.UnregisterIfMatch(name, proc)
 		if preChecker != nil {
 			if cerr := preChecker.Close(); cerr != nil {
 				slog.Warn("close preChecker on rejected start transition failed", "service", name, "error", cerr)
@@ -664,6 +665,10 @@ func (b *Bootstrap) startService(ctx context.Context, name string, svcEntry *wat
 	b.cancelFuncsMu.Unlock()
 	go b.superviseService(svcCtx, name, svcEntry, sm, proc, engine)
 
+	// B-01-01：进入多秒阻塞的 checkReadiness 前释放 LifecycleLocks[name]，
+	// 既避免锁内长阻塞（AGENTS §4.5 #7），又彻底消除 cleanupFailedReadiness/CompleteReadinessGuarded 拿锁自死锁。
+	releaseLock()
+
 	// readiness 检查
 	if svcConfig.Readiness != nil {
 		err := b.checkReadiness(ctx, name, svcConfig.Readiness, sm, proc, engine, preChecker, workdir, env, serviceRoot, launchRes.Isolation)
@@ -721,25 +726,80 @@ func (b *Bootstrap) checkReadiness(
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var procDone <-chan struct{}
+	if proc != nil {
+		procDone = proc.Done()
+	}
+
 	for {
 		if err := checker.Check(checkCtx); err == nil {
-			// A-01-1: 通过唯一门控 CompleteReadiness 保证转移成功后再发副作用。
-			CompleteReadiness(
+			// A-01-1 / B-01-01: 短锁内校验进程归属并原子转移至 ready，解锁后再触发下游依赖与 post_ready。
+			completed := CompleteReadinessGuarded(
+				func() func() { return b.cfg.LifecycleLocks.Lock(name) },
+				func() bool {
+					if ctx.Err() != nil || b.aborted.Load() {
+						return false
+					}
+					select {
+					case <-b.stopCh:
+						return false
+					default:
+					}
+					if procDone != nil {
+						select {
+						case <-procDone:
+							return false
+						default:
+						}
+					}
+					if b.result != nil && b.result.ProcessMgr != nil {
+						cur, ok := b.result.ProcessMgr.Get(name)
+						if !ok || cur != proc {
+							return false
+						}
+					}
+					return true
+				},
 				sm,
 				engine,
 				func() { b.notifyDependable(name) },
 				func() {
 					if b.cfg.OnServicePostReady != nil {
-						b.cfg.OnServicePostReady(ctx, name, proc.PID())
+						pid := 0
+						if proc != nil {
+							pid = proc.PID()
+						}
+						b.cfg.OnServicePostReady(ctx, name, pid)
 					}
 				},
 			)
+			if !completed {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if b.aborted.Load() {
+					return fmt.Errorf("startup interrupted by signal")
+				}
+				select {
+				case <-b.stopCh:
+					return fmt.Errorf("startup interrupted by signal")
+				default:
+				}
+				if procDone != nil {
+					select {
+					case <-procDone:
+						return fmt.Errorf("process exited during readiness check for service %s", name)
+					default:
+					}
+				}
+				return fmt.Errorf("readiness ownership lost for service %s", name)
+			}
 			return nil
 		}
 		select {
 		case <-ticker.C:
 			continue
-		case <-proc.Done():
+		case <-procDone:
 			// 进程在 readiness 检查期间退出
 			// 不做状态转移，由 supervisor goroutine 处理重启逻辑
 			return fmt.Errorf("process exited during readiness check for service %s", name)
@@ -747,7 +807,19 @@ func (b *Bootstrap) checkReadiness(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			// C-04-1 修复：显式注销 ProcessManager、清理 PID 文件并关闭 logger，防止残留已注册失败进程。
+			select {
+			case <-b.stopCh:
+				return fmt.Errorf("startup interrupted by signal")
+			default:
+			}
+			if procDone != nil {
+				select {
+				case <-procDone:
+					return fmt.Errorf("process exited during readiness check for service %s", name)
+				default:
+				}
+			}
+			// C-04-1 / B-01-01 修复：两段式归属校验清理，防止误删新世代进程与日志器。
 			b.cleanupFailedReadiness(name, sm, proc, "readiness timeout")
 			return fmt.Errorf("readiness check timeout for service %s", name)
 		case <-ctx.Done():
@@ -967,26 +1039,39 @@ func (b *Bootstrap) writeServiceLog(name string, level, message string) {
 	}
 }
 
-// CloseServiceLogger 关闭并移除 Bootstrap 持有的指定服务日志器（供热重载卸载清理使用）。
-func (b *Bootstrap) CloseServiceLogger(name string) {
+// detachServiceLoggers 零阻塞摘除 Runtime 与 Bootstrap 持有的指定服务日志器，返回锁外去重关闭闭包。
+func (b *Bootstrap) detachServiceLoggers(name string) func() {
 	if b == nil {
-		return
+		return func() {}
 	}
+	var rtLogger *logging.ServiceLogger
 	if b.cfg.Runtime != nil {
-		b.cfg.Runtime.CloseLogger(name)
+		rtLogger = b.cfg.Runtime.DetachLogger(name)
 	}
+	var bsLogger *logging.ServiceLogger
 	b.loggersMu.Lock()
-	var l *logging.ServiceLogger
 	if b.result != nil && b.result.Loggers != nil {
-		l = b.result.Loggers[name]
+		bsLogger = b.result.Loggers[name]
 		delete(b.result.Loggers, name)
 	}
 	b.loggersMu.Unlock()
-	if l != nil {
-		if cerr := l.Close(); cerr != nil {
-			slog.Warn("close bootstrap service logger failed", "service", name, "error", cerr)
+	return func() {
+		if rtLogger != nil {
+			if cerr := rtLogger.Close(); cerr != nil {
+				slog.Warn("close service logger failed", "service", name, "error", cerr)
+			}
+		}
+		if bsLogger != nil && bsLogger != rtLogger {
+			if cerr := bsLogger.Close(); cerr != nil {
+				slog.Warn("close bootstrap service logger failed", "service", name, "error", cerr)
+			}
 		}
 	}
+}
+
+// CloseServiceLogger 关闭并移除 Bootstrap 持有的指定服务日志器（供热重载卸载清理使用）。
+func (b *Bootstrap) CloseServiceLogger(name string) {
+	b.detachServiceLoggers(name)()
 }
 
 // superviseService 监督单个服务的进程，处理退出后的自动重启
@@ -1041,11 +1126,10 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 			}
 			return b.result.ProcessMgr.Get(n)
 		},
-		UnregisterProcess: func(n string) {
-			if b.result != nil && b.result.ProcessMgr != nil {
-				b.result.ProcessMgr.Unregister(n)
-			}
+		UnregisterProcess: func(n string, p *Process) bool {
+			return b.result != nil && b.result.ProcessMgr != nil && b.result.ProcessMgr.UnregisterIfMatch(n, p)
 		},
+		DetachLogger: b.detachServiceLoggers,
 		CloseLogger: func(n string) {
 			b.CloseServiceLogger(n)
 		},
@@ -1121,56 +1205,50 @@ func (b *Bootstrap) superviseService(ctx context.Context, name string, svcEntry 
 	RunSupervisor(ctx, name, svcEntry, sm, proc, engine, callbacks)
 }
 
-// cleanupFailedReadiness 统一清理 readiness 创建失败/超时/隔离构建失败后的进程与资源（C-04-001 / H-06-001）。
+// cleanupFailedReadiness 两段式统一清理 readiness 创建失败/超时/隔离构建失败后的进程与资源（C-04-001 / H-06-001 / B-01-01）。
+// Phase A 短持 LifecycleLocks[name]（零 Wait / 零 logger.Close）：归属门控 UnregisterIfMatch → 取消 ctx → 摘除 logger → 转 failed → 非阻塞 SIGKILL → 解锁；
+// Phase B 锁外仅操作局部变量 proc 与 detachedLoggers：有界 Wait 回收僵尸并关闭旧日志器。
 func (b *Bootstrap) cleanupFailedReadiness(name string, sm *StateMachine, proc *Process, reason string) {
-	// R-4 修复：取消并清理已提前启动的 supervisor goroutine，与 service_operator.go 对齐
+	if proc == nil {
+		return
+	}
+
+	// Phase A：短锁解绑 + 状态转移 + 非阻塞强杀
+	unlock := b.cfg.LifecycleLocks.Lock(name)
+	if b.result != nil && b.result.ProcessMgr != nil {
+		if !b.result.ProcessMgr.UnregisterIfMatch(name, proc) {
+			unlock()
+			return
+		}
+	}
 	if b.cfg.Runtime != nil {
 		b.cfg.Runtime.CancelAndDelete(name)
 	}
+	var bsCancel context.CancelFunc
 	if b.result != nil && b.result.CancelFuncs != nil {
 		b.cancelFuncsMu.Lock()
 		if cancel, exists := b.result.CancelFuncs[name]; exists {
-			cancel()
+			bsCancel = cancel
 			delete(b.result.CancelFuncs, name)
 		}
 		b.cancelFuncsMu.Unlock()
 	}
+	if bsCancel != nil {
+		bsCancel()
+	}
+	closeDetached := b.detachServiceLoggers(name)
 	if sm != nil {
 		sm.Transition(EventReadinessTimeout)
 	}
-	if proc != nil {
-		if err := proc.KillProcessGroup(); err != nil {
-			slog.Warn("KillProcessGroup failed", "reason", reason, "service", name, "error", err)
-		}
-		waitDone := make(chan struct{})
-		go func() {
-			proc.Wait()
-			close(waitDone)
-		}()
-		select {
-		case <-waitDone:
-		case <-time.After(3 * time.Second):
-		}
-		UnregisterManagedPID(proc.PID())
+	if err := proc.KillProcessGroup(); err != nil && !errors.Is(err, syscall.ESRCH) {
+		slog.Warn("KillProcessGroup failed", "reason", reason, "service", name, "error", err)
 	}
-	if b.result != nil && b.result.ProcessMgr != nil {
-		b.result.ProcessMgr.Unregister(name)
-	}
-	if b.cfg.Runtime != nil {
-		b.cfg.Runtime.CloseLogger(name)
-	}
-	b.loggersMu.Lock()
-	var staleLogger *logging.ServiceLogger
-	if b.result != nil && b.result.Loggers != nil {
-		staleLogger = b.result.Loggers[name]
-		delete(b.result.Loggers, name)
-	}
-	b.loggersMu.Unlock()
-	if staleLogger != nil {
-		if cerr := staleLogger.Close(); cerr != nil {
-			slog.Warn("close service logger failed", "reason", reason, "service", name, "error", cerr)
-		}
-	}
+	unlock()
+
+	// Phase B：锁外有界回收进程并关闭摘除的旧日志器
+	reapDetachedProcess(proc, 3*time.Second)
+	UnregisterManagedPID(proc.PID())
+	closeDetached()
 }
 
 // UpdateServiceLoggers 热重载时原地更新由 Bootstrap 启动的运行中服务日志开关与轮转参数（NEW-02）。
@@ -1221,14 +1299,21 @@ func (b *Bootstrap) UpdateServiceLoggers(discovery *watch.DiscoveryResult) {
 func (b *Bootstrap) rebuildLogger(name string, newProc *Process, maxSizeMB, maxFiles int) {
 	logBaseDir := filepath.Join(b.cfg.LogDir, "services")
 	b.loggersMu.Lock()
-	logEnabled := true
-	if enabled, ok := b.serviceLogEnabled[name]; ok {
-		logEnabled = enabled
+	logEnabled, hasCached := b.serviceLogEnabled[name]
+	if !hasCached {
+		logEnabled = true
 	}
 	oldLogger := b.result.Loggers[name]
 	delete(b.result.Loggers, name)
 	b.loggersMu.Unlock()
 
+	if !hasCached {
+		if _, discSnap, _ := b.currentSnapshot(); discSnap != nil {
+			if svcEntry, ok := discSnap.Services[name]; ok && svcEntry != nil && svcEntry.Config != nil && svcEntry.Config.Logging != nil && svcEntry.Config.Logging.Enabled != nil {
+				logEnabled = *svcEntry.Config.Logging.Enabled
+			}
+		}
+	}
 	if b.cfg.Runtime != nil {
 		if rtLogger := b.cfg.Runtime.GetLogger(name); rtLogger != nil {
 			logEnabled = rtLogger.IsEnabled()

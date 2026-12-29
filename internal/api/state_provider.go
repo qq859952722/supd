@@ -59,10 +59,7 @@ func (p *CoreStateProvider) SetDiscovery(d *watch.DiscoveryResult) {
 					svcName := name
 					pm := p.ProcessMgr
 					sm.SetPIDProvider(func() int {
-						if proc, exists := pm.Get(svcName); exists && proc != nil {
-							return proc.PID()
-						}
-						return 0
+						return pm.ActivePID(svcName)
 					})
 				}
 				p.StateMachines[name] = sm

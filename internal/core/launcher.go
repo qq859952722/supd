@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -105,6 +106,7 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 
 	var sysEntry *watch.SystemEntry
 	var sysCfg *config.SystemConfig
+	var resolvedRootFS string
 	var mountLayers [][]config.MountSpec
 
 	if svcConfig.System != "" {
@@ -117,18 +119,11 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 			cfgPath := filepath.Join(sysDir, "system.yaml")
 			rootfsPath := filepath.Join(sysDir, "rootfs")
 			if loaded, err := config.LoadSystem(cfgPath, svcConfig.System); err == nil {
-				if info, serr := os.Stat(rootfsPath); serr == nil && info.IsDir() {
-					// H-06-02: 回退加载虚拟系统时同样校验 rootfs 软链逃逸，与 discovery 路径对齐
-					if symErr := config.ValidateRootFSSymlink(rootfsPath); symErr != nil {
-						return nil, nil, supderr.NewServiceError(supderr.ErrServiceConfigInvalid,
-							fmt.Sprintf("service %s virtual system %q rootfs invalid: %v", name, svcConfig.System, symErr))
-					}
-					sysEntry = &watch.SystemEntry{
-						Name:       svcConfig.System,
-						ConfigPath: cfgPath,
-						RootFSPath: rootfsPath,
-						Config:     loaded,
-					}
+				sysEntry = &watch.SystemEntry{
+					Name:       svcConfig.System,
+					ConfigPath: cfgPath,
+					RootFSPath: rootfsPath,
+					Config:     loaded,
 				}
 			}
 		}
@@ -138,12 +133,23 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 		}
 		if sysEntry.ParseError != "" || sysEntry.Config == nil {
 			return nil, nil, supderr.NewServiceError(supderr.ErrServiceConfigInvalid,
-				fmt.Sprintf("service %s references invalid virtual system %q: %s", name, svcConfig.System, sysEntry.ParseError))
+				fmt.Sprintf("service %s references invalid virtual system %q: %s", name, svcConfig.System, config.SanitizeBaseDir(opts.BaseDir, sysEntry.ParseError)))
+		}
+		// H-06-01: 统一终检 rootfs 真实路径合法性（覆盖 opts.Systems 缓存快照与回退加载双路径，消除 TOCTOU）
+		var rerr error
+		resolvedRootFS, rerr = config.ValidateRootFSPath(sysEntry.RootFSPath)
+		if rerr != nil {
+			if !errors.Is(rerr, config.ErrInvalidRootFS) && errors.Is(rerr, os.ErrNotExist) {
+				return nil, nil, supderr.NewServiceError(supderr.ErrSystemNotFound,
+					fmt.Sprintf("service %s references virtual system %q whose rootfs does not exist", name, svcConfig.System))
+			}
+			return nil, nil, supderr.NewServiceError(supderr.ErrServiceConfigInvalid,
+				fmt.Sprintf("service %s virtual system %q rootfs invalid: %s", name, svcConfig.System, config.SanitizeBaseDir(opts.BaseDir, rerr.Error())))
 		}
 		sysCfg = sysEntry.Config
 
 		// 检查 rootfs/opt/<svc> 是否已存在且非空，输出温和警告避免无意遮盖系统软件
-		optTarget := filepath.Join(sysEntry.RootFSPath, "opt", name)
+		optTarget := filepath.Join(resolvedRootFS, "opt", name)
 		if entries, err := os.ReadDir(optTarget); err == nil && len(entries) > 0 {
 			slog.Warn("virtual system already has non-empty /opt/<service> directory; default service mount will shadow it",
 				"service", name, "system", svcConfig.System, "path", optTarget)
@@ -183,8 +189,8 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 			if parsed, perr := config.ParseMountSpec(raw); perr == nil && !filepath.IsAbs(parsed.Source) && !svcMounts[i].ReadOnly {
 				if _, serr := os.Stat(svcMounts[i].Source); os.IsNotExist(serr) {
 					skipMkdir := false
-					if sysEntry != nil && sysEntry.RootFSPath != "" {
-						targetInRoot := filepath.Join(sysEntry.RootFSPath, strings.TrimPrefix(parsed.Target, "/"))
+					if resolvedRootFS != "" {
+						targetInRoot := filepath.Join(resolvedRootFS, strings.TrimPrefix(parsed.Target, "/"))
 						if tInfo, tErr := os.Stat(targetInRoot); tErr == nil && !tInfo.IsDir() {
 							skipMkdir = true
 						}
@@ -227,7 +233,7 @@ func BuildServiceIsolationSpec(opts ServiceLaunchOptions) (*nsenter.IsolationSpe
 		Env:                env,
 	}
 	if sysEntry != nil {
-		spec.RootFS = sysEntry.RootFSPath
+		spec.RootFS = resolvedRootFS
 		spec.ReadOnlyRoot = sysCfg.ReadOnly
 		spec.InheritHostNetFiles = sysCfg.EffectiveInheritHostNetFiles()
 		spec.TmpfsSizeMB = sysCfg.EffectiveTmpfsSizeMB()

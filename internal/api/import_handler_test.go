@@ -537,3 +537,57 @@ func TestImportExtensionConfirm_ErrorCases(t *testing.T) {
 		})
 	}
 }
+
+// TestImportExtensionPreview_MetaYmlSupported_A0601 验证 A-06-01 兄弟入口：
+// 仅含 meta.yml（无 meta.yaml）的扩展归档在导入预览阶段必须正常解析返回 200；
+// 若同深度同时存在 meta.yaml 与 meta.yml，则优先选择 meta.yaml（确定性无 map 抖动）。
+func TestImportExtensionPreview_MetaYmlSupported_A0601(t *testing.T) {
+	s, _, _ := createImportTestServer(t)
+
+	metaYmlContent := `name: yml-ext
+version: "2.3.4"
+entry: run.sh
+runtime: shell
+timeout_seconds: 60
+concurrency: replace
+`
+	archiveBytes := buildTarGz(t, map[string]string{
+		"yml-ext/meta.yml": metaYmlContent,
+		"yml-ext/run.sh":   "#!/bin/sh\necho ok\n",
+	})
+	req := newMultipartRequest(t, "/api/extensions/import", archiveBytes, nil)
+	w := httptest.NewRecorder()
+	s.router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview meta.yml archive: expected 200, got %d (body=%s)", w.Code, w.Body.String())
+	}
+	var resp ExtensionImportPreviewResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode preview response: %v", err)
+	}
+	if resp.Name != "yml-ext" || resp.ArchiveVer != "2.3.4" {
+		t.Fatalf("preview resp = %+v, want Name=yml-ext ArchiveVer=2.3.4", resp)
+	}
+
+	// 同深度同时存在 meta.yaml 与 meta.yml 时，必须稳定优先选择 meta.yaml
+	bothArchive := buildTarGz(t, map[string]string{
+		"meta.yaml": validMetaYAML,
+		"meta.yml":  metaYmlContent,
+		"run.sh":    "#!/bin/sh\necho ok\n",
+	})
+	for i := 0; i < 5; i++ {
+		reqBoth := newMultipartRequest(t, "/api/extensions/import", bothArchive, nil)
+		wBoth := httptest.NewRecorder()
+		s.router.ServeHTTP(wBoth, reqBoth)
+		if wBoth.Code != http.StatusOK {
+			t.Fatalf("preview both archive: expected 200, got %d (body=%s)", wBoth.Code, wBoth.Body.String())
+		}
+		var got ExtensionImportPreviewResponse
+		if err := json.Unmarshal(wBoth.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode both preview response: %v", err)
+		}
+		if got.Name != "test-ext" || got.ArchiveVer != "1.0.0" {
+			t.Fatalf("iter %d: expected meta.yaml priority (test-ext/1.0.0), got %+v", i, got)
+		}
+	}
+}

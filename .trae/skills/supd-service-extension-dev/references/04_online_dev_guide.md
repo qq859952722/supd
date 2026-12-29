@@ -294,7 +294,7 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 > - `POST /api/services` 在依赖缺失或 `runtime` 不可解析时返回 `201 Created` 并附可选 `warnings: string[]`（不再静默忽略或返回 200）。
 > - `PUT /api/services/{name}` 按顶层字段存在性执行 YAML AST 合并（省略字段保留原值与注释，传入嵌套块整块替换，并执行省略守卫的互斥字段清理）；如需全文覆盖原始 YAML 请使用 `PUT /api/files?path=services/<name>/service.yaml`。
 > - `DELETE /api/services/{name}` 持服务生命周期锁检查无运行中/排队扩展（忽略历史终态记录）后删除目录并保留 `data/`。
-> - 虚拟系统 `rootfs` 软链禁止解析到 `/`、`/etc`（精确匹配）或 `/proc`、`/sys`、`/dev` 及其子树（导入在 `os.Rename` 前校验，克隆同样校验）。
+> - 虚拟系统 `rootfs` 禁止直接传入或经叶/父目录软链解析到 `/`、`/etc`（精确匹配，保留 `/etc/supd` 默认工作目录）或 `/proc`、`/sys`、`/dev` 及其子树，断链/循环软链及非目录均 Fail-Closed 拦截（覆盖配置发现/校验、服务启动、隔离扩展执行、API 导入/克隆、`supd sys shell/clone/import` 及 `nsenter` 终审落点）。
 > - 服务列表与详情响应均包含 `pending_changes` 字段，供 WebUI 展示“待重启生效”提示。
 > - `GET /api/settings` 与 `POST /api/reload` 响应包含只读 `pending_restart_fields: string[]`（需重启生效的 supd 自身配置项）。
 > - `GET /api/extensions/runs/{run_id}/logs` 响应包含只读 `truncated: bool`（标识 10MB 日志截断）。

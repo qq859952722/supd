@@ -15,12 +15,14 @@ import { OperationsTagInput } from '@/components/extension/OperationsTagInput'
 import { SkeletonCard, SkeletonTable } from '@/components/ui/Skeleton'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
+import { ConcurrencySelect, validateConcurrency } from '@/components/common/ConcurrencySelect'
 import { toast } from '@/components/ui/Toast'
 import { useTaskToast } from '@/components/ui/TaskToast'
 import { EnvParamsDrawer } from '@/components/EnvParamsDrawer'
 import { MonacoEditor } from '@/components/editor/MonacoEditor'
 import { t } from '@/lib/i18n'
 import { getErrorMessage, isNotFoundError } from '@/lib/error-utils'
+import { getExtensionEnvPath, getExtensionScopeKey } from '@/lib/extension-scope'
 import { describeSaveFailure } from '@/lib/file-validation'
 import { validateIdentity, parseGroups, parseOptionalID } from '@/lib/identity-validation'
 import { getTaskStatusMeta } from '@/lib/task-status'
@@ -92,7 +94,7 @@ interface ExtensionAction {
   enabled?: boolean
 }
 
-function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; name: string; service?: string }) {
+export function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; name: string; service?: string }) {
   const queryClient = useQueryClient()
   const { runExtension } = useTaskToast()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
@@ -102,6 +104,8 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
   const [showDryRunDialog, setShowDryRunDialog] = useState(false)
   const [dryRunTimeout, setDryRunTimeout] = useState('')
   const isExtEnabled = String(ext.enabled) === 'true'
+  const hasConfigErrors = Array.isArray(ext.config_errors) && ext.config_errors.length > 0
+  const canToggleEnabled = !!ext.config && !hasConfigErrors
 
   // 检查是否有 env.yaml（env_path 非空即认为有环境变量）
   const hasEnv = !!ext.env_path
@@ -304,7 +308,8 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
               variant="default"
               size="sm"
               onClick={() => toggleMutation.mutate()}
-              disabled={toggleMutation.isPending}
+              disabled={toggleMutation.isPending || !canToggleEnabled}
+              title={canToggleEnabled ? undefined : '配置存在错误，请先修复 meta.yaml'}
             >
               {String(ext.enabled) === 'true' ? <ToggleRight className="h-4 w-4" /> : <ToggleLeft className="h-4 w-4" />}
               {String(ext.enabled) === 'true' ? t.extension.disable : t.extension.enable}
@@ -398,6 +403,7 @@ function OverviewTab({ ext, name, service }: { ext: Record<string, unknown>; nam
           open={showEnvDrawer}
           onOpenChange={setShowEnvDrawer}
           extensionName={name}
+          serviceName={service}
           envPath={ext.env_path ? String(ext.env_path) : undefined}
           action={drawerAction}
         />
@@ -659,6 +665,8 @@ export function ConfigTab({
     run_as_groups: form.run_as_groups,
   }), [form.identityMode, form.run_as, form.run_as_uid, form.run_as_gid, form.run_as_groups])
 
+  const concurrencyError = useMemo(() => validateConcurrency(form.concurrency), [form.concurrency])
+
   // 运行时下拉选项（动态获取 + 兜底内置 + 当前值兜底）
   const runtimeOptions = useMemo(() => {
     const opts = [{ value: '', label: '无（直接执行）' }]
@@ -697,6 +705,10 @@ export function ConfigTab({
         const firstErr = Object.values(identityErrors)[0]
         if (firstErr) {
           toast.error(`请先修正身份参数再切换到 YAML 模式：${firstErr}`)
+          return
+        }
+        if (concurrencyError) {
+          toast.error(`请先修正并发策略再切换到 YAML 模式：${concurrencyError}`)
           return
         }
         setYamlContent(serializeExtConfig(visualDraft, yamlContent))
@@ -811,6 +823,10 @@ export function ConfigTab({
                 toast.error(`身份参数无效：${firstErr}`)
                 return
               }
+              if (concurrencyError) {
+                toast.error(`并发策略无效：${concurrencyError}`)
+                return
+              }
               let serialized: string
               try {
                 serialized = serializeExtConfig(form, yamlContent)
@@ -914,16 +930,12 @@ export function ConfigTab({
                 </div>
                 <div>
                   <label className="text-xs text-[var(--color-text-tertiary)]">并发策略</label>
-                  <Select
-                    className="mt-1 w-full"
+                  <ConcurrencySelect
+                    className="mt-1"
+                    compact
                     value={form.concurrency}
-                    onChange={(e) => updateForm({ concurrency: e.target.value })}
-                    options={[
-                      { value: 'replace', label: 'replace — 替换(新任务终止旧任务)' },
-                      { value: 'serialize', label: 'serialize — 串行排队' },
-                      { value: 'parallel', label: 'parallel — 并行执行' },
-                      { value: 'debounce:Ns', label: 'debounce:Ns — 防抖' },
-                    ]}
+                    onChange={(v) => updateForm({ concurrency: v })}
+                    error={concurrencyError}
                   />
                 </div>
               </div>
@@ -1192,13 +1204,14 @@ export function EnvTab({ name, envPath, service }: { name: string; envPath?: str
   // 不再用 serialize→parse 往返，避免空 key 新增行被丢弃
   const [yamlContent, setYamlContent] = useState('')
   const [editEntries, setEditEntries] = useState<EnvEntry[]>([])
-  const [initialized, setInitialized] = useState(false)
+  const [initializedPath, setInitializedPath] = useState<string | null>(null)
   const [editMode, setEditMode] = useState<'visual' | 'yaml'>('visual')
   const [showSecrets, setShowSecrets] = useState(false)
   const [inheritedCollapsed, setInheritedCollapsed] = useState(true)
 
-  // 如果没有 env_path，尝试构造路径 extensions/{name}/env.yaml
-  const effectivePath = envPath || `extensions/${name}/env.yaml`
+  // F-01-01：统一经 extension-scope 计算 env.yaml 路径（保留后端自定义目录 envPath，缺失时按作用域回退）
+  const effectivePath = getExtensionEnvPath(name, service, envPath)
+  const initialized = initializedPath === effectivePath
 
   // env.yaml 可能不存在：仅 404/FILE_NOT_FOUND 视为空文件，其余错误上抛 isError 并禁用保存，防止覆盖真实配置
   const { data: fileContent, isLoading, isError, refetch } = useQuery({
@@ -1246,12 +1259,12 @@ export function EnvTab({ name, envPath, service }: { name: string; envPath?: str
     retry: false,
   })
 
-  // 加载时同步两个状态：yamlContent（YAML 模式）+ editEntries（可视化模式）
+  // 加载或切换作用域/effectivePath 时重新同步两个状态，避免跨作用域同名扩展残留旧内容串写
   if (!initialized && fileContent) {
     const content = fileContent.content || 'env: {}\n'
     setYamlContent(content)
     setEditEntries(parseEnvYaml(content))
-    setInitialized(true)
+    setInitializedPath(effectivePath)
   }
 
   const saveMutation = useMutation({
@@ -1259,6 +1272,12 @@ export function EnvTab({ name, envPath, service }: { name: string; envPath?: str
     onSuccess: () => {
       toast.success('环境变量已保存')
       queryClient.invalidateQueries({ queryKey: ['extension-env', name, effectivePath] })
+      queryClient.invalidateQueries({ queryKey: ['extension', name, service ?? ''] })
+      queryClient.invalidateQueries({ queryKey: ['extensions'] })
+      queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
+      if (service) {
+        queryClient.invalidateQueries({ queryKey: ['service-extensions', service] })
+      }
     },
     onError: (err: unknown) => { toast.error(describeSaveFailure(err, '保存环境变量失败')) },
   })
@@ -1392,7 +1411,7 @@ export function EnvTab({ name, envPath, service }: { name: string; envPath?: str
           variant="primary"
           size="sm"
           onClick={handleSave}
-          disabled={saveMutation.isPending}
+          disabled={saveMutation.isPending || !initialized}
         >
           {saveMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Save className="h-4 w-4 mr-1" />}
           {t.files.save}
@@ -1894,6 +1913,8 @@ function ExtensionDetailPageContent({ name, serviceParam }: { name: string; serv
     )
   }
 
+  const resolvedService = ext.service ? String(ext.service) : (serviceParam || undefined)
+
   return (
     <div className="space-y-4">
       {/* 面包屑 + 标题 */}
@@ -1934,13 +1955,13 @@ function ExtensionDetailPageContent({ name, serviceParam }: { name: string; serv
         </TabsList>
 
         <TabsContent value="overview">
-          {ext && <OverviewTab ext={ext} name={name} service={ext.service ? String(ext.service) : (serviceParam || undefined)} />}
+          {ext && <OverviewTab ext={ext} name={name} service={resolvedService} />}
         </TabsContent>
 
         <TabsContent value="config">
           <ConfigTab
             name={name!}
-            service={ext?.service ? String(ext.service) : (serviceParam || undefined)}
+            service={resolvedService}
             configPath={ext?.config_path ? String(ext.config_path) : undefined}
             draftYaml={configDraft}
             onDraftChange={setConfigDraft}
@@ -1952,7 +1973,12 @@ function ExtensionDetailPageContent({ name, serviceParam }: { name: string; serv
         </TabsContent>
 
         <TabsContent value="env">
-          <EnvTab name={name!} envPath={ext?.env_path ? String(ext.env_path) : undefined} service={ext?.service ? String(ext.service) : undefined} />
+          <EnvTab
+            key={getExtensionScopeKey(name!, resolvedService)}
+            name={name!}
+            envPath={ext?.env_path ? String(ext.env_path) : undefined}
+            service={resolvedService}
+          />
         </TabsContent>
 
         <TabsContent value="history">

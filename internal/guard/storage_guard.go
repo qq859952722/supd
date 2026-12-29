@@ -268,7 +268,7 @@ func (sg *StorageGuard) reevaluatePoliciesOnWake(ctx context.Context) {
 				continue
 			}
 			sg.entries[name] = entry
-			isRunning := sm.PID > 0 || sm.State == "starting" || sm.State == "up" || sm.State == "ready"
+			isRunning := isServiceMetaActive(sm) || sm.State == "starting" || sm.State == "up" || sm.State == "ready"
 			if projected.OnDiskExceeded == "stop" && isRunning {
 				toScan = append(toScan, sm)
 				continue
@@ -352,7 +352,7 @@ func (sg *StorageGuard) tickCheck(ctx context.Context) {
 	curWrites := make(map[string]uint64, len(services))
 	for name, sm := range services {
 		var curWrite uint64
-		if sm.PID > 0 {
+		if isServiceMetaActive(sm) {
 			for _, pid := range CollectServiceTreePIDs(snap, sm.PID, sm.PGID) {
 				curWrite += readProcWriteBytes(pid)
 			}
@@ -767,7 +767,7 @@ func (sg *StorageGuard) scanAndEvaluateServiceCtx(ctx context.Context, sm Servic
 		delete(sg.quotaAlerted, sm.Name)
 	}
 	// A15-01 修复：将停服执行与告警去重解耦——只要超限且配置 stop 且服务处于运行态即触发停服（per-service stopping 防重入）
-	isRunning := sm.PID > 0 || sm.State == "starting" || sm.State == "up" || sm.State == "ready"
+	isRunning := isServiceMetaActive(sm) || sm.State == "starting" || sm.State == "up" || sm.State == "ready"
 	shouldStop := exceeded && action == "stop" && sg.hooks.OnStopService != nil && isRunning && !sg.stopping[sm.Name]
 	if shouldStop {
 		sg.stopping[sm.Name] = true

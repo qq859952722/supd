@@ -88,6 +88,35 @@ func summarizeProcessesWithSystemMemory(processes []ProcessInfo) *ResourceRespon
 	return summarizeProcesses(processes, totalMemory)
 }
 
+// fillServiceDiskStats 在宿主机 Mount Namespace 统计服务所在分区的磁盘容量与已用空间（G-06-01）。
+// 使用 core.ResolveHostWorkdir 与进程执行视图显式隔离，并在自定义宿主机 workdir 尚未创建时安全回退 serviceRoot。
+func fillServiceDiskStats(resp *ResourceResponse, info ServiceStateInfo) {
+	if resp == nil || info.ConfigPath == "" {
+		return
+	}
+	serviceRoot := filepath.Dir(info.ConfigPath)
+	statPath := core.ResolveHostWorkdir(info.Config, &watch.ServiceEntry{ConfigPath: info.ConfigPath})
+	if statPath == "" {
+		statPath = serviceRoot
+	}
+	var stat syscall.Statfs_t
+	err := syscall.Statfs(statPath, &stat)
+	if (err != nil || stat.Bsize <= 0 || stat.Blocks == 0) && statPath != serviceRoot {
+		err = syscall.Statfs(serviceRoot, &stat)
+	}
+	if err != nil || stat.Bsize <= 0 || stat.Blocks == 0 {
+		return
+	}
+	totalBytes := stat.Blocks * uint64(stat.Bsize)
+	freeBytes := stat.Bavail * uint64(stat.Bsize)
+	var usedBytes uint64
+	if totalBytes > freeBytes {
+		usedBytes = totalBytes - freeBytes
+	}
+	resp.DiskTotalMB = float64(totalBytes) / 1024 / 1024
+	resp.DiskUsedMB = float64(usedBytes) / 1024 / 1024
+}
+
 // handleServiceResources GET /api/services/{name}/resources
 // REQ-I-006: 按需采集服务资源使用情况
 func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) {
@@ -125,21 +154,7 @@ func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) 
 				resp.DirLastScannedAt = se.LastScannedAt
 			}
 		}
-		var workdir string
-		if info.Config != nil && info.ConfigPath != "" {
-			workdir = core.ResolveWorkdir(info.Config, &watch.ServiceEntry{ConfigPath: info.ConfigPath})
-		} else if info.ConfigPath != "" {
-			workdir = filepath.Dir(info.ConfigPath)
-		}
-		if workdir != "" {
-			var stat syscall.Statfs_t
-			if err := syscall.Statfs(workdir, &stat); err == nil && stat.Bsize > 0 {
-				totalBytes := stat.Blocks * uint64(stat.Bsize)
-				freeBytes := stat.Bavail * uint64(stat.Bsize)
-				resp.DiskTotalMB = float64(totalBytes) / 1024 / 1024
-				resp.DiskUsedMB = float64(totalBytes-freeBytes) / 1024 / 1024
-			}
-		}
+		fillServiceDiskStats(&resp, info)
 		respondJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -212,25 +227,8 @@ func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// 计算服务所在文件夹的磁盘分区占用
-	// 通过 ResolveWorkdir 统一解析 workdir（支持相对路径，基于服务根目录解析）
-	// 与启动路径（bootstrap/supervisor/service_operator）保持一致，避免相对 workdir 在此降级路径下未解析导致 Statfs 失败
-	var workdir string
-	if info.Config != nil && info.ConfigPath != "" {
-		workdir = core.ResolveWorkdir(info.Config, &watch.ServiceEntry{ConfigPath: info.ConfigPath})
-	} else if info.ConfigPath != "" {
-		// info.Config 为 nil 的兜底（理论上不应出现，但保持防御）
-		workdir = filepath.Dir(info.ConfigPath)
-	}
-	if workdir != "" {
-		var stat syscall.Statfs_t
-		if err := syscall.Statfs(workdir, &stat); err == nil {
-			totalBytes := stat.Blocks * uint64(stat.Bsize)
-			freeBytes := stat.Bavail * uint64(stat.Bsize)
-			resources.DiskTotalMB = float64(totalBytes) / 1024 / 1024
-			resources.DiskUsedMB = float64(totalBytes-freeBytes) / 1024 / 1024
-		}
-	}
+	// 计算服务所在宿主机文件夹的磁盘分区占用（双视图显式隔离，避免虚拟系统容器路径传入宿主机 Statfs）
+	fillServiceDiskStats(resources, info)
 
 	respondJSON(w, http.StatusOK, resources)
 }

@@ -25,6 +25,21 @@ interface ApiEventsResponse {
 
 let eventCounter = 0
 
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 function apiEventToEventItem(e: ApiEventData): EventItem {
   return {
     id: `evt-${++eventCounter}-${e.time}`,
@@ -39,37 +54,37 @@ export default function EventsPage() {
   const [selectedTypes, setSelectedTypes] = useState<Set<string>>(new Set())
   const [isStreaming, setIsStreaming] = useState(true)
   const [hasReceivedFirstBatch, setHasReceivedFirstBatch] = useState(false)
+  const hasReceivedFirstBatchRef = useRef(false)
+  const [retryTick, setRetryTick] = useState(0)
   const [since, setSince] = useState('')
   const [connectionError, setConnectionError] = useState(false)
   // F-02-001: 503 SERVICE_BUSY 友好提示状态
   const [serviceBusy, setServiceBusy] = useState(false)
-  const abortRef = useRef<AbortController | null>(null)
 
   const sinceRef = useRef<string | undefined>(since)
   sinceRef.current = since
 
-  // E-EXP-002 / G-03-002 / E-EX-04 修复：首次以 wait=0 立即拉取历史缓冲避免 30s 空等，
-  // 随后进入 30s 持续长轮询循环；切换筛选条件或卸载时立即 abort 旧连接。
+  // E-EXP-002 / G-03-002 / E-EX-01 修复：
+  // 1) 未收到首批成功响应前始终使用 wait=0（含首包失败后的自动/手动重试），收到首批后再切入 30s 长轮询；
+  // 2) 由 effect 级 AbortController + sleepAbortable + retryTick 统一管理连接与退避休眠，
+  //    休眠期或请求挂起期点击「立即重试」均干净中止旧循环并立即启动新循环，杜绝假死。
   useEffect(() => {
     if (!isStreaming) return
+    const controller = new AbortController()
     let cancelled = false
-    let isFirst = true
 
     const loop = async () => {
-      while (!cancelled) {
+      while (!cancelled && !controller.signal.aborted) {
         if (document.visibilityState === 'hidden') {
-          await new Promise((resolve) => setTimeout(resolve, 1_000))
+          await sleepAbortable(1_000, controller.signal)
           continue
         }
-        const controller = new AbortController()
-        abortRef.current = controller
         try {
           // G-03-1 修复：后端 /api/events 不解析 types 参数，移除死参数并将 limit 提至 200（与 EventRingBuffer 容量对齐），避免客户端过滤被稀释
           const params: Record<string, string | number | boolean | undefined> = {
-            wait: isFirst ? 0 : 30,
+            wait: hasReceivedFirstBatchRef.current ? 30 : 0,
             limit: 200,
           }
-          isFirst = false
           if (sinceRef.current) {
             params.since = sinceRef.current
           }
@@ -79,8 +94,9 @@ export default function EventsPage() {
             params,
             controller.signal,
           )
-          if (cancelled) break
+          if (cancelled || controller.signal.aborted) break
 
+          hasReceivedFirstBatchRef.current = true
           setHasReceivedFirstBatch(true)
           setConnectionError(false)
           setServiceBusy(false)
@@ -107,29 +123,26 @@ export default function EventsPage() {
           const isServiceBusy = err instanceof ApiException && (err.code === 'SERVICE_BUSY' || err.status === 503)
           if (isServiceBusy) {
             setServiceBusy(true)
+            setConnectionError(false)
           } else {
             setConnectionError(true)
+            setServiceBusy(false)
           }
-          await new Promise((resolve) => setTimeout(resolve, 5_000))
+          await sleepAbortable(5_000, controller.signal)
         }
       }
     }
 
-    loop()
+    void loop()
 
     return () => {
       cancelled = true
-      abortRef.current?.abort()
+      controller.abort()
     }
-  }, [isStreaming])
+  }, [isStreaming, retryTick])
 
   function toggleStreaming() {
-    if (isStreaming) {
-      abortRef.current?.abort()
-      setIsStreaming(false)
-    } else {
-      setIsStreaming(true)
-    }
+    setIsStreaming((prev) => !prev)
   }
 
   const [keyword, setKeyword] = useState('')
@@ -244,7 +257,8 @@ export default function EventsPage() {
               onClick={() => {
                 setConnectionError(false)
                 setServiceBusy(false)
-                abortRef.current?.abort()
+                setIsStreaming(true)
+                setRetryTick((n) => n + 1)
               }}
             >
               <RefreshCw className="h-3.5 w-3.5 mr-1" />

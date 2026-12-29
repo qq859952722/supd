@@ -26,3 +26,43 @@ func CompleteReadiness(
 	}
 	return true
 }
+
+// CompleteReadinessGuarded 在短持生命周期锁与归属校验保护下原子完成 EventReadinessPassed 转移
+// 与 engine.RecordStart()，随后立即释放短锁，再在锁外触发 onDependable 与 onPostReady
+// （严禁持 LifecycleLocks 执行下游拉起或外部扩展脚本）。
+func CompleteReadinessGuarded(
+	lock func() func(),
+	verifyOwner func() bool,
+	sm *StateMachine,
+	engine *RestartEngine,
+	onDependable func(),
+	onPostReady func(),
+) bool {
+	if sm == nil {
+		return false
+	}
+	unlock := func() {}
+	if lock != nil {
+		unlock = lock()
+	}
+	if verifyOwner != nil && !verifyOwner() {
+		unlock()
+		return false
+	}
+	if _, ok := sm.Transition(EventReadinessPassed); !ok {
+		unlock()
+		return false
+	}
+	if engine != nil {
+		engine.RecordStart()
+	}
+	unlock()
+
+	if onDependable != nil {
+		onDependable()
+	}
+	if onPostReady != nil {
+		onPostReady()
+	}
+	return true
+}

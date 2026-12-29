@@ -220,29 +220,38 @@ func (w *Watcher) forwardEvents() {
 	}
 }
 
-// handleNewDir 检查新建路径是否为目录，如果是则递归添加监控
+// handleNewDir 检查新建路径是否为目录，如果是则按其归属的监听根递归添加监控（A-08-01）。
 // REQ-F-026: 新建子目录时自动添加监控（仅白名单目录）
 func (w *Watcher) handleNewDir(path string) {
 	info, err := os.Stat(path)
-	if err != nil {
+	if err != nil || !info.IsDir() {
 		return
 	}
-	if !info.IsDir() {
+	matchedRoot, isExtRoot, ok := w.matchWatchRoot(path)
+	if !ok {
 		return
+	}
+	var shouldWatch, skipDir func(string) bool
+	if isExtRoot {
+		shouldWatch = func(p string) bool { return shouldWatchExtRootDir(matchedRoot, p) }
+		skipDir = func(p string) bool { return shouldSkipExtRootDir(matchedRoot, p) }
+	} else {
+		shouldWatch = func(p string) bool { return shouldWatchDir(matchedRoot, p) }
+		skipDir = func(p string) bool { return shouldSkipDir(matchedRoot, p) }
 	}
 	// 白名单过滤：只监控配置目录
-	if !w.shouldWatchDir(path) {
+	if !shouldWatch(path) {
 		return
 	}
-	// 递归添加该目录及其子目录（A-08-1 / A-08-2：支持 symlink 目录递归监听 + visited 防环 + shouldSkipDir 剪枝）
+	// 递归添加该目录及其子目录（支持 symlink 目录递归监听 + visited 防环 + 根边界校验 + skipDir 剪枝）
 	visited := make(map[string]struct{})
-	if err := w.walkDirRecursive(path, w.baseDir, path, w.shouldWatchDir, visited); err != nil {
+	if err := w.walkDirRecursive(path, matchedRoot, path, shouldWatch, skipDir, visited); err != nil {
 		slog.Warn("walk new dir failed", "path", path, "err", err)
 	}
 }
 
-// walkDirRecursive 递归遍历目录及目录符号链接，执行 visited realpath 防环、baseDir 边界校验与 shouldSkipDir 剪枝。
-func (w *Watcher) walkDirRecursive(logicalDir, root, startDir string, shouldWatch func(string) bool, visited map[string]struct{}) error {
+// walkDirRecursive 递归遍历目录及目录符号链接，执行 visited realpath 防环、root 边界校验与 skipDir 剪枝。
+func (w *Watcher) walkDirRecursive(logicalDir, root, startDir string, shouldWatch, skipDir func(string) bool, visited map[string]struct{}) error {
 	realDir := logicalDir
 	if resolved, err := filepath.EvalSymlinks(logicalDir); err == nil && resolved != "" {
 		realDir = resolved
@@ -262,7 +271,7 @@ func (w *Watcher) walkDirRecursive(logicalDir, root, startDir string, shouldWatc
 	}
 	visited[realDir] = struct{}{}
 
-	if logicalDir != startDir && shouldSkipDir(root, logicalDir) {
+	if logicalDir != startDir && skipDir != nil && skipDir(logicalDir) {
 		return nil
 	}
 	if shouldWatch(logicalDir) {
@@ -288,7 +297,7 @@ func (w *Watcher) walkDirRecursive(logicalDir, root, startDir string, shouldWatc
 	for _, entry := range entries {
 		childLogical := filepath.Join(logicalDir, entry.Name())
 		if entry.IsDir() {
-			if err := w.walkDirRecursive(childLogical, root, startDir, shouldWatch, visited); err != nil {
+			if err := w.walkDirRecursive(childLogical, root, startDir, shouldWatch, skipDir, visited); err != nil {
 				return err
 			}
 		} else if entry.Type()&os.ModeSymlink != 0 {
@@ -300,7 +309,7 @@ func (w *Watcher) walkDirRecursive(logicalDir, root, startDir string, shouldWatc
 			if stErr != nil || !info.IsDir() {
 				continue
 			}
-			if err := w.walkDirRecursive(childLogical, root, startDir, shouldWatch, visited); err != nil {
+			if err := w.walkDirRecursive(childLogical, root, startDir, shouldWatch, skipDir, visited); err != nil {
 				return err
 			}
 		}
@@ -344,36 +353,39 @@ func (w *Watcher) addWatch(path string) error {
 	return nil
 }
 
-// walkAndWatch 递归添加 baseDir 下白名单子目录到监控
+// walkAndWatch 递归添加 baseDir 与自定义 extension_dirs 下白名单子目录到监控
 // REQ-F-026: 监听 /etc/supd/ 下配置文件目录
 func (w *Watcher) walkAndWatch() error {
-	if err := w.walkRoot(w.baseDir, func(path string) bool { return shouldWatchDir(w.baseDir, path) }); err != nil {
+	if err := w.walkRoot(
+		w.baseDir,
+		func(path string) bool { return shouldWatchDir(w.baseDir, path) },
+		func(path string) bool { return shouldSkipDir(w.baseDir, path) },
+	); err != nil {
 		return err
 	}
 	for _, root := range w.extensionRoots {
-		if root == filepath.Join(w.baseDir, "extensions") {
+		if w.isDefaultExtRoot(root) {
 			continue
 		}
 		if _, err := os.Stat(root); os.IsNotExist(err) {
 			continue
 		}
-		if err := w.walkRoot(root, func(path string) bool {
-			rel, relErr := filepath.Rel(root, path)
-			if relErr != nil || rel == "." {
-				return relErr == nil
-			}
-			return len(strings.Split(rel, string(filepath.Separator))) == 1
-		}); err != nil {
+		extRoot := root
+		if err := w.walkRoot(
+			extRoot,
+			func(path string) bool { return shouldWatchExtRootDir(extRoot, path) },
+			func(path string) bool { return shouldSkipExtRootDir(extRoot, path) },
+		); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (w *Watcher) walkRoot(root string, shouldWatch func(string) bool) error {
+func (w *Watcher) walkRoot(root string, shouldWatch, skipDir func(string) bool) error {
 	// A-08-1 修复：统一走带 realpath visited 防环、边界校验与 symlink 子目录递归的 walkDirRecursive
 	visited := make(map[string]struct{})
-	if err := w.walkDirRecursive(root, root, root, shouldWatch, visited); err != nil {
+	if err := w.walkDirRecursive(root, root, root, shouldWatch, skipDir, visited); err != nil {
 		return fmt.Errorf("initialize watcher for %s: %w", root, err)
 	}
 	return nil
@@ -412,36 +424,133 @@ func shouldSkipDir(baseDir, path string) bool {
 	return false
 }
 
-func (w *Watcher) shouldWatchDir(path string) bool {
-	if shouldWatchDir(w.baseDir, path) {
-		return true
+func pathCandidates(root string) []string {
+	clean := filepath.Clean(root)
+	out := []string{clean}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		resolvedClean := filepath.Clean(resolved)
+		if resolvedClean != clean {
+			out = append(out, resolvedClean)
+		}
 	}
-	// A-08-1 修复：workDir 为符号链接时，fsnotify 返回的路径可能是解析后的真实路径，
-	// 这里同步对 w.baseDir / extensionRoots 做 EvalSymlinks 归一匹配。
-	if resolvedBase, err := filepath.EvalSymlinks(w.baseDir); err == nil && resolvedBase != "" && resolvedBase != w.baseDir {
-		if shouldWatchDir(resolvedBase, path) {
+	return out
+}
+
+func isPathUnderRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// shouldWatchExtRootDir 判断自定义 extension_dirs 根或其一级非隐藏扩展子目录是否应被监控（A-08-01）。
+func shouldWatchExtRootDir(root, path string) bool {
+	cleanPath := filepath.Clean(path)
+	for _, cand := range pathCandidates(root) {
+		rel, err := filepath.Rel(cand, cleanPath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if rel == "." {
+			return true
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) == 1 && !strings.HasPrefix(parts[0], ".") {
 			return true
 		}
 	}
-	for _, root := range w.extensionRoots {
-		candidates := []string{root}
-		if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil && resolvedRoot != "" && resolvedRoot != root {
-			candidates = append(candidates, resolvedRoot)
+	return false
+}
+
+// shouldSkipExtRootDir 判断自定义 extension_dirs 下目录是否应跳过遍历（A-08-01）：
+// 仅跳过一级隐藏目录与深度 >= 2 的内部子目录，绝不误伤名为 data/logs/bin 的合法扩展。
+func shouldSkipExtRootDir(extRoot, path string) bool {
+	cleanPath := filepath.Clean(path)
+	for _, cand := range pathCandidates(extRoot) {
+		rel, err := filepath.Rel(cand, cleanPath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
 		}
-		for _, cand := range candidates {
-			rel, err := filepath.Rel(cand, path)
-			if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
-				if err == nil && rel == "." {
-					return true
-				}
-				continue
-			}
-			if len(strings.Split(rel, string(filepath.Separator))) == 1 {
-				return true
+		if rel == "." {
+			return false
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) == 1 {
+			return strings.HasPrefix(parts[0], ".")
+		}
+		return true
+	}
+	return true
+}
+
+// isDefaultExtRoot 判断给定扩展目录是否已被 walkRoot(w.baseDir) 实际覆盖。
+// 仅当默认目录 <baseDir>/extensions 的规范真实路径严格等于 filepath.Join(realBaseDir, "extensions")
+// （未被软链重定向至外部或 baseDir 内其他目录）且 root 亦指向该目录时返回 true；
+// 若 <baseDir>/extensions 是指向外部目录的符号链接，walkRoot(w.baseDir) 因越界跳过，此处必须返回 false
+// 以交由 extensionRoots 独立建立启动期与运行期监听。
+func (w *Watcher) isDefaultExtRoot(root string) bool {
+	realBase := filepath.Clean(w.baseDir)
+	if rb, err := filepath.EvalSymlinks(realBase); err == nil && rb != "" {
+		realBase = filepath.Clean(rb)
+	}
+	canonicalDefault := filepath.Join(realBase, "extensions")
+
+	defaultExt := filepath.Clean(filepath.Join(w.baseDir, "extensions"))
+	realDefault := defaultExt
+	if rd, err := filepath.EvalSymlinks(defaultExt); err == nil && rd != "" {
+		realDefault = filepath.Clean(rd)
+	}
+	if realDefault != canonicalDefault {
+		return false
+	}
+
+	cleanRoot := filepath.Clean(root)
+	if cleanRoot == defaultExt || cleanRoot == canonicalDefault {
+		return true
+	}
+	if rr, err := filepath.EvalSymlinks(cleanRoot); err == nil && filepath.Clean(rr) == canonicalDefault {
+		return true
+	}
+	return false
+}
+
+// matchWatchRoot 按全局最长路径前缀匹配 path 归属的监听根（先匹配 baseDir 再匹配自定义 extension_dirs，
+// 确保 extension_dirs 误配为 "." 或 baseDir 父目录时不遮蔽 baseDir/services 等目录，而真正的子目录扩展根长度严格更长仍优先命中），
+// 同时支持 root / baseDir 为符号链接时的真实路径归一（A-08-01）。
+func (w *Watcher) matchWatchRoot(path string) (matchedRoot string, isExtRoot bool, ok bool) {
+	cleanPath := filepath.Clean(path)
+	bestLen := -1
+	for _, cand := range pathCandidates(w.baseDir) {
+		if isPathUnderRoot(cand, cleanPath) && len(cand) > bestLen {
+			bestLen = len(cand)
+			matchedRoot = cand
+			isExtRoot = false
+			ok = true
+		}
+	}
+	for _, root := range w.extensionRoots {
+		if w.isDefaultExtRoot(root) {
+			continue
+		}
+		for _, cand := range pathCandidates(root) {
+			if isPathUnderRoot(cand, cleanPath) && len(cand) > bestLen {
+				bestLen = len(cand)
+				matchedRoot = cand
+				isExtRoot = true
+				ok = true
 			}
 		}
 	}
-	return false
+	return matchedRoot, isExtRoot, ok
+}
+
+func (w *Watcher) shouldWatchDir(path string) bool {
+	matchedRoot, isExtRoot, ok := w.matchWatchRoot(path)
+	if !ok {
+		return false
+	}
+	if isExtRoot {
+		return shouldWatchExtRootDir(matchedRoot, path)
+	}
+	return shouldWatchDir(matchedRoot, path)
 }
 
 // shouldWatchDir 判断目录是否应该被监控

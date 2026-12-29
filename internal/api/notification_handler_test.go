@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -370,11 +371,19 @@ func TestNotifStoreErrorField(t *testing.T) {
 		t.Errorf("store_error should be null, got %+v", body.StoreError)
 	}
 
-	// 强制错误态。
+	// 强制错误态：向已存在 Topic 写入非法 level 触发真实 SQLite CHECK 约束失败（不依赖已豁免的 ErrTopicNotFound）。
+	topics, err := st.ListTopics(context.Background(), store.TopicFilter{})
+	if err != nil || len(topics) != 1 {
+		t.Fatalf("ListTopics failed: err=%v len=%d", err, len(topics))
+	}
+	topicID := topics[0].ID
 	for i := 0; i < 10; i++ {
-		_ = st.AppendNotification(context.Background(), store.NotificationInput{
-			TopicID: "no-such", Level: "info", Content: "x", SourceType: "system",
+		err := st.AppendNotification(context.Background(), store.NotificationInput{
+			TopicID: topicID, Level: "invalid-level", Content: "x", SourceType: "system",
 		})
+		if err == nil || errors.Is(err, store.ErrTopicNotFound) {
+			t.Fatalf("iter %d: expected SQLite CHECK error, got %v", i, err)
+		}
 	}
 	pollCond(t, "store error set", 3*time.Second, func() bool {
 		return st.StoreError() != nil
@@ -389,8 +398,11 @@ func TestNotifStoreErrorField(t *testing.T) {
 		t.Errorf("store_error code = %q, want store_unavailable", b2.StoreError.Code)
 	}
 	// 响应不得泄露路径/SQL/堆栈文本。
-	if strings.Contains(resp2.Body.String(), "supd.db") || strings.Contains(resp2.Body.String(), "topics/") || strings.Contains(resp2.Body.String(), "no-such") {
-		t.Errorf("response leaks internal detail: %s", resp2.Body.String())
+	body2Str := resp2.Body.String()
+	for _, forbidden := range []string{"supd.db", "topics/", "CHECK constraint", "SQLITE", "invalid-level"} {
+		if strings.Contains(body2Str, forbidden) {
+			t.Errorf("response leaks internal detail %q: %s", forbidden, body2Str)
+		}
 	}
 
 	// 恢复 → store_error null。
@@ -403,5 +415,28 @@ func TestNotifStoreErrorField(t *testing.T) {
 	_ = json.Unmarshal(resp3.Body.Bytes(), &b3)
 	if b3.StoreError != nil {
 		t.Errorf("store_error should be null after recovery, got %+v", b3.StoreError)
+	}
+}
+
+func TestNotifReadMissingTopicDoesNotTripStoreUnavailable(t *testing.T) {
+	srv, _, _ := newNotifTestServer(t)
+
+	for i := 0; i < 12; i++ {
+		resp := doNotifReq(srv, "POST", "/api/notifications/topics/missing-id/read", "")
+		if resp.Code != http.StatusNotFound {
+			t.Fatalf("iter %d: status = %d, want 404 (body=%s)", i, resp.Code, resp.Body.String())
+		}
+	}
+
+	resp := doNotifReq(srv, "GET", "/api/notifications/topics", "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /topics status = %d, want 200 (body=%s)", resp.Code, resp.Body.String())
+	}
+	var body topicsResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal topics response: %v", err)
+	}
+	if body.StoreError != nil {
+		t.Fatalf("store_error = %+v, want null after repeated 404 read requests", body.StoreError)
 	}
 }

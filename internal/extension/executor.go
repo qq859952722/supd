@@ -18,7 +18,6 @@ import (
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
 	supderr "github.com/supdorg/supd/internal/errors"
-	"github.com/supdorg/supd/internal/identity"
 	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/notification"
 	"github.com/supdorg/supd/internal/nsenter"
@@ -230,11 +229,17 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 	if effectiveSystem != "" {
 		sysDir = filepath.Join(e.baseDir, "systems", effectiveSystem)
 		sysRootFS = filepath.Join(sysDir, "rootfs")
-		info, err := os.Stat(sysRootFS)
-		if err != nil || !info.IsDir() {
-			return nil, supderr.NewServiceError(supderr.ErrSystemNotFound,
-				fmt.Sprintf("extension %s: virtual system %q rootfs not found", meta.Name, effectiveSystem))
+		// H-06-01: 入口预检 rootfs 真实路径合法性（Fail-Closed，与 launcher.go / nsenter 对齐）
+		resolvedRootFS, rerr := config.ValidateRootFSPath(sysRootFS)
+		if rerr != nil {
+			if !errors.Is(rerr, config.ErrInvalidRootFS) && errors.Is(rerr, os.ErrNotExist) {
+				return nil, supderr.NewServiceError(supderr.ErrSystemNotFound,
+					fmt.Sprintf("extension %s: virtual system %q rootfs not found", meta.Name, effectiveSystem))
+			}
+			return nil, supderr.NewServiceError(supderr.ErrServiceConfigInvalid,
+				fmt.Sprintf("extension %s: virtual system %q rootfs invalid: %s", meta.Name, effectiveSystem, config.SanitizeBaseDir(e.baseDir, rerr.Error())))
 		}
+		sysRootFS = resolvedRootFS
 		loaded, err := config.LoadSystem(filepath.Join(sysDir, "system.yaml"), effectiveSystem)
 		if err != nil {
 			return nil, fmt.Errorf("extension %s: load virtual system %q: %w", meta.Name, effectiveSystem, err)
@@ -368,22 +373,19 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 			spec.TmpfsSizeMB = sysCfg.EffectiveTmpfsSizeMB()
 		}
 
-		// A-13-1: 隔离扩展路径统一走 ResolveRunAs，确保非 root 下按规则记录警告并回退当前用户。
-		uid, gid, groups, warn, rerr := ResolveRunAs(meta.ToCredentialSpec(), tc.ServiceSpec, isServiceLevel)
+		// A-03-01: 虚拟系统延迟降权（切根后查虚拟系统 /etc/passwd）；纯 mounts 宿主机校验并透传有效 spec；
+		// 隐式当前用户返 nil 守住 R-N1，非 root 切他用户按 §2.2.13 宽松告警降级。
+		credSpec, warn, rerr := resolveIsolatedCredentialSpec(
+			meta.ToCredentialSpec(), tc.ServiceSpec, isServiceLevel,
+			effectiveSystem != "", uint32(os.Getuid()), uint32(os.Getgid()),
+		)
 		if rerr != nil {
 			return nil, fmt.Errorf("extension %s: resolve run_as: %w", meta.Name, rerr)
 		}
 		if warn != "" {
 			slog.Warn(warn, "extension", meta.Name, "run_id", runID)
 		}
-		if uid != uint32(os.Getuid()) || gid != uint32(os.Getgid()) {
-			gids := make([]int, len(groups))
-			for i, g := range groups {
-				gids[i] = int(g)
-			}
-			cs := identity.CredentialSpec{UID: int(uid), GID: int(gid), Groups: gids}
-			spec.CredentialSpec = &cs
-		}
+		spec.CredentialSpec = credSpec
 		isolation = spec
 	} else {
 		uid, gid, groups, warn, rerr := ResolveRunAs(meta.ToCredentialSpec(), tc.ServiceSpec, isServiceLevel)

@@ -90,7 +90,7 @@ func (s *Server) handleKillOrphans(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInvalidRequest, "targets or valid scope ('residual' | 'all') is required")
 		return
 	}
-	res := s.orphanGuard.KillByRequest(req.Targets, req.Scope, req.Force)
+	res := s.orphanGuard.KillByRequestContext(r.Context(), req.Targets, req.Scope, req.Force)
 	respondJSON(w, http.StatusOK, res)
 }
 

@@ -2,6 +2,7 @@ package notification
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -417,16 +418,19 @@ func TestStoreErrorField(t *testing.T) {
 	svc := "e"
 	r := NewRouter(st)
 	r.TryEnqueue(PendingNotification{Level: NotifyInfo, Content: "a", ServiceName: svc})
-	waitTopicsNum(t, st, store.TopicFilter{}, 1)
+	topics := waitTopicsNum(t, st, store.TopicFilter{}, 1)
 	if se := st.StoreError(); se != nil {
 		t.Fatalf("StoreError should be nil in normal op, got %+v", se)
 	}
 
-	// 强制错误态：连续向不存在 topic 同步 append 达阈值（每次 writer 失败 → 计数）。
+	// 强制错误态：向已存在 Topic 连续写入非法 level 触发真实 SQLite CHECK 约束失败达阈值。
 	for i := 0; i < 10; i++ {
-		_ = st.AppendNotification(context.Background(), store.NotificationInput{
-			TopicID: "no-such-topic", Level: "info", Content: "x", SourceType: "system",
+		err := st.AppendNotification(context.Background(), store.NotificationInput{
+			TopicID: topics[0].ID, Level: "invalid-level", Content: "x", SourceType: "system",
 		})
+		if err == nil || errors.Is(err, store.ErrTopicNotFound) {
+			t.Fatalf("iter %d: expected SQLite CHECK error, got %v", i, err)
+		}
 	}
 	se := st.StoreError()
 	if se == nil {

@@ -19,6 +19,7 @@ import { Input } from '@/components/ui/Input'
 import { TaskToastProvider } from '@/components/ui/TaskToast'
 import { toast } from '@/components/ui/Toast'
 import { apiGet, apiPost, apiFetchRaw } from '@/lib/api-client'
+import { getExtensionDetailPath } from '@/lib/extension-scope'
 import { QUERY_KEYS } from '@/lib/query-keys'
 import {
   LayoutDashboard,
@@ -411,10 +412,7 @@ function AppLayout() {
     if (item.type === 'service') {
       navigate(`/services/${encodeURIComponent(item.id)}`)
     } else if (item.type === 'extension') {
-      const target = item.service
-        ? `/extensions/${encodeURIComponent(item.name)}?service=${encodeURIComponent(item.service)}`
-        : `/extensions/${encodeURIComponent(item.name)}`
-      navigate(target)
+      navigate(getExtensionDetailPath(item.name, item.service))
     } else if (item.type === 'file') {
       // 跳转到文件页并选中文件路径
       navigate(`/files?path=${encodeURIComponent(item.path ?? item.id)}`)

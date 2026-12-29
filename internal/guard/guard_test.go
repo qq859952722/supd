@@ -78,10 +78,10 @@ func TestOrphanGuard_ProtectedPIDsRefused(t *testing.T) {
 	}
 
 	// 验证不能查杀 PID 1 或自身 PID
-	if err := g.killSingleOrphanTree(OrphanProcessTree{PID: 1}, false, time.Second); err == nil {
+	if err := g.killSingleOrphanTreeCtx(context.Background(), OrphanProcessTree{PID: 1}, false, time.Second); err == nil {
 		t.Errorf("expected error refusing to kill PID 1")
 	}
-	if err := g.killSingleOrphanTree(OrphanProcessTree{PID: os.Getpid()}, false, time.Second); err == nil {
+	if err := g.killSingleOrphanTreeCtx(context.Background(), OrphanProcessTree{PID: os.Getpid()}, false, time.Second); err == nil {
 		t.Errorf("expected error refusing to kill self PID")
 	}
 

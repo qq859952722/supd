@@ -201,7 +201,7 @@ func TestDoRestartProcess_RegistersNewPIDBeforeProcessStartedEvent(t *testing.T)
 	}
 	proc, _, ok := doRestartProcess("restarted-svc", entry, sm, BuildRestartEngine(&config.Config{}, entry.Config), SupervisorCallbacks{
 		RegisterProcess:   pm.Register,
-		UnregisterProcess: pm.Unregister,
+		UnregisterProcess: pm.UnregisterIfMatch,
 	}, nil)
 	if !ok || proc == nil {
 		t.Fatal("expected doRestartProcess to succeed")

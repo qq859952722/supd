@@ -849,3 +849,207 @@ func TestUUIDv7PrimaryKeys(t *testing.T) {
 		t.Errorf("default topic id version = %d, want 7", v)
 	}
 }
+
+func TestStore_ExpectedBusinessErrorsDoNotTripStoreUnavailable(t *testing.T) {
+	t.Run("mark_read_nonexistent_topic", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		seqBefore := s.GlobalSeq()
+		for i := 0; i < consecutiveFailThreshold+5; i++ {
+			_, err := s.MarkReadToLast(testCtx(), "nonexistent-topic")
+			if !errors.Is(err, ErrTopicNotFound) {
+				t.Fatalf("iter %d: err = %v, want ErrTopicNotFound", i, err)
+			}
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after nonexistent topic MarkReadToLast", se)
+		}
+		if got := s.GlobalSeq(); got != seqBefore {
+			t.Fatalf("GlobalSeq = %d, want unchanged %d", got, seqBefore)
+		}
+	})
+
+	t.Run("mark_read_soft_deleted_topic", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		topicID := mustCreateOperationTopic(t, s, "op-soft-del", nowMillis())
+		if err := s.DeleteTopic(testCtx(), topicID, nowMillis()); err != nil {
+			t.Fatalf("DeleteTopic failed: %v", err)
+		}
+		seqBefore := s.GlobalSeq()
+		for i := 0; i < consecutiveFailThreshold+5; i++ {
+			_, err := s.MarkReadToLast(testCtx(), topicID)
+			if !errors.Is(err, ErrTopicNotFound) {
+				t.Fatalf("iter %d: err = %v, want ErrTopicNotFound", i, err)
+			}
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after soft-deleted topic MarkReadToLast", se)
+		}
+		if got := s.GlobalSeq(); got != seqBefore {
+			t.Fatalf("GlobalSeq = %d, want unchanged %d", got, seqBefore)
+		}
+	})
+
+	t.Run("append_notification_missing_topic", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		seqBefore := s.GlobalSeq()
+		for i := 0; i < consecutiveFailThreshold+5; i++ {
+			err := s.AppendNotification(testCtx(), NotificationInput{
+				TopicID:    "missing",
+				Level:      "info",
+				Content:    "x",
+				SourceType: SrcTypeSystem,
+			})
+			if !errors.Is(err, ErrTopicNotFound) {
+				t.Fatalf("iter %d: err = %v, want ErrTopicNotFound", i, err)
+			}
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after missing topic AppendNotification", se)
+		}
+		if got := s.GlobalSeq(); got != seqBefore {
+			t.Fatalf("GlobalSeq = %d, want unchanged %d", got, seqBefore)
+		}
+	})
+
+	t.Run("update_run_state_missing_run", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		seqBefore := s.GlobalSeq()
+		for i := 0; i < consecutiveFailThreshold+5; i++ {
+			err := s.UpdateRunState(testCtx(), "missing-run", StateRunning, nil, nil)
+			if !errors.Is(err, errRunNotFound) {
+				t.Fatalf("iter %d: err = %v, want errRunNotFound", i, err)
+			}
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after missing run UpdateRunState", se)
+		}
+		if got := s.GlobalSeq(); got != seqBefore {
+			t.Fatalf("GlobalSeq = %d, want unchanged %d", got, seqBefore)
+		}
+	})
+
+	t.Run("business_error_does_not_clear_real_store_error", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		topicID := mustCreateOperationTopic(t, s, "op-real-err", nowMillis())
+		for i := 0; i < consecutiveFailThreshold; i++ {
+			err := s.AppendNotification(testCtx(), NotificationInput{
+				TopicID:    topicID,
+				Level:      "invalid-level",
+				Content:    "bad",
+				SourceType: SrcTypeSystem,
+			})
+			if err == nil {
+				t.Fatalf("iter %d: expected SQLite CHECK constraint error, got nil", i)
+			}
+			if errors.Is(err, ErrTopicNotFound) {
+				t.Fatalf("iter %d: unexpected ErrTopicNotFound: %v", i, err)
+			}
+		}
+		if se := s.StoreError(); se == nil || se.Code != "store_unavailable" {
+			t.Fatalf("StoreError = %+v, want store_unavailable", se)
+		}
+
+		// 预期业务错不得误清除真实存储故障态。
+		if _, err := s.MarkReadToLast(testCtx(), "nonexistent"); !errors.Is(err, ErrTopicNotFound) {
+			t.Fatalf("MarkReadToLast err = %v, want ErrTopicNotFound", err)
+		}
+		if se := s.StoreError(); se == nil || se.Code != "store_unavailable" {
+			t.Fatalf("StoreError = %+v, want store_unavailable preserved after business error", se)
+		}
+
+		// 真实写入成功后恢复正常态。
+		if err := s.AppendNotification(testCtx(), NotificationInput{
+			TopicID:    topicID,
+			Level:      "info",
+			Content:    "recover",
+			SourceType: SrcTypeSystem,
+		}); err != nil {
+			t.Fatalf("recovery AppendNotification failed: %v", err)
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after recovery write", se)
+		}
+	})
+
+	t.Run("business_error_does_not_reset_prior_failure_count", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		topicID := mustCreateOperationTopic(t, s, "op-prior-fail", nowMillis())
+		for i := 0; i < consecutiveFailThreshold-1; i++ {
+			err := s.AppendNotification(testCtx(), NotificationInput{
+				TopicID:    topicID,
+				Level:      "invalid-level",
+				Content:    "bad",
+				SourceType: SrcTypeSystem,
+			})
+			if err == nil || errors.Is(err, ErrTopicNotFound) {
+				t.Fatalf("iter %d: expected SQLite CHECK error, got %v", i, err)
+			}
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil at %d failures", se, consecutiveFailThreshold-1)
+		}
+
+		// 插入多次预期业务错误：既不提前触发熔断，也不应清零已有失败计数。
+		for i := 0; i < consecutiveFailThreshold+5; i++ {
+			if _, err := s.MarkReadToLast(testCtx(), "nonexistent"); !errors.Is(err, ErrTopicNotFound) {
+				t.Fatalf("iter %d: err = %v, want ErrTopicNotFound", i, err)
+			}
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after interleaved ErrTopicNotFound", se)
+		}
+
+		// 再出现 1 次真实 DB 错误（累计满阈值）立即置位 store_unavailable。
+		err := s.AppendNotification(testCtx(), NotificationInput{
+			TopicID:    topicID,
+			Level:      "invalid-level",
+			Content:    "bad-final",
+			SourceType: SrcTypeSystem,
+		})
+		if err == nil || errors.Is(err, ErrTopicNotFound) {
+			t.Fatalf("final bad write: expected SQLite CHECK error, got %v", err)
+		}
+		if se := s.StoreError(); se == nil || se.Code != "store_unavailable" {
+			t.Fatalf("StoreError = %+v, want store_unavailable on threshold failure", se)
+		}
+	})
+
+	t.Run("try_append_notification_missing_topic_async", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		seqBefore := s.GlobalSeq()
+		for i := 0; i < consecutiveFailThreshold+5; i++ {
+			if ok := s.TryAppendNotification(NotificationInput{
+				TopicID:    "missing-async",
+				Level:      "info",
+				Content:    "x",
+				SourceType: SrcTypeSystem,
+			}); !ok {
+				t.Fatalf("iter %d: TryAppendNotification returned false", i)
+			}
+		}
+		// 同步提交一条业务错误作为单 writer 队列屏障，确保上述异步命令均已执行完毕。
+		if _, err := s.MarkReadToLast(testCtx(), "missing-async"); !errors.Is(err, ErrTopicNotFound) {
+			t.Fatalf("barrier MarkReadToLast err = %v, want ErrTopicNotFound", err)
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after async missing-topic TryAppendNotification", se)
+		}
+		if got := s.GlobalSeq(); got != seqBefore {
+			t.Fatalf("GlobalSeq = %d, want unchanged %d", got, seqBefore)
+		}
+	})
+}

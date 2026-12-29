@@ -78,12 +78,13 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	var extraCount int
 	targetType := strings.ToLower(strings.TrimSpace(validateType))
 	if targetType == "" {
-		switch strings.ToLower(filepath.Base(cfgPath)) {
-		case "service.yaml":
+		base := strings.ToLower(filepath.Base(cfgPath))
+		switch {
+		case base == "service.yaml":
 			targetType = "service"
-		case "meta.yaml", "meta.yml":
+		case config.IsExtensionMetaFileName(base):
 			targetType = "extension"
-		case "system.yaml":
+		case base == "system.yaml":
 			targetType = "system"
 		default:
 			targetType = "config"
@@ -280,12 +281,12 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", sysPath, err))
 			continue
 		}
-		if info, serr := os.Stat(rootfsPath); serr != nil || !info.IsDir() {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing rootfs directory at %s", sysPath, rootfsPath))
-			continue
-		}
 		if rerr := config.ValidateRootFSSymlink(rootfsPath); rerr != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", sysPath, rerr))
+			continue
+		}
+		if info, serr := os.Stat(rootfsPath); serr != nil || !info.IsDir() {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing rootfs directory at %s", sysPath, rootfsPath))
 			continue
 		}
 		warnSingleFileRWMounts(sysPath, sysDir, sc.Mounts, result)

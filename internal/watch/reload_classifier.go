@@ -1,7 +1,6 @@
 package watch
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -104,11 +103,13 @@ func detectFileType(filePath string) string {
 	base := filepath.Base(filePath)
 	dir := filepath.Dir(filePath)
 
+	if config.IsExtensionMetaFileName(base) {
+		return "extension"
+	}
+
 	switch base {
 	case "service.yaml":
 		return "service"
-	case "meta.yaml":
-		return "extension"
 	case "config.yaml":
 		return "config"
 	case "system.yaml":
@@ -129,11 +130,10 @@ func detectFileType(filePath string) string {
 		if pathContainsComponent(dir, "extensions") {
 			return "extension_env"
 		}
-		// WP4-EX-3：自定义 extension_dirs 下的 env.yaml（父目录非 env 且同级存在 meta.yaml）
-		if filepath.Base(dir) != "env" {
-			if _, err := os.Stat(filepath.Join(dir, "meta.yaml")); err == nil {
-				return "extension_env"
-			}
+		// WP4-EX-3 / A-06-01：自定义 extension_dirs 下的 env.yaml（同级存在 meta.yaml 或 meta.yml 即归属扩展，
+		// 即使扩展目录名恰为 env 也不误判；全局 env/ 目录不含 meta 文件仍自然回落 global_env）
+		if _, ok := config.ResolveExtensionMetaPath(dir); ok {
+			return "extension_env"
 		}
 		return "global_env"
 	}

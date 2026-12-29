@@ -875,3 +875,39 @@ func TestValidateExtensionRunAsGroupsNonPositive(t *testing.T) {
 		}
 	}
 }
+
+func TestIsExtensionMetaFileNameAndResolvePath_A0601(t *testing.T) {
+	if !IsExtensionMetaFileName("meta.yaml") || !IsExtensionMetaFileName("meta.yml") {
+		t.Fatal("expected meta.yaml and meta.yml to be recognized")
+	}
+	for _, invalid := range []string{"", "service.yaml", "META.YAML", "meta.json", "sub/meta.yaml"} {
+		if IsExtensionMetaFileName(invalid) {
+			t.Errorf("IsExtensionMetaFileName(%q) = true, want false", invalid)
+		}
+	}
+
+	// 空目录 → 返回默认 meta.yaml 路径且 ok=false
+	emptyDir := t.TempDir()
+	if got, ok := ResolveExtensionMetaPath(emptyDir); ok || got != filepath.Join(emptyDir, "meta.yaml") {
+		t.Fatalf("empty dir: got (%q, %v), want (%q, false)", got, ok, filepath.Join(emptyDir, "meta.yaml"))
+	}
+
+	// 仅 meta.yml → 返回 meta.yml 且 ok=true
+	ymlOnly := t.TempDir()
+	ymlPath := filepath.Join(ymlOnly, "meta.yml")
+	if err := os.WriteFile(ymlPath, []byte("name: a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResolveExtensionMetaPath(ymlOnly); !ok || got != ymlPath {
+		t.Fatalf("yml only: got (%q, %v), want (%q, true)", got, ok, ymlPath)
+	}
+
+	// 同时存在 meta.yaml 与 meta.yml → meta.yaml 优先
+	yamlPath := filepath.Join(ymlOnly, "meta.yaml")
+	if err := os.WriteFile(yamlPath, []byte("name: a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResolveExtensionMetaPath(ymlOnly); !ok || got != yamlPath {
+		t.Fatalf("both present: got (%q, %v), want (%q, true)", got, ok, yamlPath)
+	}
+}

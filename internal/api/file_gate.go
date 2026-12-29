@@ -115,7 +115,7 @@ func (s *Server) authorizeFileMutationWithErrs(kind fileMutationKind, validatedP
 				return false, nil, errors.NewServiceError(errors.ErrFileAccessDenied, "cannot move managed extension root directory")
 			}
 			if kind == mutationDelete || kind == mutationMoveSrc {
-				isMeta := len(subParts) == 1 || (len(subParts) == 2 && (strings.ToLower(subParts[1]) == "meta.yaml" || strings.ToLower(subParts[1]) == "meta.yml"))
+				isMeta := len(subParts) == 1 || (len(subParts) == 2 && config.IsExtensionMetaFileName(strings.ToLower(subParts[1])))
 				if isMeta && s.isExtensionRunning(extName, "") {
 					return false, nil, errors.NewServiceError(errors.ErrServiceRunning, fmt.Sprintf("extension %s is running, stop it first", extName))
 				}
@@ -202,7 +202,7 @@ func (s *Server) authorizeFileMutationWithErrs(kind fileMutationKind, validatedP
 				return false, nil, errors.NewServiceError(errors.ErrFileAccessDenied, "cannot move managed extension root directory")
 			}
 			if kind == mutationDelete || kind == mutationMoveSrc {
-				isMeta := len(parts) == 4 || (len(parts) == 5 && (strings.ToLower(parts[4]) == "meta.yaml" || strings.ToLower(parts[4]) == "meta.yml"))
+				isMeta := len(parts) == 4 || (len(parts) == 5 && config.IsExtensionMetaFileName(strings.ToLower(parts[4])))
 				if isMeta && s.isExtensionRunning(extName, svcName) {
 					return false, nil, errors.NewServiceError(errors.ErrServiceRunning, fmt.Sprintf("extension %s is running on service %s, stop it first", extName, svcName))
 				}
@@ -348,8 +348,11 @@ func (s *Server) isManagedYAMLFile(path string) bool {
 		return false
 	}
 	base := strings.ToLower(filepath.Base(path))
+	if config.IsExtensionMetaFileName(base) {
+		return true
+	}
 	switch base {
-	case "service.yaml", "meta.yaml", "meta.yml", "env.yaml", "config.yaml", "system.yaml":
+	case "service.yaml", "env.yaml", "config.yaml", "system.yaml":
 		return true
 	}
 	return false
@@ -357,7 +360,7 @@ func (s *Server) isManagedYAMLFile(path string) bool {
 
 // isExtensionManagedFile 扩展目录下的受管配置文件名（meta 与 env 都需严格 YAML 校验）。
 func isExtensionManagedFile(base string) bool {
-	return base == "meta.yaml" || base == "meta.yml" || base == "env.yaml"
+	return config.IsExtensionMetaFileName(base) || base == "env.yaml"
 }
 
 // writeValidationFailure 统一返回 422 校验失败响应。

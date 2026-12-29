@@ -586,7 +586,7 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f2.Close()
-	fileContents, err := archive.FileContentFromArchive(f2, []string{"service.yaml", "meta.yaml", "meta.yml"})
+	fileContents, err := archive.FileContentFromArchive(f2, append([]string{"service.yaml"}, config.ExtensionMetaFileNames...))
 	if err != nil {
 		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("failed to read archive: %v", err))
 		return
@@ -628,7 +628,7 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 	// 解析 extensions/*/meta.yaml 获取扩展版本
 	for path, data := range fileContents {
 		base := filepath.Base(path)
-		if (base == "meta.yaml" || base == "meta.yml") && filepath.Dir(path) != "." {
+		if config.IsExtensionMetaFileName(base) && filepath.Dir(path) != "." {
 			var meta config.ExtensionMeta
 			// C-03-002 修复：解析失败时记录具体文件路径
 			if err := config.SafeUnmarshal(data, &meta, config.DefaultSafeYAMLOptions); err != nil {

@@ -14,6 +14,7 @@ import { useState, useRef, useEffect, useCallback, Fragment } from 'react'
 import { useNavigate } from 'react-router'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { getErrorMessage } from '@/lib/error-utils'
+import { getExtensionDetailPath } from '@/lib/extension-scope'
 import { getTaskStatusMeta } from '@/lib/task-status'
 import type { ExtSummary, RunResult } from '@/types/extension'
 
@@ -595,9 +596,7 @@ export default function CronTasksPage() {
                     (r.service_name ?? '') === svc &&
                     (!item.action_id || r.action_id === item.action_id),
                 )
-                const extDetailUrl = svc
-                  ? `/extensions/${encodeURIComponent(item.extension_name)}?service=${encodeURIComponent(svc)}`
-                  : `/extensions/${encodeURIComponent(item.extension_name)}`
+                const extDetailUrl = getExtensionDetailPath(item.extension_name, svc)
                 return (
                   <Fragment key={rowKey}>
                     <TableRow>

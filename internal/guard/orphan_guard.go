@@ -34,6 +34,20 @@ type ServiceMeta struct {
 	ServiceDir     string
 }
 
+// isServiceMetaActive 终审守卫（B-01-02）：仅当服务拥有有效 PID 且不处于 down/failed/pending 终态时
+// 才计入受管进程根与 activePGIDs；保留 State=="" 兼容未填状态的单测夹具。
+func isServiceMetaActive(sm ServiceMeta) bool {
+	if sm.PID <= 0 {
+		return false
+	}
+	switch sm.State {
+	case core.StateDown, core.StateFailed, core.StatePending:
+		return false
+	default:
+		return true
+	}
+}
+
 // MountNSOwner 记录某 Mount Namespace inode 的历史归属，服务停止后仍可用于精确溯源。
 type MountNSOwner struct {
 	Kind        string // "service" | "extension"
@@ -188,6 +202,8 @@ type OrphanGuard struct {
 	stopped   chan struct{}
 	stopOnce  sync.Once
 	burstWG   sync.WaitGroup
+	runCtx    context.Context    // A-14-01: Start 派生的可取消运行期上下文，Stop 时主动取消打断在途查杀
+	runCancel context.CancelFunc // A-14-01: 由 g.mu 保护
 	stopping  bool
 	started   bool
 }
@@ -279,18 +295,24 @@ func (g *OrphanGuard) recomputeActiveLocked() {
 
 // Start 启动孤儿治理巡检协程。
 func (g *OrphanGuard) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g.mu.Lock()
 	if g.started {
 		g.mu.Unlock()
 		return
 	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	g.runCtx = runCtx
+	g.runCancel = runCancel
 	g.started = true
 	g.mu.Unlock()
 
-	go g.runLoop(ctx)
+	go g.runLoop(runCtx, runCancel)
 }
 
-// Stop 停止巡检协程。
+// Stop 停止巡检协程并取消在途扫描与查杀（A-14-01）。
 func (g *OrphanGuard) Stop() {
 	g.mu.Lock()
 	if !g.started {
@@ -298,10 +320,14 @@ func (g *OrphanGuard) Stop() {
 		return
 	}
 	g.stopping = true
+	cancel := g.runCancel
 	g.mu.Unlock()
 
-	// B-05-001 根治：g.mu 下的 stopping 与 burstWG.Add(1) 严格定序，消除与 Wait() 的竞态窗口。
+	// B-05-001 / A-14-01：先取消 runCtx 打断在途 ScanAndEnforce/enforcePolicies，再关 stopCh 并等待退出。
 	g.stopOnce.Do(func() {
+		if cancel != nil {
+			cancel()
+		}
 		close(g.stopCh)
 	})
 	<-g.stopped
@@ -365,8 +391,13 @@ func isOrphanCandidate(rp *RawProc, supdPID int, managedSet map[int]bool) bool {
 	return rp != nil && rp.PID != supdPID && !managedSet[rp.PID] && rp.State != "Z" && rp.PPID == supdPID
 }
 
-func (g *OrphanGuard) runLoop(ctx context.Context) {
-	defer close(g.stopped)
+func (g *OrphanGuard) runLoop(ctx context.Context, cancel context.CancelFunc) {
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+		close(g.stopped)
+	}()
 
 	// 启动后延迟 3 秒做一次基线扫描
 	timer := time.NewTimer(3 * time.Second)
@@ -421,8 +452,22 @@ func (g *OrphanGuard) runLoop(ctx context.Context) {
 }
 
 func (g *OrphanGuard) runBurstScan(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	g.mu.Lock()
-	if g.stopping || ctx.Err() != nil {
+	if g.stopping {
+		g.mu.Unlock()
+		return
+	}
+	scanCtx := ctx
+	if g.runCtx != nil {
+		scanCtx = g.runCtx
+	}
+	if scanCtx == nil {
+		scanCtx = context.Background()
+	}
+	if scanCtx.Err() != nil {
 		g.mu.Unlock()
 		return
 	}
@@ -430,7 +475,7 @@ func (g *OrphanGuard) runBurstScan(ctx context.Context) {
 	g.mu.Unlock()
 	defer g.burstWG.Done()
 	safego.Run("orphan-guard-burst", func() {
-		g.ScanAndEnforce(ctx, true)
+		g.ScanAndEnforce(scanCtx, true)
 	})
 }
 
@@ -496,7 +541,7 @@ func (g *OrphanGuard) scanInternal(ctx context.Context, forceSnap bool, enforce 
 
 	// 自动学习活跃隔离服务的 Mount NS inode 映射
 	for name, sm := range services {
-		if sm.PID > 0 {
+		if isServiceMetaActive(sm) {
 			inode := sm.MountNSInode
 			if inode == 0 {
 				inode = ReadMountNSInode(sm.PID)
@@ -516,7 +561,7 @@ func (g *OrphanGuard) scanInternal(ctx context.Context, forceSnap bool, enforce 
 	activePGIDs := make(map[int]bool, len(services))
 	managedRoots := make([]int, 0, len(services)+8)
 	for _, sm := range services {
-		if sm.PID > 0 {
+		if isServiceMetaActive(sm) {
 			managedRoots = append(managedRoots, sm.PID)
 			if sm.PGID > 0 {
 				activePGIDs[sm.PGID] = true
@@ -572,7 +617,7 @@ func (g *OrphanGuard) scanInternal(ctx context.Context, forceSnap bool, enforce 
 
 	// 扫描受管服务的已删未释放大文件句柄（>10MB）
 	for name, sm := range services {
-		if sm.PID <= 0 {
+		if !isServiceMetaActive(sm) {
 			continue
 		}
 		for _, pid := range CollectServiceTreePIDs(snap, sm.PID, sm.PGID) {

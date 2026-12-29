@@ -419,8 +419,8 @@ func strictValidateByFileNameWithEnvFiles(baseDir, path string, content []byte, 
 		}
 		return config.ValidateEnv(&ef)
 	}
-	switch base {
-	case "service.yaml":
+	switch {
+	case base == "service.yaml":
 		var sc config.ServiceConfig
 		if err := config.StrictUnmarshal(content, &sc, config.DefaultSafeYAMLOptions); err != nil {
 			return err
@@ -430,7 +430,7 @@ func strictValidateByFileNameWithEnvFiles(baseDir, path string, content []byte, 
 			return config.ValidateServiceInDir(&sc, expectedName)
 		}
 		return config.ValidateService(&sc)
-	case "meta.yaml", "meta.yml":
+	case config.IsExtensionMetaFileName(base):
 		var em config.ExtensionMeta
 		if err := config.StrictUnmarshal(content, &em, config.DefaultSafeYAMLOptions); err != nil {
 			return err
@@ -448,13 +448,13 @@ func strictValidateByFileNameWithEnvFiles(baseDir, path string, content []byte, 
 		}
 		// K-02-1 修复：文件编辑器与 validate 入口同步执行扩展作用域校验
 		return config.ValidateExtensionForScope(&em, isServiceLevelExtensionPath(path))
-	case "env.yaml":
+	case base == "env.yaml":
 		var ef config.EnvFile
 		if err := config.StrictUnmarshal(content, &ef, config.DefaultSafeYAMLOptions); err != nil {
 			return err
 		}
 		return config.ValidateEnv(&ef)
-	case "config.yaml":
+	case base == "config.yaml":
 		// K-04-3：仅对根 config.yaml（及单测传入的 "/config.yaml"/"config.yaml"）按主配置校验，
 		// 避免 services/extensions/env/assets/systems 业务子目录中的同名 config.yaml 被误当主配置校验
 		if baseDir != "" {
@@ -477,7 +477,7 @@ func strictValidateByFileNameWithEnvFiles(baseDir, path string, content []byte, 
 		}
 		// K-06-1：增量写入/校验入口严格拒绝非法 ignore_commands
 		return config.ValidateOrphanIgnoreCommands(&cfg.Settings.OrphanGuard)
-	case "system.yaml":
+	case base == "system.yaml":
 		var sc config.SystemConfig
 		if err := config.StrictUnmarshal(content, &sc, config.DefaultSafeYAMLOptions); err != nil {
 			return err

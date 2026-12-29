@@ -19,7 +19,9 @@ import { useState, useRef } from 'react'
 import { useNavigate } from 'react-router'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { IconPicker } from '@/components/common/IconPicker'
+import { ConcurrencySelect, validateConcurrency } from '@/components/common/ConcurrencySelect'
 import { getErrorMessage } from '@/lib/error-utils'
+import { getExtensionDetailPath, getExtensionScopeKey } from '@/lib/extension-scope'
 import { getTaskStatusMeta } from '@/lib/task-status'
 import { validateIdentity, parseGroups, parseOptionalID } from '@/lib/identity-validation'
 
@@ -339,6 +341,11 @@ export function buildCreateExtensionPayload(form: CreateFormState): Record<strin
     }))
   }
 
+  const concurrencyErr = validateConcurrency(form.concurrency)
+  if (concurrencyErr) {
+    throw new Error(`并发策略无效：${concurrencyErr}`)
+  }
+
   return {
     name: form.name,
     version: form.version || undefined,
@@ -420,6 +427,7 @@ export default function ExtensionsPage() {
     run_as_gid: createForm.run_as_gid,
     run_as_groups: createForm.run_as_groups,
   })
+  const concurrencyError = validateConcurrency(createForm.concurrency)
 
   // 分离全局扩展和服务扩展
   const globalExts = extensions.filter((e) => !e.service)
@@ -617,26 +625,6 @@ export default function ExtensionsPage() {
     ...serviceList.map((s) => ({ value: s.name, label: s.name })),
   ]
 
-  const concurrencyOptions = [
-    { value: 'replace', label: 'replace — 替换当前任务' },
-    { value: 'serialize', label: 'serialize — 串行排队' },
-    { value: 'parallel', label: 'parallel — 并行执行' },
-    { value: 'debounce', label: 'debounce — 防抖延迟' },
-  ]
-
-  // E-09-006: 解析 concurrency 值为 { mode, seconds }
-  // 规格要求 4 种并发策略，其中 debounce:Ns 需附带 N 秒防抖值
-  const parsedConcurrency = (() => {
-    const v = createForm.concurrency
-    if (v && v.startsWith('debounce:')) {
-      const match = v.match(/^debounce:(\d+)s$/)
-      const seconds = match && match[1] ? parseInt(match[1], 10) : 5
-      return { mode: 'debounce', seconds: isNaN(seconds) ? 5 : seconds }
-    }
-    if (v === 'serialize' || v === 'parallel') return { mode: v, seconds: 5 }
-    return { mode: 'replace', seconds: 5 }
-  })()
-
   // 渲染扩展表格
   const renderExtensionTable = (exts: ExtensionInfo[]) => {
     if (exts.length === 0) {
@@ -664,9 +652,9 @@ export default function ExtensionsPage() {
           <TableBody>
             {exts.map((ext) => (
               <TableRow
-                key={`${ext.service || 'global'}-${ext.name}`}
+                key={getExtensionScopeKey(ext.name, ext.service)}
                 className="cursor-pointer"
-                onClick={() => navigate(ext.service ? `/extensions/${ext.name}?service=${encodeURIComponent(ext.service)}` : `/extensions/${ext.name}`)}
+                onClick={() => navigate(getExtensionDetailPath(ext.name, ext.service))}
               >
                 <TableCell>
                   <div className="flex items-center gap-2">
@@ -787,7 +775,7 @@ export default function ExtensionsPage() {
                     <Button
                       variant="default"
                       size="sm"
-                      onClick={() => navigate(ext.service ? `/extensions/${ext.name}?service=${encodeURIComponent(ext.service)}` : `/extensions/${ext.name}`)}
+                      onClick={() => navigate(getExtensionDetailPath(ext.name, ext.service))}
                     >
                       <Puzzle className="h-3.5 w-3.5" />
                       详情
@@ -959,35 +947,11 @@ export default function ExtensionsPage() {
               <div className="grid grid-cols-3 gap-3">
                 <div>
                   <label className="text-sm font-medium text-[var(--color-text-primary)]">并发策略</label>
-                  <Select
-                    options={concurrencyOptions}
-                    value={parsedConcurrency.mode}
-                    onChange={(e) => {
-                      const mode = e.target.value
-                      // E-09-006: debounce 策略需附加 Ns 防抖值，存为 debounce:Ns
-                      setCreateForm((f) => ({
-                        ...f,
-                        concurrency: mode === 'debounce' ? `debounce:${parsedConcurrency.seconds || 5}s` : mode,
-                      }))
-                    }}
+                  <ConcurrencySelect
+                    value={createForm.concurrency}
+                    onChange={(v) => setCreateForm((f) => ({ ...f, concurrency: v }))}
+                    error={concurrencyError}
                   />
-                  {parsedConcurrency.mode === 'debounce' && (
-                    <Input
-                      type="number"
-                      min={1}
-                      max={3600}
-                      value={parsedConcurrency.seconds}
-                      onChange={(e) => {
-                        const n = Math.min(3600, Math.max(1, Number(e.target.value) || 5))
-                        setCreateForm((f) => ({ ...f, concurrency: `debounce:${n}s` }))
-                      }}
-                      placeholder="5"
-                      className="mt-2"
-                    />
-                  )}
-                  {parsedConcurrency.mode === 'debounce' && (
-                    <p className="text-xs text-[var(--color-text-tertiary)] mt-1">防抖秒数 N（1-3600），实际值：{createForm.concurrency}</p>
-                  )}
                 </div>
                 <div>
                   <label className="text-sm font-medium text-[var(--color-text-primary)]">超时(秒)</label>
@@ -1292,6 +1256,7 @@ export default function ExtensionsPage() {
                     (!createForm.cron_schedules.some((c) => c.cron.trim() !== '') ||
                       createForm.cron_schedules.some((c) => c.cron.trim() !== '' && !isValidFiveFieldCron(c.cron))))
                   || Object.keys(identityErrors).length > 0
+                  || concurrencyError !== null
                 }
                 onClick={() => createMutation.mutate()}
               >

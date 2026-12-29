@@ -231,7 +231,8 @@ func applyReload(
 
 		// --- Phase B：一次性原子提交 ---
 		allPending := append(pendingDisc, pendingCfg...)
-		reloadMgr.CommitPendingChanges(allPending, supdRestartFields)
+		pendingSeqs := reloadMgr.CommitPendingChangesAndSnapshotSeqs(allPending, supdRestartFields)
+		newDiscovery.SetPendingSeqs(pendingSeqs)
 
 		if rt != nil {
 			rt.CommitSnapshot(&core.RuntimeSnapshot{

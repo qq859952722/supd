@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -149,6 +150,10 @@ func runSysImport(cmd *cobra.Command, args []string) error {
 	if _, err := os.Stat(sysDir); err == nil {
 		return fmt.Errorf("虚拟系统 %q 已存在（%s）", name, sysDir)
 	}
+	// H-06-01: 创建目录前先校验祖先路径，防止 systems/ 被软链到禁区时误写宿主机核心目录
+	if err := config.ValidateRootFSSymlink(rootfsDir); err != nil {
+		return fmt.Errorf("虚拟系统 %q rootfs 校验失败: %w", name, err)
+	}
 
 	if err := os.MkdirAll(rootfsDir, 0755); err != nil {
 		return fmt.Errorf("创建 rootfs 目录失败: %w", err)
@@ -157,6 +162,11 @@ func runSysImport(cmd *cobra.Command, args []string) error {
 	if err := archive.ExtractRootFSArchive(archivePath, rootfsDir); err != nil {
 		_ = os.RemoveAll(sysDir)
 		return fmt.Errorf("解压 rootfs 失败: %w", err)
+	}
+	// H-06-01: 解压后写配置前复验 rootfs 安全性，与 API importSystemFromArchiveFile 对齐
+	if err := config.ValidateRootFSSymlink(rootfsDir); err != nil {
+		_ = os.RemoveAll(sysDir)
+		return fmt.Errorf("虚拟系统 %q rootfs 校验失败: %w", name, err)
 	}
 
 	t := true
@@ -208,9 +218,18 @@ func runSysClone(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("源虚拟系统配置无效: %w", err)
 	}
 
+	// H-06-01: 克隆前后均校验 rootfs 软链安全性，与 API CloneSystem 对齐
+	if err := config.ValidateRootFSSymlink(filepath.Join(srcDir, "rootfs")); err != nil {
+		return fmt.Errorf("源虚拟系统 %q rootfs 校验失败: %w", srcName, err)
+	}
+
 	if err := api.CopySystemDir(srcDir, dstDir); err != nil {
 		_ = os.RemoveAll(dstDir)
 		return fmt.Errorf("克隆虚拟系统失败: %w", err)
+	}
+	if err := config.ValidateRootFSSymlink(filepath.Join(dstDir, "rootfs")); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return fmt.Errorf("目标虚拟系统 %q rootfs 校验失败: %w", dstName, err)
 	}
 
 	dstCfg := *srcCfg
@@ -369,38 +388,34 @@ func tryDeleteSystemViaRunningSupd(baseDir, name string, force bool) (handled bo
 	return true, false, parseAPIError(delResp.StatusCode, body)
 }
 
-func runSysShell(cmd *cobra.Command, args []string) error {
-	name := args[0]
-	if !sysNameRegexCLI.MatchString(name) {
-		return fmt.Errorf("无效的虚拟系统名称 %q", name)
-	}
-	if !nsenter.CheckCapSysAdmin() {
-		return fmt.Errorf("进入虚拟系统需要 CAP_SYS_ADMIN 权限（请在 docker-compose.yml 中添加 cap_add: [SYS_ADMIN]）")
-	}
-
-	baseDir := getWorkDir()
+func buildSysShellSpec(baseDir, name string) (nsenter.IsolationSpec, error) {
 	sysDir := filepath.Join(baseDir, "systems", name)
 	rootfsDir := filepath.Join(sysDir, "rootfs")
-	if info, err := os.Stat(rootfsDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("虚拟系统 %q 不存在或缺少 rootfs 目录", name)
+	// H-06-01: 进入可写维护 shell 前强制执行 Fail-Closed rootfs 校验并规范真实路径
+	resolvedRootFS, err := config.ValidateRootFSPath(rootfsDir)
+	if err != nil {
+		if !errors.Is(err, config.ErrInvalidRootFS) && errors.Is(err, os.ErrNotExist) {
+			return nsenter.IsolationSpec{}, fmt.Errorf("虚拟系统 %q 不存在或缺少 rootfs 目录", name)
+		}
+		return nsenter.IsolationSpec{}, fmt.Errorf("虚拟系统 %q rootfs 校验失败: %w", name, err)
 	}
 
 	sysCfg, err := config.LoadSystem(filepath.Join(sysDir, "system.yaml"), name)
 	if err != nil {
-		return fmt.Errorf("加载 system.yaml 失败: %w", err)
+		return nsenter.IsolationSpec{}, fmt.Errorf("加载 system.yaml 失败: %w", err)
 	}
 
 	var mounts []config.MountSpec
 	if len(sysCfg.Mounts) > 0 {
 		m, err := config.ResolveMountSpecs(sysDir, sysCfg.Mounts)
 		if err != nil {
-			return fmt.Errorf("解析系统级 mounts 失败: %w", err)
+			return nsenter.IsolationSpec{}, fmt.Errorf("解析系统级 mounts 失败: %w", err)
 		}
 		mounts = m
 	}
 
 	shellBin := "/bin/sh"
-	if _, err := os.Stat(filepath.Join(rootfsDir, "bin", "bash")); err == nil {
+	if _, err := os.Stat(filepath.Join(resolvedRootFS, "bin", "bash")); err == nil {
 		shellBin = "/bin/bash"
 	}
 
@@ -408,7 +423,7 @@ func runSysShell(cmd *cobra.Command, args []string) error {
 	env = append(env, "HOME=/root", "TERM="+os.Getenv("TERM"), "PS1=["+name+"] \\w# ")
 
 	spec := nsenter.IsolationSpec{
-		RootFS:              rootfsDir,
+		RootFS:              resolvedRootFS,
 		ReadOnlyRoot:        false, // 维护模式强制可写
 		InheritHostNetFiles: sysCfg.EffectiveInheritHostNetFiles(),
 		TmpfsSizeMB:         sysCfg.EffectiveTmpfsSizeMB(), // A-11-02: 透传 system.yaml 配置的 tmpfs 大小
@@ -419,8 +434,24 @@ func runSysShell(cmd *cobra.Command, args []string) error {
 		Interactive:         true,
 	}
 	// 若 rootfs/root 不存在则回退到 /
-	if info, err := os.Stat(filepath.Join(rootfsDir, "root")); err != nil || !info.IsDir() {
+	if info, err := os.Stat(filepath.Join(resolvedRootFS, "root")); err != nil || !info.IsDir() {
 		spec.Workdir = "/"
+	}
+	return spec, nil
+}
+
+func runSysShell(cmd *cobra.Command, args []string) error {
+	name := args[0]
+	if !sysNameRegexCLI.MatchString(name) {
+		return fmt.Errorf("无效的虚拟系统名称 %q", name)
+	}
+	if !nsenter.CheckCapSysAdmin() {
+		return fmt.Errorf("进入虚拟系统需要 CAP_SYS_ADMIN 权限（请在 docker-compose.yml 中添加 cap_add: [SYS_ADMIN]）")
+	}
+
+	spec, err := buildSysShellSpec(getWorkDir(), name)
+	if err != nil {
+		return err
 	}
 
 	c, cleanup, err := core.BuildIsolatedCommandContext(context.Background(), spec)

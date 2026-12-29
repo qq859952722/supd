@@ -92,14 +92,12 @@ func run() error {
 		}
 	}
 
-	// 5. 解析可执行文件路径并原地替换进程映像
-	binPath, err := resolveExecBinary(spec.Command[0], spec.Env)
+	// 5. 按 last-wins 去重环境变量（与 os/exec 一致），再基于最终 PATH 解析可执行文件并原地替换进程映像（A-03-EX-06 / A-11-01）
+	execEnv := dedupEnvLastWins(spec.Env)
+	binPath, err := resolveExecBinary(spec.Command[0], execEnv)
 	if err != nil {
 		return err
 	}
-
-	// A-03-EX-06 修复：syscall.Exec 前按 last-wins 去重，与 os/exec 保持一致。
-	execEnv := dedupEnvLastWins(spec.Env)
 	if err := syscall.Exec(binPath, spec.Command, execEnv); err != nil {
 		return fmt.Errorf("exec %q: %w", binPath, err)
 	}
@@ -159,13 +157,11 @@ func readSpecFromEnv() (*IsolationSpec, error) {
 }
 
 func setupVirtualSystemRoot(spec *IsolationSpec) error {
-	newRoot := filepath.Clean(spec.RootFS)
-	info, err := os.Stat(newRoot)
+	// H-06-01 终审落点（不可绕过）：Fail-Closed 校验 rootfs 真实路径非核心目录禁区、非断链且为有效目录。
+	// 同时将 newRoot 规范化为无软链的真实绝对路径，确保后续 bind mount 与 /proc/self/mountinfo 路径严格一致。
+	newRoot, err := config.ValidateRootFSPath(spec.RootFS)
 	if err != nil {
-		return fmt.Errorf("invalid rootfs %q: %w", newRoot, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("invalid rootfs %q: not a directory", newRoot)
+		return fmt.Errorf("invalid rootfs %q: %w", spec.RootFS, err)
 	}
 
 	// 使 newRoot 成为独立挂载点（pivot_root 前提）
@@ -587,7 +583,6 @@ func resolveExecBinary(cmd0 string, env []string) (string, error) {
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "PATH=") {
 			pathVal = strings.TrimPrefix(kv, "PATH=")
-			break
 		}
 	}
 	if pathVal == "" {

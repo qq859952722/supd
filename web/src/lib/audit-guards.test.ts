@@ -173,16 +173,78 @@ describe('审计守卫 M3：catch 不得静默降级为可写回默认值', () =
   })
 })
 
+/**
+ * 提取源码中所有 `<Button ...>` 起始标签（按花括号深度、字符串引号与注释跳过 `onClick={() => ...}` 中的 `>`），
+ * 避免 `[^>]*` 在箭头函数 `=>` 处提前截断或受注释引号干扰导致 M2 守卫失效。
+ */
+function extractButtonOpeningTags(content: string): string[] {
+  const tags: string[] = []
+  const re = /<Button\b/g
+  for (const m of content.matchAll(re)) {
+    const start = m.index ?? 0
+    let braceDepth = 0
+    let inStr: string | null = null
+    let inLineComment = false
+    let inBlockComment = false
+    for (let i = start + m[0].length; i < content.length; i++) {
+      const ch = content[i]
+      const next = content[i + 1]
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false
+        continue
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false
+          i++
+        }
+        continue
+      }
+      if (inStr) {
+        if (ch === '\\') {
+          i++
+          continue
+        }
+        if (ch === inStr) inStr = null
+        continue
+      }
+      if (braceDepth > 0 && ch === '/' && next === '/') {
+        inLineComment = true
+        i++
+        continue
+      }
+      if (braceDepth > 0 && ch === '/' && next === '*') {
+        inBlockComment = true
+        i++
+        continue
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        inStr = ch
+        continue
+      }
+      if (ch === '{') {
+        braceDepth++
+      } else if (ch === '}') {
+        if (braceDepth > 0) braceDepth--
+      } else if (ch === '>' && braceDepth === 0) {
+        tags.push(content.slice(start, i + 1))
+        break
+      }
+    }
+  }
+  return tags
+}
+
 describe('审计守卫 M2：危险操作不得绕过确认直接执行', () => {
-  it('force-stop 直调 mutate 的出现点不超过允许清单（只降不升）', () => {
+  it('force-stop 与 stop-all 直调 mutate 的出现点不超过允许清单（只降不升）', () => {
     const actual: Record<string, number> = {}
-    // 匹配任意 <Button ...>（支持多行和任意属性序）同时含 variant="danger" 且 onClick 直调 forceStopMutation.mutate()
-    const re = /<Button\b[^>]*>/g
+    // 匹配任意 <Button ...>（支持多行、任意属性序、带参箭头/防冒泡/方法引用）同时含 variant="danger"
+    // 且 onClick 中引用 forceStopMutation.mutate 或 stopAllMutation.mutate
+    const directDangerMutateRe = /onClick=\{[\s\S]*?\b(?:forceStopMutation|stopAllMutation)\.mutate\b/
     for (const f of walkSources()) {
       let n = 0
-      for (const m of f.content.matchAll(re)) {
-        const tag = m[0]
-        if (/variant="danger"/.test(tag) && /onClick=\{\(\)\s*=>\s*forceStopMutation\.mutate\(/.test(tag)) {
+      for (const tag of extractButtonOpeningTags(f.content)) {
+        if (/variant="danger"/.test(tag) && directDangerMutateRe.test(tag)) {
           n++
         }
       }
@@ -194,13 +256,13 @@ describe('审计守卫 M2：危险操作不得绕过确认直接执行', () => {
       const allow = DANGER_MUTATE_ALLOWLIST[file]
       if (!allow) {
         errors.push(
-          `${file}: 新增「danger 按钮直调 forceStopMutation」${count} 处，禁止——` +
-            'SIGKILL 必须先经确认弹窗（规格 §4.1；建议走统一 confirmThenMutate）',
+          `${file}: 新增「danger 按钮直调 forceStopMutation/stopAllMutation」${count} 处，禁止——` +
+            'SIGKILL / 停止全部必须先经共享确认弹窗（规格 §2.9.3 / §4.1）',
         )
         continue
       }
       if (count > allow.max) {
-        errors.push(`${file}: 无确认 force-stop ${count} 处 > 上限 ${allow.max}（${allow.reason}）`)
+        errors.push(`${file}: 无确认危险操作 ${count} 处 > 上限 ${allow.max}（${allow.reason}）`)
       }
       if (count < allow.max) {
         errors.push(`${file}: 已降至 ${count} 处（上限 ${allow.max}），请下调清单（${allow.reason}）`)
@@ -212,6 +274,23 @@ describe('审计守卫 M2：危险操作不得绕过确认直接执行', () => {
       }
     }
     expect(errors, errors.join('\n')).toEqual([])
+  })
+
+  it('M2 守卫解析器能准确拦截带事件参数、防冒泡、方法引用及含注释引号的危险按钮写法', () => {
+    const directDangerMutateRe = /onClick=\{[\s\S]*?\b(?:forceStopMutation|stopAllMutation)\.mutate\b/
+    const samples = [
+      `<Button variant="danger" onClick={(e) => { e.stopPropagation(); stopAllMutation.mutate() }}>Stop</Button>`,
+      `<Button variant="danger" onClick={(e) => forceStopMutation.mutate(svc.name)}>Kill</Button>`,
+      `<Button variant="danger" onClick={stopAllMutation.mutate}>Stop</Button>`,
+      `<Button variant="danger" onClick={() => { /* don't bypass */ forceStopMutation.mutate() }}>Kill</Button>`,
+    ]
+    for (const sample of samples) {
+      const tags = extractButtonOpeningTags(sample)
+      expect(tags, sample).toHaveLength(1)
+      expect(directDangerMutateRe.test(tags[0]), sample).toBe(true)
+    }
+    const safeSample = `<Button variant="danger" onClick={onConfirm}>Confirm</Button>`
+    expect(directDangerMutateRe.test(extractButtonOpeningTags(safeSample)[0])).toBe(false)
   })
 
   it('全局任务浮窗的数据源必须请求 include_recent=true（E-08-A 回归）', () => {
@@ -234,6 +313,24 @@ describe('审计守卫 M2：危险操作不得绕过确认直接执行', () => {
     for (const known of KNOWN_INCLUDE_RECENT_FALSE) {
       if (!located.includes(known)) {
         offenders.push(`${known} 已不再使用 include_recent=false —— E-08-A 已修复，请删除 KNOWN_INCLUDE_RECENT_FALSE 条目`)
+      }
+    }
+    expect(offenders, offenders.join('\n')).toEqual([])
+  })
+})
+
+describe('审计守卫 M1：扩展 env.yaml 路径构造必须收口至 lib/extension-scope.ts（F-01-01）', () => {
+  it('禁止非 lib/extension-scope.ts 裸拼 extensions/.../env.yaml（含模板与字符串拼接）', () => {
+    const ALLOWED_SSOT = 'lib/extension-scope.ts'
+    const bareEnvPathRe = /extensions\/\$\{[^}]+\}\/env\.yaml|['"]extensions\/['"]\s*\+[^\n]*env\.yaml/
+    const offenders: string[] = []
+    for (const f of walkSources()) {
+      const rel = relOf(f.path)
+      if (rel === ALLOWED_SSOT) continue
+      if (bareEnvPathRe.test(f.content)) {
+        offenders.push(
+          `${rel}: 禁止裸拼 extensions/.../env.yaml —— 必须统一调用 lib/extension-scope.ts 的 getExtensionEnvPath(name, service, envPath)`,
+        )
       }
     }
     expect(offenders, offenders.join('\n')).toEqual([])

@@ -1035,3 +1035,161 @@ func TestClassifyChange_GuardFieldsUIEnvSystemDescription(t *testing.T) {
 		t.Fatalf("expected extension_env for custom extension dir env.yaml, got %q", got)
 	}
 }
+
+// TestClassifyChange_MetaYml_A0601 验证 A-06-01：
+// meta.yml 的全局/服务级扩展变更必须与 meta.yaml 同等分类；
+// 自定义 extension_dirs（路径不含 extensions 分量）下仅含 meta.yml 时，同级 env.yaml 必须识别为 extension_env（CategoryNextRun）。
+func TestClassifyChange_MetaYml_A0601(t *testing.T) {
+	oldMeta := &config.ExtensionMeta{
+		Name:           "demo",
+		Description:    "old",
+		TimeoutSeconds: 60,
+		Entry:          "run.sh",
+		Actions:        []config.Action{{ID: "a", Label: "A"}},
+	}
+	newMeta := &config.ExtensionMeta{
+		Name:           "demo",
+		Description:    "new",
+		TimeoutSeconds: 120,
+		Entry:          "run2.sh",
+		Actions:        []config.Action{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}},
+	}
+
+	for _, metaPath := range []string{
+		"/etc/supd/extensions/demo/meta.yml",
+		"/etc/supd/services/web/extensions/demo/meta.yml",
+	} {
+		changes := ClassifyChange(metaPath, oldMeta, newMeta)
+		if len(changes) == 0 {
+			t.Fatalf("%s: expected classified changes for meta.yml, got nil", metaPath)
+		}
+		assertCategoryForField(t, changes, CategoryImmediate, "description")
+		assertCategoryForField(t, changes, CategoryImmediate, "actions")
+		assertCategoryForField(t, changes, CategoryNextRun, "timeout")
+		assertCategoryForField(t, changes, CategoryNextRun, "entry")
+	}
+
+	// 自定义 extension_dirs（不含 extensions 路径分量）下仅有 meta.yml 时，同级 env.yaml 归类为 extension_env
+	tmpDir := t.TempDir()
+	extDir := filepath.Join(tmpDir, "custom-plugins", "demo")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "meta.yml"), []byte("name: demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envPath := filepath.Join(extDir, "env.yaml")
+	if got := detectFileType(envPath); got != "extension_env" {
+		t.Fatalf("detectFileType(%q) = %q, want extension_env", envPath, got)
+	}
+	envChanges := ClassifyChange(envPath, nil, nil)
+	assertCategoryForField(t, envChanges, CategoryNextRun, "env")
+
+	// 自定义 extension_dirs 下扩展目录恰名为 "env" 且含 meta.yml 时，其同级 env.yaml 仍识别为 extension_env；
+	// 全局 env/ 目录（无 meta 文件）仍识别为 global_env。
+	envNamedExtDir := filepath.Join(tmpDir, "custom-plugins", "env")
+	if err := os.MkdirAll(envNamedExtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(envNamedExtDir, "meta.yml"), []byte("name: env\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectFileType(filepath.Join(envNamedExtDir, "env.yaml")); got != "extension_env" {
+		t.Fatalf("env-named custom extension dir env.yaml = %q, want extension_env", got)
+	}
+	globalEnvDir := filepath.Join(tmpDir, "env")
+	if err := os.MkdirAll(globalEnvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectFileType(filepath.Join(globalEnvDir, "env.yaml")); got != "global_env" {
+		t.Fatalf("global env dir env.yaml = %q, want global_env", got)
+	}
+}
+
+// TestReloadManager_ClearPendingChangesIfOlderThan_A0602 验证 A-06-02 单元不变量：
+//   - 连续两次修改同一字段（mergeUniqueChanges 去重后长度不变）也必须递增 Seq；
+//   - ClearPendingChangesIfOlderThan(svc, oldSeq) 返回 false 且保留新变更，传 newSeq 返回 true 并清除；
+//   - Reload 2 未改动 svcA（仅改 svcB 即时字段或 svcB 待生效字段）时，快照仍完整携带 svcA 代次，且清除互不干扰。
+func TestReloadManager_ClearPendingChangesIfOlderThan_A0602(t *testing.T) {
+	rm := NewReloadManager(NewDiscovery("/etc/supd", "/var/log/supd"))
+
+	makeSvcDisc := func(cmdA, cmdB, descB string) *DiscoveryResult {
+		return &DiscoveryResult{
+			Services: map[string]*ServiceEntry{
+				"svcA": {
+					Name:       "svcA",
+					ConfigPath: "/etc/supd/services/svcA/service.yaml",
+					Config:     &config.ServiceConfig{Name: "svcA", Command: []string{cmdA}},
+				},
+				"svcB": {
+					Name:       "svcB",
+					ConfigPath: "/etc/supd/services/svcB/service.yaml",
+					Config:     &config.ServiceConfig{Name: "svcB", Command: []string{cmdB}, Description: descB},
+				},
+			},
+		}
+	}
+
+	d1 := makeSvcDisc("v1", "b1", "old")
+	d2 := makeSvcDisc("v2", "b1", "old")
+	d3 := makeSvcDisc("v3", "b1", "old")
+	d4 := makeSvcDisc("v3", "b1", "new-desc-only")
+	d5 := makeSvcDisc("v3", "b2", "new-desc-only")
+
+	// 1) Reload 1: svcA command v1->v2 => Seq=1
+	rm.Reload(d1, d2)
+	seq1 := rm.GetPendingSeq("svcA")
+	if seq1 != 1 || d2.PendingSeq("svcA") != 1 {
+		t.Fatalf("after Reload 1: rm.GetPendingSeq=%d d2.PendingSeq=%d, want 1", seq1, d2.PendingSeq("svcA"))
+	}
+	// 初始快照 d1.PendingSeq==0 绝不可误清 Seq=1
+	if cleared := rm.ClearPendingChangesIfOlderThan("svcA", d1.PendingSeq("svcA")); cleared || !rm.HasPendingChanges("svcA") {
+		t.Fatalf("ClearPendingChangesIfOlderThan(0) must preserve Seq=1, cleared=%v has=%v", cleared, rm.HasPendingChanges("svcA"))
+	}
+
+	// 2) Reload 2: 再次修改 svcA 同一字段 command v2->v3 => Seq 必须递增为 2
+	rm.Reload(d2, d3)
+	seq2 := rm.GetPendingSeq("svcA")
+	if seq2 <= seq1 || d3.PendingSeq("svcA") != seq2 {
+		t.Fatalf("same-field repeated edit must increment Seq: seq1=%d seq2=%d d3.Seq=%d", seq1, seq2, d3.PendingSeq("svcA"))
+	}
+	// 旧快照 d2 (seq1) 不可清除 seq2
+	if cleared := rm.ClearPendingChangesIfOlderThan("svcA", d2.PendingSeq("svcA")); cleared || !rm.HasPendingChanges("svcA") {
+		t.Fatalf("d2(seq=%d) must not clear seq=%d", seq1, seq2)
+	}
+
+	// 3) Reload 3: 仅修改 svcB 即时字段（本次 allPending 为空），d4 仍须携带 svcA 的 seq2（Trap 2）
+	rm.Reload(d3, d4)
+	if d4.PendingSeq("svcA") != seq2 {
+		t.Fatalf("d4.PendingSeq(svcA) = %d, want preserved %d when Reload 3 has no new pending", d4.PendingSeq("svcA"), seq2)
+	}
+
+	// 4) Reload 4: 修改 svcB command（svcA 未动），d5 同时携带 svcA:seq2 与 svcB:seq3
+	rm.Reload(d4, d5)
+	seqB := rm.GetPendingSeq("svcB")
+	if seqB <= seq2 || d5.PendingSeq("svcA") != seq2 || d5.PendingSeq("svcB") != seqB {
+		t.Fatalf("d5 seqs mismatch: svcA=%d(want %d) svcB=%d(want %d)", d5.PendingSeq("svcA"), seq2, d5.PendingSeq("svcB"), seqB)
+	}
+	if snap := rm.SnapshotPendingSeqs(); snap["svcA"] != seq2 || snap["svcB"] != seqB {
+		t.Fatalf("SnapshotPendingSeqs = %v, want svcA:%d svcB:%d", snap, seq2, seqB)
+	}
+
+	// 按 d5 快照清除 svcA：必须成功清除 svcA 且不影响 svcB
+	if cleared := rm.ClearPendingChangesIfOlderThan("svcA", d5.PendingSeq("svcA")); !cleared {
+		t.Fatal("expected ClearPendingChangesIfOlderThan(svcA, seq2) to succeed")
+	}
+	if rm.HasPendingChanges("svcA") {
+		t.Fatal("expected svcA pending change cleared")
+	}
+	if !rm.HasPendingChanges("svcB") {
+		t.Fatal("clearing svcA must not affect svcB pending change")
+	}
+	// 对已无待生效记录的服务调用应幂等返回 true
+	if cleared := rm.ClearPendingChangesIfOlderThan("svcA", 0); !cleared {
+		t.Fatal("expected idempotent true when no pending change exists")
+	}
+	// GetPendingChanges 返回的副本应携带 Seq
+	if pcs := rm.GetPendingChanges("svcB"); len(pcs) != 1 || pcs[0].Seq != seqB {
+		t.Fatalf("GetPendingChanges(svcB) = %+v, want Seq=%d", pcs, seqB)
+	}
+}

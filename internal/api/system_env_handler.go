@@ -196,7 +196,7 @@ func (p *CoreVirtualSystemProvider) buildItem(se *watch.SystemEntry, boundServic
 		Mounts:              []string{},
 		BoundServices:       boundServices,
 		DiskUsageBytes:      p.getCachedDirSize(se.Name, se.RootFSPath),
-		ParseError:          se.ParseError,
+		ParseError:          config.SanitizeBaseDir(p.BaseDir, se.ParseError),
 	}
 	if p.GetOrphanCounts != nil {
 		item.OrphanCount = p.GetOrphanCounts()[se.Name]
@@ -283,7 +283,7 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
 	}
 	if err := config.ValidateRootFSSymlink(filepath.Join(sysDir, "rootfs")); err != nil {
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, p.sanitizeSystemErr(err))
 	}
 
 	data, err := yaml.Marshal(sc)
@@ -347,7 +347,7 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 
 	// A-11-01：克隆前先校验源 rootfs 软链安全性，再拷贝至 staging 目录并原子重命名，消除 fsnotify 暴露窗与无效 I/O
 	if err := config.ValidateRootFSSymlink(filepath.Join(srcDir, "rootfs")); err != nil {
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, p.sanitizeSystemErr(err))
 	}
 
 	systemsRoot := filepath.Join(p.BaseDir, "systems")
@@ -366,7 +366,7 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("clone system failed: %v", err))
 	}
 	if err := config.ValidateRootFSSymlink(filepath.Join(stagingDir, "rootfs")); err != nil {
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, p.sanitizeSystemErr(err, [2]string{stagingDir, "<staging>"}))
 	}
 
 	dstCfg := *srcCfg
@@ -395,15 +395,7 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 		if _, statErr := os.Lstat(dstDir); statErr == nil {
 			return nil, errors.NewServiceError(errors.ErrSystemExists, fmt.Sprintf("system %q already exists", dstName))
 		}
-		errMsg := err.Error()
-		errMsg = strings.ReplaceAll(errMsg, stagingDir, "<staging>")
-		errMsg = strings.ReplaceAll(errMsg, dstDir, "<target>")
-		if p.BaseDir != "" {
-			errMsg = strings.ReplaceAll(errMsg, strings.TrimSuffix(p.BaseDir, "/")+"/", "")
-			if p.BaseDir != "/" {
-				errMsg = strings.ReplaceAll(errMsg, p.BaseDir, "<workdir>")
-			}
-		}
+		errMsg := p.sanitizeSystemErr(err, [2]string{stagingDir, "<staging>"}, [2]string{dstDir, "<target>"})
 		return nil, errors.NewServiceError(errors.ErrInternal, fmt.Sprintf("commit cloned system failed: %s", errMsg))
 	}
 	committed = true
@@ -455,6 +447,53 @@ func (p *CoreVirtualSystemProvider) ImportSystem(name, description, filename str
 	return p.importSystemFromArchiveFile(name, description, tmpPath)
 }
 
+// sanitizeSystemErr 脱敏对外错误消息中的临时/staging 绝对与物理路径及宿主机 BaseDir 前缀。
+// 所有替换项（原值、Abs、EvalSymlinks）按模式长度降序替换，避免短相对路径先破坏完整绝对路径前缀。
+func (p *CoreVirtualSystemProvider) sanitizeSystemErr(err error, replacements ...[2]string) string {
+	if err == nil {
+		return ""
+	}
+	type repItem struct {
+		pattern     string
+		placeholder string
+	}
+	seen := make(map[string]struct{}, len(replacements)*3)
+	items := make([]repItem, 0, len(replacements)*3)
+	add := func(pat, placeholder string) {
+		clean := filepath.Clean(pat)
+		if clean == "" || clean == "/" || clean == "." {
+			return
+		}
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		items = append(items, repItem{pattern: clean, placeholder: placeholder})
+	}
+	for _, pair := range replacements {
+		if pair[0] == "" {
+			continue
+		}
+		add(pair[0], pair[1])
+		if absPat, aerr := filepath.Abs(pair[0]); aerr == nil {
+			add(absPat, pair[1])
+			if realPat, rerr := filepath.EvalSymlinks(absPat); rerr == nil {
+				add(realPat, pair[1])
+			}
+		} else if realPat, rerr := filepath.EvalSymlinks(pair[0]); rerr == nil {
+			add(realPat, pair[1])
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return len(items[i].pattern) > len(items[j].pattern)
+	})
+	msg := err.Error()
+	for _, item := range items {
+		msg = strings.ReplaceAll(msg, item.pattern, item.placeholder)
+	}
+	return config.SanitizeBaseDir(p.BaseDir, msg)
+}
+
 func detectArchiveExt(filename string) string {
 	lower := strings.ToLower(filename)
 	for _, candidate := range []string{".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar"} {
@@ -471,6 +510,11 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	}
 	sysDir := filepath.Join(p.BaseDir, "systems", name)
 	rootfsDir := filepath.Join(sysDir, "rootfs")
+	// H-06-01: 创建目录与解压前先校验目标 rootfs 祖先路径安全性，与 CLI runSysImport 对齐，
+	// 防止 systems/ 被软链到核心目录禁区或断链时误向宿主机目录写入 staging 文件。
+	if err := config.ValidateRootFSSymlink(rootfsDir); err != nil {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, p.sanitizeSystemErr(err))
+	}
 	systemsRoot := filepath.Dir(sysDir)
 	if err := os.MkdirAll(systemsRoot, 0755); err != nil {
 		return nil, errors.NewServiceError(errors.ErrInternal, "prepare systems directory failed")
@@ -491,17 +535,11 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	if err := archive.ExtractRootFSArchive(tmpPath, stagingRootfs); err != nil {
 		_ = os.RemoveAll(stagingDir)
 		slog.Warn("extract rootfs archive failed", "system", name, "error", err)
-		errMsg := err.Error()
-		if tmpPath != "" {
-			errMsg = strings.ReplaceAll(errMsg, tmpPath, "<upload>")
-		}
-		if stagingRootfs != "" {
-			errMsg = strings.ReplaceAll(errMsg, stagingRootfs, "<rootfs>")
-		}
-		if p.BaseDir != "" {
-			errMsg = strings.ReplaceAll(errMsg, strings.TrimSuffix(p.BaseDir, "/")+"/", "")
-			errMsg = strings.ReplaceAll(errMsg, p.BaseDir, "<workdir>")
-		}
+		errMsg := p.sanitizeSystemErr(err,
+			[2]string{tmpPath, "<upload>"},
+			[2]string{stagingRootfs, "<rootfs>"},
+			[2]string{stagingDir, "<staging>"},
+		)
 		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("extract rootfs archive failed: %s", errMsg))
 	}
 
@@ -529,7 +567,10 @@ func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, descriptio
 	// A-11-01：在原子 rename 进入 systems/ 之前先校验 staging rootfs 软链安全性
 	if err := config.ValidateRootFSSymlink(filepath.Join(stagingDir, "rootfs")); err != nil {
 		_ = os.RemoveAll(stagingDir)
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, err.Error())
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, p.sanitizeSystemErr(err,
+			[2]string{stagingRootfs, "<rootfs>"},
+			[2]string{stagingDir, "<staging>"},
+		))
 	}
 	if err := os.Rename(stagingDir, sysDir); err != nil {
 		_ = os.RemoveAll(stagingDir)

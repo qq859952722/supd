@@ -1,12 +1,14 @@
 package core
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
+	supderr "github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -185,5 +187,65 @@ func TestBuildServiceIsolationSpec_RelativeRwMountWithDotAndExt_A11_01(t *testin
 	}
 	if _, err := os.Stat(filepath.Join(svcDir, "app.conf")); !os.IsNotExist(err) {
 		t.Fatalf("expected app.conf skipped when target is regular file, got err=%v", err)
+	}
+}
+
+// TestBuildServiceIsolationSpec_RejectsForbiddenRootFSOnCachedSystem_H0601 验证缓存快照路径 TOCTOU 复验：
+// 即使 opts.Systems 已缓存合法元数据，磁盘 rootfs 被篡改为指向 /etc 或断链软链时也必须拦截返回 ErrServiceConfigInvalid。
+func TestBuildServiceIsolationSpec_RejectsForbiddenRootFSOnCachedSystem_H0601(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"symlink_etc", "/etc"},
+		{"broken_symlink", "/nonexistent-supd-h0601-target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			svcDir := filepath.Join(baseDir, "services", "svc1")
+			sysDir := filepath.Join(baseDir, "systems", "deb12")
+			if err := os.MkdirAll(svcDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(sysDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			rootfsPath := filepath.Join(sysDir, "rootfs")
+			if err := os.Symlink(tc.target, rootfsPath); err != nil {
+				t.Fatal(err)
+			}
+
+			entry := &watch.ServiceEntry{
+				Name:       "svc1",
+				ConfigPath: filepath.Join(svcDir, "service.yaml"),
+				Config: &config.ServiceConfig{
+					Name:    "svc1",
+					Command: config.CommandArgs{"/bin/true"},
+					System:  "deb12",
+				},
+			}
+			sysEntry := &watch.SystemEntry{
+				Name:       "deb12",
+				ConfigPath: filepath.Join(sysDir, "system.yaml"),
+				RootFSPath: rootfsPath,
+				Config:     &config.SystemConfig{Name: "deb12"},
+			}
+
+			_, _, err := BuildServiceIsolationSpec(ServiceLaunchOptions{
+				BaseDir:      baseDir,
+				ServiceEntry: entry,
+				Systems:      map[string]*watch.SystemEntry{"deb12": sysEntry},
+			})
+			if err == nil {
+				t.Fatalf("expected ErrServiceConfigInvalid for cached system with %s, got nil", tc.name)
+			}
+			var svcErr *supderr.ServiceError
+			if !errors.As(err, &svcErr) || svcErr.Code != supderr.ErrServiceConfigInvalid {
+				t.Fatalf("err = %v, want ServiceError with code %s", err, supderr.ErrServiceConfigInvalid)
+			}
+			if strings.Contains(err.Error(), baseDir) {
+				t.Fatalf("BuildServiceIsolationSpec error leaks host BaseDir %q: %v", baseDir, err)
+			}
+		})
 	}
 }

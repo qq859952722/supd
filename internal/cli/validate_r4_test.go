@@ -196,3 +196,50 @@ func TestValidateServicesAndExtensions_SystemsBackupAndEscapingSymlink(t *testin
 		t.Fatalf("expected escaping symlink error for systems/evil-sys, got: %v", r.Errors)
 	}
 }
+
+// H-06-01 回归：supd validate 目录模式中，断链 rootfs 软链应优先报精确软链解析错误（而非含糊的 missing rootfs directory），
+// 而普通缺失 rootfs 目录继续报 missing rootfs directory。
+func TestValidateServicesAndExtensions_BrokenRootFSSymlink_H0601(t *testing.T) {
+	baseDir := t.TempDir()
+
+	brokenSys := filepath.Join(baseDir, "systems", "broken-sys")
+	if err := os.MkdirAll(brokenSys, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenSys, "system.yaml"), []byte("name: broken-sys\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent-supd-h0601-validate-target", filepath.Join(brokenSys, "rootfs")); err != nil {
+		t.Fatal(err)
+	}
+
+	missingSys := filepath.Join(baseDir, "systems", "missing-sys")
+	if err := os.MkdirAll(missingSys, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(missingSys, "system.yaml"), []byte("name: missing-sys\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var r ValidateResult
+	count := validateServicesAndExtensionsAt(baseDir, nil, &r)
+	if count != 0 {
+		t.Fatalf("expected 0 valid systems, got %d", count)
+	}
+
+	var brokenErr, missingErr string
+	for _, e := range r.Errors {
+		if strings.Contains(e, "broken-sys") {
+			brokenErr = e
+		}
+		if strings.Contains(e, "missing-sys") {
+			missingErr = e
+		}
+	}
+	if brokenErr == "" || strings.Contains(brokenErr, "missing rootfs directory") || !strings.Contains(brokenErr, "invalid virtual system rootfs") {
+		t.Fatalf("broken-sys error = %q, want specific invalid rootfs symlink error (not 'missing rootfs directory')", brokenErr)
+	}
+	if missingErr == "" || !strings.Contains(missingErr, "missing rootfs directory") {
+		t.Fatalf("missing-sys error = %q, want 'missing rootfs directory'", missingErr)
+	}
+}

@@ -19,7 +19,7 @@ interface EventsResponse {
   has_more: boolean
 }
 
-const eventTypeVariant: Record<string, 'default' | 'success' | 'warning' | 'danger' | 'info'> = {
+const eventTypeVariant: Record<string, 'default' | 'success' | 'warning' | 'danger' | 'info' | 'secondary'> = {
   service_state: 'info',
   service_died: 'danger',
   service_ready: 'success',
@@ -28,7 +28,7 @@ const eventTypeVariant: Record<string, 'default' | 'success' | 'warning' | 'dang
   extension_started: 'info',
   extension_completed: 'success',
   extension_failed: 'danger',
-  extension_canceled: 'secondary' as unknown as 'default',
+  extension_canceled: 'secondary',
   extension_timeout: 'warning',
   cron_triggered: 'info',
   config_reloaded: 'success',
@@ -36,7 +36,7 @@ const eventTypeVariant: Record<string, 'default' | 'success' | 'warning' | 'dang
   system_resource_warning: 'warning',
 }
 
-function getEventVariant(type: string): 'default' | 'success' | 'warning' | 'danger' | 'info' {
+function getEventVariant(type: string): 'default' | 'success' | 'warning' | 'danger' | 'info' | 'secondary' {
   return eventTypeVariant[type] ?? 'default'
 }
 

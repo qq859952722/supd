@@ -144,10 +144,16 @@ func (s *Store) StoreError() *StoreError {
 	return nil
 }
 
+// isExpectedBusinessError 判断是否为非存储故障的预期业务错误。
+// 此类错误由调用方正常映射业务状态码（如 404），不得计入 store_unavailable 连续失败，
+// 也不得在 writer.execute 中触发 recordSuccess 误清除真实存储故障态。
+func isExpectedBusinessError(err error) bool {
+	return errors.Is(err, errRunNotFound) || errors.Is(err, ErrTopicNotFound)
+}
+
 // recordFailure 由 writer goroutine 调用：写命令失败，连续计数 +1。
 func (s *Store) recordFailure(err error) {
-	// A-10-02: 预期业务错误 errRunNotFound 不应计入 store_unavailable 连续失败
-	if errors.Is(err, errRunNotFound) {
+	if isExpectedBusinessError(err) {
 		return
 	}
 	s.failMu.Lock()

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
+	"github.com/supdorg/supd/internal/core"
 )
 
 func TestOrphanGuard_ScanInternal_InactiveAndCanceled(t *testing.T) {
@@ -140,4 +141,66 @@ func TestOrphanGuard_IgnoreAndUnignoreMatchesCommAndClearsAutoReap(t *testing.T)
 			st.tree.Ignored, st.tree.IgnoreReason)
 	}
 	g.mu.Unlock()
+}
+
+// TestOrphanGuard_IgnoresDeadServiceMetaInActivePGIDs_B0102 验证 B-01-02 终审 sink：
+// 处于 failed/down/pending 终态的 ServiceMeta 即使仍携带非零 PID/PGID，
+// isServiceMetaActive 必须返回 false，不计入 activePGIDs 与 managedRoots，
+// 同时兼容单测中未填 State（""）与活跃态。
+func TestOrphanGuard_IgnoresDeadServiceMetaInActivePGIDs_B0102(t *testing.T) {
+	inactiveCases := []ServiceMeta{
+		{Name: "failed-svc", State: core.StateFailed, PID: 12345, PGID: 12345},
+		{Name: "down-svc", State: core.StateDown, PID: 12345, PGID: 12345},
+		{Name: "pending-svc", State: core.StatePending, PID: 12345, PGID: 12345},
+		{Name: "zero-pid", State: core.StateUp, PID: 0, PGID: 12345},
+	}
+	for _, sm := range inactiveCases {
+		if isServiceMetaActive(sm) {
+			t.Fatalf("isServiceMetaActive(%+v) = true, want false", sm)
+		}
+	}
+
+	activeCases := []ServiceMeta{
+		{Name: "up-svc", State: core.StateUp, PID: 12345, PGID: 12345},
+		{Name: "ready-svc", State: core.StateReady, PID: 12345, PGID: 12345},
+		{Name: "starting-svc", State: core.StateStarting, PID: 12345, PGID: 12345},
+		{Name: "stopping-svc", State: core.StateStopping, PID: 12345, PGID: 12345},
+		{Name: "compat-empty-state", State: "", PID: 12345, PGID: 12345},
+	}
+	for _, sm := range activeCases {
+		if !isServiceMetaActive(sm) {
+			t.Fatalf("isServiceMetaActive(%+v) = false, want true", sm)
+		}
+	}
+
+	// 端到端 sink 验证：将自身进程挂到 StateFailed 的 ServiceMeta 下，scanInternal 不得将其视为活跃受管进程（不写入 mountNSOwners）
+	g := NewOrphanGuard(t.TempDir(), config.OrphanGuardConfig{
+		Mode:           "enabled",
+		ConfirmSeconds: 1,
+		AutoAction:     "observe",
+	}, NewProcessSnapshotEngine(), OrphanGuardHooks{
+		GetServices: func() map[string]ServiceMeta {
+			return map[string]ServiceMeta{
+				"dead-iso": {
+					Name:         "dead-iso",
+					State:        core.StateFailed,
+					PID:          os.Getpid(),
+					PGID:         os.Getpid(),
+					MountNSInode: 999888777,
+				},
+			}
+		},
+	})
+	g.mu.Lock()
+	g.active = true
+	g.mu.Unlock()
+
+	_ = g.scanInternal(context.Background(), true, false)
+
+	g.mu.Lock()
+	_, registered := g.mountNSOwners[999888777]
+	g.mu.Unlock()
+	if registered {
+		t.Fatal("failed ServiceMeta must not register MountNSOwner or enter active managed set")
+	}
 }

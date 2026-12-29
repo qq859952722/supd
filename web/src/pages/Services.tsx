@@ -10,6 +10,7 @@ import type { ServicesResponse } from '@/types/service'
 import { ServiceCard } from '@/components/service/ServiceCard'
 import { ServiceTable } from '@/components/service/ServiceTable'
 import { ServiceForm, type ServiceConfig } from '@/components/service/ServiceForm'
+import { StopAllConfirmDialog } from '@/components/service/StopAllConfirmDialog'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Badge } from '@/components/ui/Badge'
@@ -68,6 +69,7 @@ export function Services() {
   const [statusFilter, setStatusFilter] = useState<string>('')
   const [sortBy, setSortBy] = useState<'name' | 'status'>('name')
   const [searchQuery, setSearchQuery] = useState('')
+  const [showStopConfirm, setShowStopConfirm] = useState(false)
 
   // E-01-001 / G-03-2 修复：服务列表轮询对齐规格 10s（操作后由 invalidateQueries 即时刷新）
   const { data, isLoading, isError } = useQuery({
@@ -147,6 +149,7 @@ export function Services() {
     onSuccess: () => {
       toast.success('已发送停止全部指令')
       queryClient.invalidateQueries({ queryKey: ['services-list'] })
+      setShowStopConfirm(false)
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '停止全部失败')) },
   })
@@ -362,7 +365,7 @@ export function Services() {
         <Button
           variant="danger"
           size="sm"
-          onClick={() => stopAllMutation.mutate()}
+          onClick={() => setShowStopConfirm(true)}
           disabled={stopAllMutation.isPending}
         >
           <Square className="h-3.5 w-3.5" />
@@ -512,6 +515,12 @@ export function Services() {
           </DialogContent>
         </Dialog>
       )}
+      <StopAllConfirmDialog
+        open={showStopConfirm}
+        isPending={stopAllMutation.isPending}
+        onConfirm={() => stopAllMutation.mutate()}
+        onClose={() => setShowStopConfirm(false)}
+      />
     </div>
   )
 }

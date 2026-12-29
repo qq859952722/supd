@@ -17,6 +17,7 @@ import (
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
+	"github.com/supdorg/supd/internal/watch"
 )
 
 // ---- fake ExtensionProvider（嵌入接口以满足契约，仅覆盖测试所需方法）----
@@ -387,8 +388,8 @@ func TestCreateExtension(t *testing.T) {
 func TestUpdateExtension(t *testing.T) {
 	fp := &fakeExtensionProvider{
 		exts: map[string]*ExtensionInfo{
-			"ext-a":   {Name: "ext-a", Version: "1.0", Enabled: true, Meta: &config.ExtensionMeta{Name: "ext-a", Entry: "run.sh"}},
-			"ext-nil": {Name: "ext-nil", Version: "1.0", Enabled: true, Meta: nil},
+			"ext-a":   {Name: "ext-a", Version: "1.0.0", Enabled: true, Meta: &config.ExtensionMeta{Name: "ext-a", Version: "1.0.0", Entry: "run.sh", TimeoutSeconds: 600, Concurrency: "replace"}},
+			"ext-nil": {Name: "ext-nil", Version: "1.0.0", Enabled: true, Meta: nil},
 		},
 	}
 	server := newExtensionTestServer(t, fp)
@@ -412,10 +413,10 @@ func TestUpdateExtension(t *testing.T) {
 		t.Errorf("partial update should have toggled enabled to false, got true")
 	}
 
-	// 部分更新：existing.Meta == nil → 200（直接透传，不报错）
+	// 部分更新：existing.Meta == nil（损坏态）→ 必须返回 422，禁止空壳覆盖 meta.yaml（D-07-01）
 	resp = doAPICall(t, server, http.MethodPut, "/api/extensions/ext-nil", partial)
-	if resp.Code != http.StatusOK {
-		t.Errorf("PUT partial nil meta: expected 200, got %d", resp.Code)
+	if resp.Code != http.StatusUnprocessableEntity {
+		t.Errorf("PUT partial nil meta: expected 422, got %d (body: %s)", resp.Code, resp.Body.String())
 	}
 
 	// 部分更新：不存在 → 404
@@ -439,6 +440,146 @@ func TestUpdateExtension(t *testing.T) {
 	resp = doAPICall(t, server, http.MethodPut, "/api/extensions/ext-a", full)
 	if resp.Code != http.StatusInternalServerError {
 		t.Errorf("PUT update err: expected 500, got %d", resp.Code)
+	}
+}
+
+// TestUpdateExtension_D0701_FailClosedAndRepair 验证 D-07-01：
+// 1. 损坏 meta.yaml（Meta==nil, ParseError!=""）发起部分更新返回 422，且磁盘原字节零修改；
+// 2. 损坏态发起合法完整更新返回 200、修复落盘，且 GET 立即清空 ConfigErrors；
+// 3. existing.Meta!=nil 但缺少 Version/不合法时发部分更新无旁路，返回 422 且不写盘；
+// 4. 服务级端点 PUT /api/services/{name}/extensions/{ext} 拒绝 body.name != path ext（400）且不写盘。
+func TestUpdateExtension_D0701_FailClosedAndRepair(t *testing.T) {
+	baseDir := t.TempDir()
+
+	// 1) 损坏的全局扩展 meta.yaml
+	brokenDir := filepath.Join(baseDir, "extensions", "broken")
+	if err := os.MkdirAll(brokenDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	brokenOrig := []byte("name: broken\nversion: [\n")
+	brokenMetaPath := filepath.Join(brokenDir, "meta.yaml")
+	if err := os.WriteFile(brokenMetaPath, brokenOrig, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Meta 非 nil 但 Version 为空（用于验证移除 existing.Meta.Version != "" 旁路）
+	noVerDir := filepath.Join(baseDir, "extensions", "nover")
+	if err := os.MkdirAll(noVerDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	noVerOrig := []byte("name: nover\nentry: run.sh\n")
+	noVerMetaPath := filepath.Join(noVerDir, "meta.yaml")
+	if err := os.WriteFile(noVerMetaPath, noVerOrig, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3) 合法服务级扩展（验证兄弟端点 name 一致性校验）
+	svcDir := filepath.Join(baseDir, "services", "svc-a")
+	svcExtDir := filepath.Join(svcDir, "extensions", "ext-a")
+	if err := os.MkdirAll(svcExtDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, "service.yaml"), []byte("name: svc-a\nversion: \"1.0.0\"\ncommand:\n  - sleep\n  - \"10\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	svcExtOrig := []byte("name: ext-a\nversion: \"1.0.0\"\nentry: run.sh\ntimeout_seconds: 600\nconcurrency: replace\n")
+	svcExtMetaPath := filepath.Join(svcExtDir, "meta.yaml")
+	if err := os.WriteFile(svcExtMetaPath, svcExtOrig, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	disc := watch.NewDiscovery(baseDir, filepath.Join(baseDir, "logs")).Scan()
+	// 手动注入 Meta 非 nil 但 Version 为空的条目，覆盖历史旁路分支
+	disc.GlobalExts["nover"] = &watch.ExtensionEntry{
+		Name:       "nover",
+		ConfigPath: noVerMetaPath,
+		Meta:       &config.ExtensionMeta{Name: "nover", Entry: "run.sh"},
+	}
+
+	provider := &CoreExtensionProvider{Discovery: disc, BaseDir: baseDir}
+	server := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
+	server.extProvider = provider
+	server.pathValidator = NewPathValidator(baseDir)
+	server.eventRing = NewEventRingBuffer(200)
+
+	// 场景 1：损坏态部分更新 → 422 SERVICE_CONFIG_INVALID，磁盘原字节一字未改
+	resp := doAPICall(t, server, http.MethodPut, "/api/extensions/broken", []byte(`{"enabled":false}`))
+	if resp.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("broken partial update: expected 422, got %d (body: %s)", resp.Code, resp.Body.String())
+	}
+	if !bytes.Contains(resp.Body.Bytes(), []byte(errors.ErrServiceConfigInvalid)) {
+		t.Errorf("broken partial update: expected error code %s, body: %s", errors.ErrServiceConfigInvalid, resp.Body.String())
+	}
+	gotBroken, err := os.ReadFile(brokenMetaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBroken, brokenOrig) {
+		t.Fatalf("broken meta.yaml was overwritten!\nwant: %q\ngot:  %q", brokenOrig, gotBroken)
+	}
+
+	// 场景 2：existing.Meta != nil 且 Version == "" 发部分更新 → 422 且不写盘
+	resp = doAPICall(t, server, http.MethodPut, "/api/extensions/nover", []byte(`{"enabled":false}`))
+	if resp.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("nover partial update: expected 422, got %d (body: %s)", resp.Code, resp.Body.String())
+	}
+	gotNoVer, err := os.ReadFile(noVerMetaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotNoVer, noVerOrig) {
+		t.Fatalf("nover meta.yaml was overwritten!\nwant: %q\ngot:  %q", noVerOrig, gotNoVer)
+	}
+
+	// 场景 3：损坏态经合法完整更新修复 → 200，落盘成功且 GET 清零 ConfigErrors
+	repairBody, _ := json.Marshal(config.ExtensionMeta{
+		Name:           "broken",
+		Version:        "1.0.0",
+		Entry:          "run.sh",
+		TimeoutSeconds: 600,
+		Concurrency:    "replace",
+		Actions:        []config.Action{{ID: "run", Label: "Run"}},
+	})
+	resp = doAPICall(t, server, http.MethodPut, "/api/extensions/broken", repairBody)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("broken full repair: expected 200, got %d (body: %s)", resp.Code, resp.Body.String())
+	}
+	getResp := doAPICall(t, server, http.MethodGet, "/api/extensions/broken", nil)
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("GET repaired broken: expected 200, got %d (body: %s)", getResp.Code, getResp.Body.String())
+	}
+	var detail ExtensionDetail
+	if err := json.Unmarshal(getResp.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if len(detail.ConfigErrors) != 0 {
+		t.Errorf("repaired broken extension should have 0 config_errors, got %v", detail.ConfigErrors)
+	}
+	if detail.Config == nil || detail.Config.Version != "1.0.0" {
+		t.Errorf("repaired broken extension should have parsed Config, got %+v", detail.Config)
+	}
+	if entry := provider.getDiscovery().GlobalExts["broken"]; entry == nil || entry.ParseError != "" {
+		t.Errorf("refreshDiscoveryMeta should clear stale ParseError, got %+v", entry)
+	}
+
+	// 场景 4：服务级兄弟端点 name 不一致 → 400 且磁盘原字节不变
+	mismatchBody, _ := json.Marshal(config.ExtensionMeta{
+		Name:           "other",
+		Version:        "2.0.0",
+		Entry:          "run.sh",
+		TimeoutSeconds: 600,
+		Concurrency:    "replace",
+	})
+	resp = doAPICall(t, server, http.MethodPut, "/api/services/svc-a/extensions/ext-a", mismatchBody)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("service ext name mismatch: expected 400, got %d (body: %s)", resp.Code, resp.Body.String())
+	}
+	gotSvcExt, err := os.ReadFile(svcExtMetaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotSvcExt, svcExtOrig) {
+		t.Fatalf("service ext meta.yaml was overwritten on name mismatch!\nwant: %q\ngot:  %q", svcExtOrig, gotSvcExt)
 	}
 }
 

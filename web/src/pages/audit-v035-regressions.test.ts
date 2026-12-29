@@ -97,6 +97,17 @@ triggers:
         { event: 'post_start', action: 'init' },
       ])
     })
+
+    it('E-03-01: 非法 concurrency（debounce:Ns / 0s / 3601s / 1.5s）必须 throw 拒绝，合法 debounce:15s 正常输出', () => {
+      for (const bad of ['debounce:Ns', 'debounce:0s', 'debounce:3601s', 'debounce:1.5s', 'invalid']) {
+        const form = { ...initialFormState, name: 'bad-ext', entry: 'run.sh', concurrency: bad }
+        expect(() => buildCreateExtensionPayload(form), `should reject ${bad}`).toThrow('并发策略无效')
+      }
+
+      const okForm = { ...initialFormState, name: 'ok-ext', entry: 'run.sh', concurrency: 'debounce:15s' }
+      const payload = buildCreateExtensionPayload(okForm) as { concurrency?: string }
+      expect(payload.concurrency).toBe('debounce:15s')
+    })
   })
 
   describe('F-06-01: Settings validateSettingsBeforeSave 与后端严格一致', () => {

@@ -64,11 +64,14 @@ function Wrapper() {
   )
 }
 
+let currentYaml = INITIAL_YAML
+
 beforeEach(() => {
   vi.clearAllMocks()
+  currentYaml = INITIAL_YAML
   mockApiGet.mockImplementation((path: string) => {
     if (path === '/api/files') {
-      return Promise.resolve({ path: 'extensions/demo-ext/meta.yaml', content: INITIAL_YAML })
+      return Promise.resolve({ path: 'extensions/demo-ext/meta.yaml', content: currentYaml })
     }
     if (path === '/api/runtimes') {
       return Promise.resolve({ runtimes: [] })
@@ -143,5 +146,64 @@ describe('ExtensionDetail ConfigTab 身份表单交互与校验（R5-1 回归）
     expect(savedYaml).toContain('run_as_uid: 1000')
     expect(savedYaml).toContain('27')
     expect(savedYaml).toContain('100')
+  })
+
+  it('E-03-01: 加载 debounce:10s 回显并保存为 debounce:15s；非法秒数拦截切 YAML 与保存；切至防抖不写出字面量 debounce:Ns', async () => {
+    currentYaml = [
+      'name: demo-ext',
+      'version: "1.0.0"',
+      'entry: run.sh',
+      'enabled: true',
+      'concurrency: debounce:10s',
+      '',
+    ].join('\n')
+
+    render(<Wrapper />)
+
+    // 1. 回显 debounce:10s 的秒数 10
+    const secondsInput = (await screen.findByLabelText('防抖秒数')) as HTMLInputElement
+    expect(secondsInput.value).toBe('10')
+
+    // 2. 输入非法秒数 0 -> 阻止切 YAML 且阻止保存
+    fireEvent.change(secondsInput, { target: { value: '0' } })
+    expect(screen.getByText(/防抖秒数必须为 1–3600 之间的正整数/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /YAML/ }))
+    expect(screen.queryByTestId('monaco-mock')).toBeNull()
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('请先修正并发策略再切换到 YAML 模式'))
+
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+    expect(mockApiPutFile).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('并发策略无效'))
+
+    // 3. 输入超上限 5000 -> 同样拦截保存
+    fireEvent.change(secondsInput, { target: { value: '5000' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+    expect(mockApiPutFile).not.toHaveBeenCalled()
+
+    // 4. 改为合法 15 并保存 -> 写出 concurrency: debounce:15s，不含字面量 debounce:Ns
+    fireEvent.change(secondsInput, { target: { value: '15' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+    await waitFor(() => {
+      expect(mockApiPutFile).toHaveBeenCalledTimes(1)
+    })
+    const [, savedYaml] = mockApiPutFile.mock.calls[0]
+    expect(savedYaml).toContain('concurrency: debounce:15s')
+    expect(savedYaml).not.toContain('debounce:Ns')
+  })
+
+  it('E-03-01: 默认 replace 切至防抖后直接保存应写出合法 debounce:5s 而非字面量 debounce:Ns', async () => {
+    render(<Wrapper />)
+
+    const concurrencyTrigger = await screen.findByRole('button', { name: /并发策略/ })
+    fireEvent.click(concurrencyTrigger)
+    fireEvent.click(screen.getByRole('option', { name: /debounce/ }))
+
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+    await waitFor(() => {
+      expect(mockApiPutFile).toHaveBeenCalledTimes(1)
+    })
+    const [, savedYaml] = mockApiPutFile.mock.calls[0]
+    expect(savedYaml).toContain('concurrency: debounce:5s')
+    expect(savedYaml).not.toContain('debounce:Ns')
   })
 })

@@ -2,9 +2,12 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -829,5 +832,320 @@ func TestBootstrap_WriteServiceLogFallbackRespectsDisabled(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(logDir, "services", "cached-disabled")); !os.IsNotExist(err) {
 		t.Fatalf("expected no log dir when logging.enabled=false via cache, err=%v", err)
 	}
+}
+
+// TestCleanupFailedReadiness_DoesNotClobberNewerProcess 验证 B-01-01：
+// 1. 旧进程 proc1 的 cleanupFailedReadiness 不得注销新进程 proc2、删除 proc2 的 PID 文件、关闭 logger2、取消 svcCancel2 或污染 sm；
+// 2. Bootstrap.startService 在 readiness 超时路径下不得因持 LifecycleLocks 自死锁，且不触发误自动重启。
+func TestCleanupFailedReadiness_DoesNotClobberNewerProcess(t *testing.T) {
+	t.Run("stale_proc_does_not_clobber_newer", func(t *testing.T) {
+		baseDir, logDir := setupTestDir(t)
+		hub := logging.NewServiceLogHub(filepath.Join(logDir, "services"))
+		defer hub.CloseAll()
+
+		pm := NewProcessManager()
+		pm.SetPIDFileDir(baseDir)
+		locks := NewLifecycleLocks()
+		rt := NewServiceRuntime(baseDir, logDir, locks, pm, hub, RuntimeHooks{})
+
+		proc1, err := StartProcess("svc", []string{"/bin/sleep", "60"}, os.Environ(), baseDir, nil)
+		if err != nil {
+			t.Fatalf("start proc1: %v", err)
+		}
+		defer func() {
+			_ = proc1.KillProcessGroup()
+			DrainProcessPipes(proc1)
+			_, _, _ = proc1.Wait()
+		}()
+		pm.Register("svc", proc1)
+
+		logger1, err := logging.NewServiceLoggerWithHub(hub, "svc", 0, 0, true)
+		if err != nil {
+			t.Fatalf("create logger1: %v", err)
+		}
+		logger1.Start(proc1.StdoutPipe(), proc1.StderrPipe())
+		rt.SetLogger("svc", logger1)
+
+		// 模拟新世代 proc2 接管同一服务名
+		proc2, err := StartProcess("svc", []string{"/bin/sleep", "60"}, os.Environ(), baseDir, nil)
+		if err != nil {
+			t.Fatalf("start proc2: %v", err)
+		}
+		defer func() {
+			_ = proc2.KillProcessGroup()
+			DrainProcessPipes(proc2)
+			_, _, _ = proc2.Wait()
+		}()
+		pm.Register("svc", proc2)
+
+		logger2, err := logging.NewServiceLoggerWithHub(hub, "svc", 0, 0, true)
+		if err != nil {
+			t.Fatalf("create logger2: %v", err)
+		}
+		logger2.Start(proc2.StdoutPipe(), proc2.StderrPipe())
+		rt.SetLogger("svc", logger2)
+		defer rt.CloseLogger("svc")
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		rt.SetCancelFunc("svc", cancel2)
+
+		sm := NewStateMachine()
+		defer sm.Close()
+		sm.ResetTo(StateUp)
+
+		b := &Bootstrap{
+			cfg: BootstrapConfig{
+				BaseDir:        baseDir,
+				LogDir:         logDir,
+				LogHub:         hub,
+				LifecycleLocks: locks,
+				Runtime:        rt,
+			},
+			result: &BootstrapResult{
+				ProcessMgr:  pm,
+				CancelFuncs: map[string]context.CancelFunc{"svc": cancel2},
+				Loggers:     map[string]*logging.ServiceLogger{},
+			},
+			stopCh: make(chan struct{}),
+		}
+
+		// 旧世代 proc1 触发延迟 readiness 失败清理
+		b.cleanupFailedReadiness("svc", sm, proc1, "readiness timeout")
+
+		// 断言 1：proc2 仍注册在 ProcessMgr
+		gotProc, ok := pm.Get("svc")
+		if !ok || gotProc != proc2 {
+			t.Fatalf("stale cleanup clobbered ProcessMgr: got=(%v, %v), want proc2 (%p)", gotProc, ok, proc2)
+		}
+		// 断言 2：PID 文件仍存在且指向 proc2
+		rawPID, err := os.ReadFile(pidFilePath(baseDir, "svc"))
+		if err != nil {
+			t.Fatalf("stale cleanup removed proc2 PID file: %v", err)
+		}
+		var rec pidFileRecord
+		if err := json.Unmarshal(rawPID, &rec); err != nil {
+			t.Fatalf("unmarshal pid file: %v", err)
+		}
+		if rec.PID != proc2.PID() {
+			t.Fatalf("PID file has pid=%d, want proc2 pid=%d", rec.PID, proc2.PID())
+		}
+		// 断言 3：logger2 未被关闭且仍在 Runtime 中
+		if rt.GetLogger("svc") != logger2 {
+			t.Fatalf("stale cleanup detached/closed logger2 from Runtime")
+		}
+		select {
+		case <-logger2.Done():
+			t.Fatal("stale cleanup closed logger2")
+		default:
+		}
+		// 断言 4：sm 仍为 StateUp，ctx2 未被取消
+		if st := sm.Current(); st != StateUp {
+			t.Fatalf("stale cleanup mutated state machine: got %s, want %s", st, StateUp)
+		}
+		if ctx2.Err() != nil {
+			t.Fatalf("stale cleanup canceled proc2 context: %v", ctx2.Err())
+		}
+	})
+
+	t.Run("bootstrap_startService_readiness_timeout_no_deadlock", func(t *testing.T) {
+		baseDir, logDir := setupTestDir(t)
+		writeService(t, baseDir, "slow-svc", `name: slow-svc
+version: "1.0"
+command:
+  - /bin/sleep
+  - "60"
+readiness:
+  type: script
+  check:
+    - /bin/sh
+    - -c
+    - "exit 1"
+  interval_seconds: 1
+  timeout_seconds: 1
+restart:
+  policy: always
+  max_retries: 3
+  backoff_ms: 50
+`)
+		hub := logging.NewServiceLogHub(filepath.Join(logDir, "services"))
+		defer hub.CloseAll()
+		locks := NewLifecycleLocks()
+		rt := NewServiceRuntime(baseDir, logDir, locks, nil, hub, RuntimeHooks{})
+
+		bs := NewBootstrap(BootstrapConfig{
+			ConfigPath:     filepath.Join(baseDir, "config.yaml"),
+			BaseDir:        baseDir,
+			LogDir:         logDir,
+			LogHub:         hub,
+			LifecycleLocks: locks,
+			Runtime:        rt,
+		})
+
+		type runOut struct {
+			res *BootstrapResult
+			err error
+		}
+		doneCh := make(chan runOut, 1)
+		go func() {
+			res, err := bs.Run(context.Background())
+			doneCh <- runOut{res: res, err: err}
+		}()
+
+		var out runOut
+		select {
+		case out = <-doneCh:
+		case <-time.After(10 * time.Second):
+			bs.StopStartup()
+			t.Fatal("Bootstrap.Run deadlocked on readiness timeout (LifecycleLocks self-deadlock)")
+		}
+		if out.err != nil {
+			t.Fatalf("Bootstrap.Run unexpected error: %v", out.err)
+		}
+		defer cleanupBootstrap(t, out.res)
+		defer rt.CloseAllLoggers()
+
+		sm := out.res.StateMachines["slow-svc"]
+		if sm == nil {
+			t.Fatal("missing state machine for slow-svc")
+		}
+		if st := sm.Current(); st != StateFailed {
+			t.Fatalf("slow-svc state = %s, want %s", st, StateFailed)
+		}
+		// 等待足够长时间确认 RunSupervisor 未因 KillProcessGroup 误触发自动重启
+		time.Sleep(300 * time.Millisecond)
+		if st := sm.Current(); st != StateFailed {
+			t.Fatalf("slow-svc unexpectedly left failed state (auto-restarted?): got %s", st)
+		}
+		if p, ok := out.res.ProcessMgr.Get("slow-svc"); ok {
+			t.Fatalf("slow-svc should be unregistered after readiness timeout, got pid=%d", p.PID())
+		}
+		if rt.GetLogger("slow-svc") != nil {
+			t.Fatal("slow-svc logger should be detached and closed after readiness timeout")
+		}
+	})
+}
+
+type alwaysPassReadinessChecker struct{}
+
+func (alwaysPassReadinessChecker) Check(context.Context) error { return nil }
+func (alwaysPassReadinessChecker) Close() error                { return nil }
+
+// TestCheckReadiness_ReturnsErrorWhenOwnershipRejected_B31AUD01 验证 B31-AUD-01：
+// 当 checker.Check 返回 nil 但 CompleteReadinessGuarded 因归属丢失/ctx取消/启动中断/进程已退拒绝转移时，
+// checkReadiness 必须返回明确 error（不得静默 return nil 误报启动成功），且不触发 OnServicePostReady。
+func TestCheckReadiness_ReturnsErrorWhenOwnershipRejected_B31AUD01(t *testing.T) {
+	readinessCfg := &config.ReadinessConfig{Type: "fd_notify", IntervalSeconds: 1, TimeoutSeconds: 2}
+
+	t.Run("stale_owner_replaced", func(t *testing.T) {
+		pm := NewProcessManager()
+		proc1 := &Process{name: "svc", pid: 1001}
+		proc2 := &Process{name: "svc", pid: 1002}
+		pm.Register("svc", proc2)
+
+		sm := NewStateMachine()
+		defer sm.Close()
+		sm.ResetTo(StateUp)
+
+		var postReadyCalls atomic.Int32
+		b := &Bootstrap{
+			cfg: BootstrapConfig{
+				LifecycleLocks: NewLifecycleLocks(),
+				OnServicePostReady: func(context.Context, string, int) {
+					postReadyCalls.Add(1)
+				},
+			},
+			result: &BootstrapResult{ProcessMgr: pm},
+			stopCh: make(chan struct{}),
+		}
+
+		err := b.checkReadiness(context.Background(), "svc", readinessCfg, sm, proc1, nil, alwaysPassReadinessChecker{}, "", nil, "", nil)
+		if err == nil || !strings.Contains(err.Error(), "readiness ownership lost") {
+			t.Fatalf("expected ownership lost error, got %v", err)
+		}
+		if sm.Current() != StateUp {
+			t.Fatalf("state mutated: got %s, want up", sm.Current())
+		}
+		if postReadyCalls.Load() != 0 {
+			t.Fatalf("OnServicePostReady called %d times, want 0", postReadyCalls.Load())
+		}
+	})
+
+	t.Run("context_canceled", func(t *testing.T) {
+		pm := NewProcessManager()
+		proc1 := &Process{name: "svc", pid: 1001}
+		pm.Register("svc", proc1)
+
+		sm := NewStateMachine()
+		defer sm.Close()
+		sm.ResetTo(StateUp)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		b := &Bootstrap{
+			cfg:    BootstrapConfig{LifecycleLocks: NewLifecycleLocks()},
+			result: &BootstrapResult{ProcessMgr: pm},
+			stopCh: make(chan struct{}),
+		}
+		err := b.checkReadiness(ctx, "svc", readinessCfg, sm, proc1, nil, alwaysPassReadinessChecker{}, "", nil, "", nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if sm.Current() != StateUp {
+			t.Fatalf("state mutated: got %s, want up", sm.Current())
+		}
+	})
+
+	t.Run("startup_interrupted", func(t *testing.T) {
+		pm := NewProcessManager()
+		proc1 := &Process{name: "svc", pid: 1001}
+		pm.Register("svc", proc1)
+
+		sm := NewStateMachine()
+		defer sm.Close()
+		sm.ResetTo(StateUp)
+
+		b := &Bootstrap{
+			cfg:    BootstrapConfig{LifecycleLocks: NewLifecycleLocks()},
+			result: &BootstrapResult{ProcessMgr: pm},
+			stopCh: make(chan struct{}),
+		}
+		b.StopStartup()
+
+		err := b.checkReadiness(context.Background(), "svc", readinessCfg, sm, proc1, nil, alwaysPassReadinessChecker{}, "", nil, "", nil)
+		if err == nil || !strings.Contains(err.Error(), "startup interrupted by signal") {
+			t.Fatalf("expected startup interrupted error, got %v", err)
+		}
+		if sm.Current() != StateUp {
+			t.Fatalf("state mutated: got %s, want up", sm.Current())
+		}
+	})
+
+	t.Run("process_already_exited", func(t *testing.T) {
+		pm := NewProcessManager()
+		closedDone := make(chan struct{})
+		close(closedDone)
+		proc1 := &Process{name: "svc", pid: 1001, done: closedDone}
+		pm.Register("svc", proc1)
+
+		sm := NewStateMachine()
+		defer sm.Close()
+		sm.ResetTo(StateUp)
+
+		b := &Bootstrap{
+			cfg:    BootstrapConfig{LifecycleLocks: NewLifecycleLocks()},
+			result: &BootstrapResult{ProcessMgr: pm},
+			stopCh: make(chan struct{}),
+		}
+
+		err := b.checkReadiness(context.Background(), "svc", readinessCfg, sm, proc1, nil, alwaysPassReadinessChecker{}, "", nil, "", nil)
+		if err == nil || !strings.Contains(err.Error(), "process exited during readiness check") {
+			t.Fatalf("expected process exited error, got %v", err)
+		}
+		if sm.Current() != StateUp {
+			t.Fatalf("state mutated: got %s, want up", sm.Current())
+		}
+	})
 }
 

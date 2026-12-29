@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 	"syscall"
@@ -445,4 +446,139 @@ type waitResult struct {
 	exitCode int
 	signaled bool
 	sig      syscall.Signal
+}
+
+// TestProcessManager_UnregisterIfMatch 验证 B-01-01 进程归属原子注销及 PID 文件保护。
+func TestProcessManager_UnregisterIfMatch(t *testing.T) {
+	var nilPM *ProcessManager
+	if nilPM.UnregisterIfMatch("svc", &Process{}) {
+		t.Fatal("nil ProcessManager.UnregisterIfMatch must return false")
+	}
+
+	tmpDir := t.TempDir()
+	pm := NewProcessManager()
+	pm.SetPIDFileDir(tmpDir)
+
+	if pm.UnregisterIfMatch("svc", nil) {
+		t.Fatal("UnregisterIfMatch with nil proc must return false")
+	}
+	if pm.UnregisterIfMatch("missing", &Process{}) {
+		t.Fatal("UnregisterIfMatch on unregistered service must return false")
+	}
+
+	proc1, res1 := startAndWaitHelper(t, "pm-uim-1", []string{"sleep", "60"})
+	defer func() {
+		_ = proc1.KillProcessGroup()
+		<-res1
+	}()
+	proc2, res2 := startAndWaitHelper(t, "pm-uim-2", []string{"sleep", "60"})
+	defer func() {
+		_ = proc2.KillProcessGroup()
+		<-res2
+	}()
+
+	pm.Register("svc", proc1)
+	pm.Register("svc", proc2)
+
+	// 旧 proc1 尝试注销必须失败，且 proc2 与其 PID 文件完整保留
+	if pm.UnregisterIfMatch("svc", proc1) {
+		t.Fatal("UnregisterIfMatch(svc, proc1) returned true after proc2 replaced it")
+	}
+	got, ok := pm.Get("svc")
+	if !ok || got != proc2 {
+		t.Fatalf("Get(svc) = (%v, %v), want proc2", got, ok)
+	}
+	rawPID, err := os.ReadFile(pidFilePath(tmpDir, "svc"))
+	if err != nil {
+		t.Fatalf("proc2 PID file missing after stale UnregisterIfMatch: %v", err)
+	}
+	var rec pidFileRecord
+	if err := json.Unmarshal(rawPID, &rec); err != nil {
+		t.Fatalf("unmarshal pid file: %v", err)
+	}
+	if rec.PID != proc2.PID() {
+		t.Fatalf("PID file pid=%d, want proc2 pid=%d", rec.PID, proc2.PID())
+	}
+
+	// 匹配的 proc2 必须注销成功并删除 PID 文件
+	if !pm.UnregisterIfMatch("svc", proc2) {
+		t.Fatal("UnregisterIfMatch(svc, proc2) returned false, want true")
+	}
+	if _, ok := pm.Get("svc"); ok {
+		t.Fatal("Get(svc) should return false after matching UnregisterIfMatch")
+	}
+	if _, err := os.Stat(pidFilePath(tmpDir, "svc")); !os.IsNotExist(err) {
+		t.Fatalf("PID file should be removed after matching UnregisterIfMatch, err=%v", err)
+	}
+}
+
+// TestProcessManager_GetAlive 验证活跃进程、已退出进程及 done==nil 占位进程语义。
+func TestProcessManager_GetAlive(t *testing.T) {
+	var nilPM *ProcessManager
+	if p, ok := nilPM.GetAlive("svc"); ok || p != nil {
+		t.Fatalf("nil pm GetAlive = (%v, %v), want (nil, false)", p, ok)
+	}
+
+	pm := NewProcessManager()
+	if p, ok := pm.GetAlive("missing"); ok || p != nil {
+		t.Fatalf("missing GetAlive = (%v, %v), want (nil, false)", p, ok)
+	}
+
+	// 1. 活跃进程
+	proc, resCh := startAndWaitHelper(t, "pm-alive", []string{"sleep", "60"})
+	pm.Register("alive", proc)
+	if got, ok := pm.GetAlive("alive"); !ok || got != proc {
+		t.Fatalf("GetAlive(alive) = (%v, %v), want (%v, true)", got, ok, proc)
+	}
+
+	// 2. 进程退出并 Wait 完成后返回 (nil, false)
+	_ = proc.KillProcessGroup()
+	<-resCh
+	if got, ok := pm.GetAlive("alive"); ok || got != nil {
+		t.Fatalf("GetAlive after Wait() = (%v, %v), want (nil, false)", got, ok)
+	}
+
+	// 3. 兼容单测中 done == nil 的占位 *Process
+	stub := &Process{name: "stub", pid: 424242}
+	pm.Register("stub", stub)
+	if got, ok := pm.GetAlive("stub"); !ok || got != stub {
+		t.Fatalf("GetAlive(stub with nil done) = (%v, %v), want (%v, true)", got, ok, stub)
+	}
+}
+
+// TestProcessManager_ActivePIDAndHasPIDIgnoreExited 验证 B-EX-01 与陷阱 6：
+// ActivePID 与 HasPID 对活跃进程返回有效值，对已退出进程返回 0/false，并兼容 done==nil 占位进程。
+func TestProcessManager_ActivePIDAndHasPIDIgnoreExited(t *testing.T) {
+	var nilPM *ProcessManager
+	if nilPM.ActivePID("svc") != 0 || nilPM.HasPID(12345) {
+		t.Fatal("nil ProcessManager ActivePID/HasPID must return 0/false")
+	}
+
+	pm := NewProcessManager()
+	proc, resCh := startAndWaitHelper(t, "pm-active-pid", []string{"sleep", "60"})
+	pm.Register("alive", proc)
+
+	if pid := pm.ActivePID("alive"); pid != proc.PID() {
+		t.Fatalf("ActivePID(alive) = %d, want %d", pid, proc.PID())
+	}
+	if !pm.HasPID(proc.PID()) {
+		t.Fatalf("HasPID(%d) = false, want true while alive", proc.PID())
+	}
+
+	// 退出并 Wait 后应返回 0 / false
+	_ = proc.KillProcessGroup()
+	<-resCh
+	if pid := pm.ActivePID("alive"); pid != 0 {
+		t.Fatalf("ActivePID after Wait() = %d, want 0", pid)
+	}
+	if pm.HasPID(proc.PID()) {
+		t.Fatalf("HasPID(%d) after Wait() = true, want false", proc.PID())
+	}
+
+	// 兼容 done == nil 占位进程
+	stub := &Process{name: "stub", pid: 515151}
+	pm.Register("stub", stub)
+	if pid := pm.ActivePID("stub"); pid != 515151 || !pm.HasPID(515151) {
+		t.Fatalf("stub ActivePID=%d HasPID=%v, want 515151/true", pid, pm.HasPID(515151))
+	}
 }
