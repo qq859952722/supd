@@ -138,6 +138,11 @@ func NewActionTracker(policy ConcurrencyPolicy, debounceMs int) *ActionTracker {
 // REQ-F-018, 2.2.7: 同一 action 多次触发的行为由 concurrency 字段控制
 // parentCtx: 父 context，取消时会传播到任务 context
 func (t *ActionTracker) Apply(parentCtx context.Context, runID string, execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
+	return t.ApplyWithQueuedHook(parentCtx, runID, nil, execute)
+}
+
+// ApplyWithQueuedHook 执行并发策略；当 serialize 策略将任务实际入队等待时在锁外触发 onQueued（E-06 / A-04-01）。
+func (t *ActionTracker) ApplyWithQueuedHook(parentCtx context.Context, runID string, onQueued func(), execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
 	t.mu.Lock()
 	if t.retired {
 		t.mu.Unlock()
@@ -149,7 +154,7 @@ func (t *ActionTracker) Apply(parentCtx context.Context, runID string, execute f
 	case PolicyReplace:
 		return t.applyReplace(parentCtx, runID, execute)
 	case PolicySerialize:
-		return t.applySerialize(parentCtx, runID, execute)
+		return t.applySerialize(parentCtx, runID, onQueued, execute)
 	case PolicyParallel:
 		return t.applyParallel(parentCtx, runID, execute)
 	case PolicyDebounce:
@@ -224,7 +229,7 @@ func (t *ActionTracker) applyReplace(parentCtx context.Context, runID string, ex
 
 // applySerialize 排队执行
 // REQ-F-018, 2.2.7: serialize — 排队，前任务完成后才跑新的
-func (t *ActionTracker) applySerialize(parentCtx context.Context, runID string, execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
+func (t *ActionTracker) applySerialize(parentCtx context.Context, runID string, onQueued func(), execute func(ctx context.Context) (*RunResult, error)) (*RunResult, error) {
 	resultCh := make(chan applyResult, 1)
 
 	t.mu.Lock()
@@ -272,6 +277,9 @@ func (t *ActionTracker) applySerialize(parentCtx context.Context, runID string, 
 	}
 	t.pendingRuns = append(t.pendingRuns, pending)
 	t.mu.Unlock()
+	if onQueued != nil {
+		onQueued()
+	}
 
 	// 父 context 在执行前取消时，从队列移除并返回 canceled。
 	select {
@@ -335,7 +343,7 @@ func (t *ActionTracker) applyDebounce(parentCtx context.Context, runID string, e
 		t.mu.Unlock()
 		switch policy {
 		case PolicySerialize:
-			return t.applySerialize(parentCtx, runID, execute)
+			return t.applySerialize(parentCtx, runID, nil, execute)
 		case PolicyParallel:
 			return t.applyParallel(parentCtx, runID, execute)
 		default:

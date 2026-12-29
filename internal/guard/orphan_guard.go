@@ -827,10 +827,8 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 		}
 	}
 
-	ageSec := int64(now.Sub(firstSeen).Seconds())
-	if ageSec < 0 {
-		ageSec = 0
-	}
+	// C-05 / A-14-05：优先使用内核进程真实启动时间计算存活时长，避免 supd 重启后清零影响宽限期与资源熔断
+	ageSec := computeOrphanAgeSeconds(now, firstSeen, rootDetail.StartedAt)
 
 	// 计算自动清理倒计时
 	var autoReapIn *int64
@@ -883,4 +881,19 @@ func (g *OrphanGuard) buildOrphanTreeLocked(
 		AutoReapInSeconds:  autoReapIn,
 		StartedAt:          rootDetail.StartedAt,
 	}
+}
+
+// computeOrphanAgeSeconds 优先基于内核进程真实启动时间（Unix 毫秒时间戳）计算存活秒数，
+// 缺失时回退到首次检测时间 firstSeen，并钳制为非负值（C-05 / A-14-05）。
+func computeOrphanAgeSeconds(now, firstSeen time.Time, startedAtMs int64) int64 {
+	var ageSec int64
+	if startedAtMs > 0 {
+		ageSec = int64(now.Sub(time.UnixMilli(startedAtMs)).Seconds())
+	} else {
+		ageSec = int64(now.Sub(firstSeen).Seconds())
+	}
+	if ageSec < 0 {
+		return 0
+	}
+	return ageSec
 }

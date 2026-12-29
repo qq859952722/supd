@@ -79,6 +79,7 @@ func validatePathLookup(entry *RuntimeEntry) {
 // 注意：当前 Resolve 函数不递归解析 Path，循环引用不会导致栈溢出，
 // 但循环引用属于配置错误，应在加载阶段告警以便用户修正。
 func ValidateAll(registry *RuntimeRegistry) {
+	scope := registry.scope
 	activeKeys := make(map[string]bool, len(registry.entries))
 	for _, entry := range registry.entries {
 		ValidateRuntime(entry)
@@ -86,7 +87,7 @@ func ValidateAll(registry *RuntimeRegistry) {
 			activeKeys[runtimeWarnKey(entry)] = true
 			// 运行时优化方案 §3.5：对同一不可用项去重，避免 API 轮询等高频路径
 			// 反复打印同一条 WARN。
-			if warnRuntimeOnce(entry) {
+			if warnRuntimeOnce(scope, entry) {
 				slog.Warn("runtime is not available; users of this alias will fail to start",
 					"alias", entry.Alias,
 					"path", entry.Path,
@@ -95,10 +96,10 @@ func ValidateAll(registry *RuntimeRegistry) {
 			}
 		} else {
 			// 恢复可用：清除去重记录，后续再不可用时可重新告警。
-			clearRuntimeWarn(entry)
+			clearRuntimeWarn(scope, entry)
 		}
 	}
-	pruneRuntimeWarnDedup(activeKeys)
+	pruneRuntimeWarnDedup(scope, activeKeys)
 	detectAliasCycles(registry)
 }
 
@@ -137,7 +138,7 @@ func detectAliasCycles(registry *RuntimeRegistry) {
 				// K-03-1 修复：标记循环别名不可用并经 warnRuntimeOnce 去重告警
 				entry.Available = false
 				entry.UnavailableReason = "alias_cycle"
-				if warnRuntimeOnce(entry) {
+				if warnRuntimeOnce(registry.scope, entry) {
 					slog.Warn("runtime alias cycle detected, please review runtime configuration",
 						"alias", alias,
 						"path", entry.Path,

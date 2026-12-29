@@ -138,6 +138,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
 		return
 	}
+	if err := config.ValidateExplicitZeroGuardFieldsJSON(bodyBytes); err != nil {
+		respondError(w, errors.ErrInvalidRequest, "invalid settings: "+err.Error())
+		return
+	}
 
 	// 1. 更新 Settings 字段
 	if err := s.settingsProvider.UpdateSettings(&req.Settings); err != nil {

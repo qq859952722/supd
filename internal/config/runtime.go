@@ -33,6 +33,7 @@ type RuntimeEntry struct {
 // RuntimeRegistry 运行时注册表。
 // REQ-F-028: 维护三层来源的运行时映射，同名高优先级覆盖低优先级
 type RuntimeRegistry struct {
+	scope   string                   // E-07 / A-12-2: 按工作目录隔离 WARN 去重作用域，避免多注册表互删
 	entries map[string]*RuntimeEntry // key=alias
 }
 

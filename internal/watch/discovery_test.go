@@ -1,9 +1,11 @@
 package watch
 
 import (
+	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
+	"sync/atomic"
 	"testing"
 )
 
@@ -866,65 +868,96 @@ func TestScan_FullDiscovery(t *testing.T) {
 	if len(result.Runtimes) != 1 {
 		t.Errorf("expected 1 runtime, got %d", len(result.Runtimes))
 	}
-
-	// 验证环境变量
-	envFiles := d.DiscoverEnvFiles()
-	if len(envFiles) != 2 {
-		t.Errorf("expected 2 env files, got %d", len(envFiles))
-	}
-	// 验证排序
-	expected := []string{
-		filepath.Join(envDir, "00-base.yaml"),
-		filepath.Join(envDir, "01-extra.yaml"),
-	}
-	sort.Strings(expected)
-	for i, exp := range expected {
-		if envFiles[i] != exp {
-			t.Errorf("env file[%d]: expected %q, got %q", i, exp, envFiles[i])
-		}
-	}
+	_ = envDir
 }
 
-func TestDiscoverEnvFiles_Empty(t *testing.T) {
-	// REQ-F-025: env/ 目录不存在时返回空
+// E-04 / A-08-4 回归测试：services / extensions / service-extensions 均静默跳过点前缀隐藏/staging 目录，不产生瞬时假错误。
+func TestDiscovery_SkipsHiddenStagingDirs_E04(t *testing.T) {
 	dir := createTestDir(t)
 	defer os.RemoveAll(dir)
 
-	d := NewDiscovery(dir, filepath.Join(dir, "log"))
-	envFiles := d.DiscoverEnvFiles()
-
-	if len(envFiles) != 0 {
-		t.Errorf("expected 0 env files, got %d", len(envFiles))
-	}
-}
-
-func TestDiscoverEnvFiles_OnlyYAML(t *testing.T) {
-	// REQ-F-025: 只返回 *.yaml 文件
-	dir := createTestDir(t)
-	defer os.RemoveAll(dir)
-
-	envDir := filepath.Join(dir, "env")
-	if err := os.MkdirAll(envDir, 0755); err != nil {
+	// 正常服务 + 隐藏 staging 目录
+	svcDir := filepath.Join(dir, "services", "demo")
+	if err := os.MkdirAll(filepath.Join(svcDir, "extensions", ".staging-ext"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(envDir, "00-base.yaml"), []byte(validEnvYAML()), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(svcDir, "service.yaml"), []byte(validServiceYAML("demo")), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(envDir, "README.txt"), []byte("ignore"), 0644); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "services", ".staging-svc"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(envDir, "config.json"), []byte("{}"), 0644); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "extensions", ".staging-global"), 0755); err != nil {
 		t.Fatal(err)
 	}
 
 	d := NewDiscovery(dir, filepath.Join(dir, "log"))
-	envFiles := d.DiscoverEnvFiles()
-
-	if len(envFiles) != 1 {
-		t.Errorf("expected 1 env file, got %d", len(envFiles))
+	res := d.Scan()
+	if len(res.Errors) != 0 {
+		t.Fatalf("expected 0 errors when hidden staging dirs exist, got %+v", res.Errors)
 	}
-	if len(envFiles) > 0 && envFiles[0] != filepath.Join(envDir, "00-base.yaml") {
-		t.Errorf("expected %q, got %q", filepath.Join(envDir, "00-base.yaml"), envFiles[0])
+	if _, ok := res.Services["demo"]; !ok {
+		t.Fatal("expected valid service demo to be discovered")
+	}
+}
+
+type countWarnHandler struct {
+	count *atomic.Int64
+}
+
+func (h countWarnHandler) Enabled(_ context.Context, lvl slog.Level) bool { return lvl >= slog.LevelWarn }
+func (h countWarnHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn {
+		h.count.Add(1)
+	}
+	return nil
+}
+func (h countWarnHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h countWarnHandler) WithGroup(string) slog.Handler      { return h }
+
+// E-05 / WP4-EX-4 回归测试：发现期 depends_on 缺失 WARN 去重，且依赖恢复后再次缺失时可重新告警。
+func TestDiscovery_WarnMissingDependenciesDedup_E05(t *testing.T) {
+	dir := createTestDir(t)
+	defer os.RemoveAll(dir)
+
+	svcDir := filepath.Join(dir, "services", "app")
+	if err := os.MkdirAll(svcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, "service.yaml"), []byte(`
+name: app
+version: 1.0.0
+command: ["/bin/true"]
+depends_on: ["db"]
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var warns atomic.Int64
+	prev := slog.Default()
+	slog.SetDefault(slog.New(countWarnHandler{count: &warns}))
+	defer slog.SetDefault(prev)
+
+	d := NewDiscovery(dir, filepath.Join(dir, "log"))
+	d.Scan()
+	d.Scan()
+	if got := warns.Load(); got != 1 {
+		t.Fatalf("expected 1 deduplicated WARN across 2 scans, got %d", got)
+	}
+
+	// 补齐 db 后再删除 db，应重新告警 1 次
+	dbDir := filepath.Join(dir, "services", "db")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "service.yaml"), []byte(validServiceYAML("db")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	d.Scan()
+	_ = os.RemoveAll(dbDir)
+	d.Scan()
+	if got := warns.Load(); got != 2 {
+		t.Fatalf("expected WARN to re-fire after recovery+regression, got %d", got)
 	}
 }
 

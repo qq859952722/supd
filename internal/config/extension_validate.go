@@ -111,6 +111,12 @@ func ValidateExtension(meta *ExtensionMeta) error {
 		return err
 	}
 
+	if meta.Runtime != "" {
+		if err := ValidateRuntimeAlias("runtime", meta.Runtime); err != nil {
+			return err
+		}
+	}
+
 	// timeout_seconds 范围校验
 	// REQ-2.2.8: 硬上限 1800 秒（可通过 config.yaml extension_hard_limit_seconds 配置）
 	if meta.TimeoutSeconds <= 0 {

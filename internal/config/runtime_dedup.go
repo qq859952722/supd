@@ -19,46 +19,59 @@ import (
 // 仅影响日志输出，不改变 RuntimeEntry 的 Available 等字段与解析结果。
 var runtimeWarnDedup = struct {
 	mu   sync.Mutex
-	seen map[string]bool
-}{seen: make(map[string]bool)}
+	seen map[string]map[string]bool // scope -> key -> seen
+}{seen: make(map[string]map[string]bool)}
 
 // runtimeWarnKey 构造去重 key。
 func runtimeWarnKey(entry *RuntimeEntry) string {
 	return string(entry.Source) + "|" + entry.Alias + "|" + entry.Path + "|" + entry.UnavailableReason
 }
 
-// warnRuntimeOnce 若该 key 尚未输出过 WARN 则返回 true（并标记已输出）。
+// warnRuntimeOnce 若该 scope 下该 key 尚未输出过 WARN 则返回 true（并标记已输出）。
 // 当运行时恢复可用时由调用方调用 clearRuntimeWarn 清除记录。
-func warnRuntimeOnce(entry *RuntimeEntry) bool {
+func warnRuntimeOnce(scope string, entry *RuntimeEntry) bool {
 	key := runtimeWarnKey(entry)
 	runtimeWarnDedup.mu.Lock()
 	defer runtimeWarnDedup.mu.Unlock()
-	if runtimeWarnDedup.seen[key] {
+	bucket := runtimeWarnDedup.seen[scope]
+	if bucket == nil {
+		bucket = make(map[string]bool)
+		runtimeWarnDedup.seen[scope] = bucket
+	}
+	if bucket[key] {
 		return false
 	}
-	runtimeWarnDedup.seen[key] = true
+	bucket[key] = true
 	return true
 }
 
-// clearRuntimeWarn 清除某运行时（按 source|alias|path 前缀）的已记录状态，
+// clearRuntimeWarn 清除某 scope 下某运行时（按 source|alias|path 前缀）的已记录状态，
 // 使其后续再不可用时能重新告警。按前缀匹配以便忽略 reason 差异。
-func clearRuntimeWarn(entry *RuntimeEntry) {
+func clearRuntimeWarn(scope string, entry *RuntimeEntry) {
 	prefix := string(entry.Source) + "|" + entry.Alias + "|" + entry.Path + "|"
 	runtimeWarnDedup.mu.Lock()
-	for k := range runtimeWarnDedup.seen {
-		if strings.HasPrefix(k, prefix) {
-			delete(runtimeWarnDedup.seen, k)
+	if bucket := runtimeWarnDedup.seen[scope]; bucket != nil {
+		for k := range bucket {
+			if strings.HasPrefix(k, prefix) {
+				delete(bucket, k)
+			}
 		}
 	}
 	runtimeWarnDedup.mu.Unlock()
 }
 
-// pruneRuntimeWarnDedup 按本次活跃 runtime key 集合清理已删除/改名的去重记录（A-12-1）。
-func pruneRuntimeWarnDedup(activeKeys map[string]bool) {
+// pruneRuntimeWarnDedup 仅按指定 scope 清理已删除/改名的去重记录（E-07 / A-12-2），
+// 避免多工作目录或多注册表构建时互删彼此的去重状态。
+func pruneRuntimeWarnDedup(scope string, activeKeys map[string]bool) {
 	runtimeWarnDedup.mu.Lock()
-	for k := range runtimeWarnDedup.seen {
-		if !activeKeys[k] {
-			delete(runtimeWarnDedup.seen, k)
+	if bucket := runtimeWarnDedup.seen[scope]; bucket != nil {
+		for k := range bucket {
+			if !activeKeys[k] {
+				delete(bucket, k)
+			}
+		}
+		if len(bucket) == 0 {
+			delete(runtimeWarnDedup.seen, scope)
 		}
 	}
 	runtimeWarnDedup.mu.Unlock()
@@ -67,6 +80,6 @@ func pruneRuntimeWarnDedup(activeKeys map[string]bool) {
 // resetRuntimeWarnDedup 清空去重状态（测试辅助；也可用于进程内重置）。
 func resetRuntimeWarnDedup() {
 	runtimeWarnDedup.mu.Lock()
-	runtimeWarnDedup.seen = make(map[string]bool)
+	runtimeWarnDedup.seen = make(map[string]map[string]bool)
 	runtimeWarnDedup.mu.Unlock()
 }

@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -52,5 +53,20 @@ func TestHandleSystemStatus_IncludesLoadAverage(t *testing.T) {
 				t.Errorf("load_average[%d] not rounded to 2 decimals: %v", i, v)
 			}
 		}
+	}
+}
+
+// E-08 / G-06-02 回归测试：fallback 资源采集（collectProcessResources）必须显式标记 MemoryMetric="rss"，
+// 防止前端 ?? 'pss' 回退误将 RSS 显示为 PSS。
+func TestCollectProcessResources_SetsMemoryMetricRSS_E08(t *testing.T) {
+	res, err := collectProcessResources(os.Getpid())
+	if err != nil {
+		t.Fatalf("collectProcessResources(self) failed: %v", err)
+	}
+	if res.MemoryMetric != "rss" {
+		t.Fatalf("expected MemoryMetric=%q, got %q", "rss", res.MemoryMetric)
+	}
+	if res.MemoryRSSMB != res.MemoryMB {
+		t.Errorf("expected MemoryRSSMB == MemoryMB, got rss=%v mb=%v", res.MemoryRSSMB, res.MemoryMB)
 	}
 }

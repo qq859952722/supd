@@ -268,16 +268,27 @@ func ValidatePathList(field string, paths []string) error {
 	return nil
 }
 
+// ValidateRuntimeAlias 校验运行时别名格式（单一事实源，供 config.yaml runtimes、service.yaml、meta.yaml 复用，C-09 / K-01-1）。
+func ValidateRuntimeAlias(field, alias string) error {
+	if alias == "" {
+		return fmt.Errorf("%s: empty alias not allowed", field)
+	}
+	if strings.Contains(alias, "/") {
+		return fmt.Errorf("%s: alias %q must not contain '/'", field, alias)
+	}
+	if !runtimeAliasRe.MatchString(alias) {
+		return fmt.Errorf("%s: invalid alias %q, must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", field, alias)
+	}
+	return nil
+}
+
 func validateRuntimesMap(runtimes map[string]string) error {
 	for k, v := range runtimes {
 		if k == "" {
 			return fmt.Errorf("runtimes: empty key not allowed")
 		}
-		if strings.Contains(k, "/") {
-			return fmt.Errorf("runtimes: key %q must not contain '/'", k)
-		}
-		if !runtimeAliasRe.MatchString(k) {
-			return fmt.Errorf("runtimes: key %q must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", k)
+		if err := ValidateRuntimeAlias("runtimes", k); err != nil {
+			return err
 		}
 		if strings.TrimSpace(v) == "" {
 			return fmt.Errorf("runtimes.%s: path must not be empty", k)

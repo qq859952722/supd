@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
@@ -128,6 +129,11 @@ func (p *ConfigSettingsProvider) ApplySettingsJSON(body []byte) error {
 	if err := json.Unmarshal(body, &req); err != nil {
 		p.mu.Unlock()
 		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, "invalid request body: "+err.Error())
+	}
+	// C-01 / K-06-1：在 SetDefaults 之前拦截显式传入 0 的正数守护阈值，与 config.yaml 启动加载口径一致
+	if err := config.ValidateExplicitZeroGuardFieldsJSON(body); err != nil {
+		p.mu.Unlock()
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, fmt.Sprintf("invalid settings: %v", err))
 	}
 	if req.Settings.AuthToken == "" {
 		req.Settings.AuthToken = origToken
@@ -305,9 +311,86 @@ func (p *ConfigSettingsProvider) UpdateDefaults(defaults config.DefaultRestart) 
 	return nil
 }
 
+// mergeYAMLMappingPreserveComments 递归将 src 映射节点合并入 dst，保留原有键顺序、段注释与行内注释，
+// 同时移除 dst 中已不存在于 src 的键，确保删除操作（如移除 runtime/可选字段）准确落盘。
+func mergeYAMLMappingPreserveComments(dst, src *yaml.Node) {
+	if dst == nil || src == nil || dst.Kind != yaml.MappingNode || src.Kind != yaml.MappingNode {
+		return
+	}
+
+	srcKeys := make(map[string]struct{}, len(src.Content)/2)
+	for i := 0; i+1 < len(src.Content); i += 2 {
+		srcKeys[src.Content[i].Value] = struct{}{}
+	}
+
+	// 删除 src 中已不存在的键
+	filtered := make([]*yaml.Node, 0, len(dst.Content))
+	for i := 0; i+1 < len(dst.Content); i += 2 {
+		if _, keep := srcKeys[dst.Content[i].Value]; keep {
+			filtered = append(filtered, dst.Content[i], dst.Content[i+1])
+		}
+	}
+	dst.Content = filtered
+
+	// 按 src 更新或追加键
+	for i := 0; i+1 < len(src.Content); i += 2 {
+		key := src.Content[i].Value
+		srcVal := src.Content[i+1]
+		idx, dstVal := yamlMapGet(dst, key)
+		if idx < 0 {
+			dst.Content = append(dst.Content, src.Content[i], srcVal)
+			continue
+		}
+		if dstVal.Kind == yaml.MappingNode && srcVal.Kind == yaml.MappingNode {
+			mergeYAMLMappingPreserveComments(dstVal, srcVal)
+			continue
+		}
+		// 标量/序列直接替换值节点，但保留原有注释
+		if srcVal.HeadComment == "" {
+			srcVal.HeadComment = dstVal.HeadComment
+		}
+		if srcVal.LineComment == "" {
+			srcVal.LineComment = dstVal.LineComment
+		}
+		if srcVal.FootComment == "" {
+			srcVal.FootComment = dstVal.FootComment
+		}
+		dst.Content[idx+1] = srcVal
+	}
+}
+
+// mergeConfigYAMLAST 将新配置以 YAML AST 局部写回方式合入现有 config.yaml，保留手写注释与键顺序（C-02 / DEV-033）。
+func mergeConfigYAMLAST(existingYAML []byte, cfg *config.Config) ([]byte, error) {
+	srcRoot, err := marshalToYAMLNode(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	if len(bytes.TrimSpace(existingYAML)) == 0 {
+		return yaml.Marshal(cfg)
+	}
+	var dstDoc yaml.Node
+	if err := yaml.Unmarshal(existingYAML, &dstDoc); err != nil || dstDoc.Kind != yaml.DocumentNode || len(dstDoc.Content) == 0 || dstDoc.Content[0].Kind != yaml.MappingNode {
+		return yaml.Marshal(cfg)
+	}
+	mergeYAMLMappingPreserveComments(dstDoc.Content[0], srcRoot)
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&dstDoc); err != nil {
+		_ = enc.Close()
+		return nil, fmt.Errorf("encode merged config yaml: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return nil, fmt.Errorf("close yaml encoder: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 func (p *ConfigSettingsProvider) writeConfigFileLocked(cfg *config.Config) error {
 	configPath := filepath.Join(p.BaseDir, "config.yaml")
-	data, err := yaml.Marshal(cfg)
+	existing, _ := os.ReadFile(configPath)
+	data, err := mergeConfigYAMLAST(existing, cfg)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}

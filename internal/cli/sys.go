@@ -2,7 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -11,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v4"
@@ -285,11 +290,83 @@ func runSysRm(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// C-07 / A-14-03：若本机运行中的 supd 指向同一 workdir，优先通过 DELETE /api/systems/{name} 删除，
+	// 以联动运行态 OrphanGuard.CleanupForSystem 连带清扫残留孤儿；否则回退本地直操保持离线可用（HD-12）。
+	handled, authHint, apiErr := tryDeleteSystemViaRunningSupd(baseDir, name, sysRmForce)
+	if handled {
+		if apiErr != nil {
+			return apiErr
+		}
+		infof("虚拟系统 %q 已删除（已联动运行中 supd 清扫残留进程）", name)
+		return nil
+	}
+
 	if err := os.RemoveAll(sysDir); err != nil {
 		return fmt.Errorf("删除虚拟系统 %q 失败: %w", name, err)
 	}
 	infof("虚拟系统 %q 已删除", name)
+	if authHint {
+		infof("提示：检测到运行中的 supd 实例（需认证），若该虚拟系统有残留脱管进程请执行 \"supd orphans clean\"")
+	}
 	return nil
+}
+
+// tryDeleteSystemViaRunningSupd 探测本机运行中的 supd 是否管理同一 baseDir；
+// 仅当 work_dir 严格一致时委托 DELETE /api/systems/{name} 执行，避免误删其他工作目录。
+func tryDeleteSystemViaRunningSupd(baseDir, name string, force bool) (handled bool, authHint bool, err error) {
+	client := getAPIClient()
+	if client == nil {
+		return false, false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	statusResp, err := client.GetWithContext(ctx, "/api/system/status")
+	if err != nil {
+		return false, false, nil
+	}
+	defer statusResp.Body.Close()
+
+	if statusResp.StatusCode == http.StatusUnauthorized {
+		return false, true, nil
+	}
+	if statusResp.StatusCode != http.StatusOK {
+		return false, false, nil
+	}
+	var st struct {
+		WorkDir string `json:"work_dir"`
+	}
+	if err := json.NewDecoder(statusResp.Body).Decode(&st); err != nil || st.WorkDir == "" {
+		return false, false, nil
+	}
+	absLocal, err1 := filepath.Abs(baseDir)
+	absRemote, err2 := filepath.Abs(st.WorkDir)
+	if err1 != nil || err2 != nil || filepath.Clean(absLocal) != filepath.Clean(absRemote) {
+		return false, false, nil
+	}
+
+	delPath := "/api/systems/" + url.PathEscape(name)
+	if force {
+		delPath += "?force=true"
+	}
+	delReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, client.baseURL+delPath, nil)
+	if err != nil {
+		return false, false, nil
+	}
+	if client.token != "" {
+		delReq.Header.Set("Authorization", "Bearer "+client.token)
+	}
+	delResp, err := client.httpClient.Do(delReq)
+	if err != nil {
+		return false, false, nil
+	}
+	defer delResp.Body.Close()
+
+	if delResp.StatusCode == http.StatusOK || delResp.StatusCode == http.StatusNoContent {
+		return true, false, nil
+	}
+	body, _ := io.ReadAll(delResp.Body)
+	return true, false, parseAPIError(delResp.StatusCode, body)
 }
 
 func runSysShell(cmd *cobra.Command, args []string) error {

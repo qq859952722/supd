@@ -156,6 +156,8 @@ func collectProcessResources(pid int) (*ResourceResponse, error) {
 	return &ResourceResponse{
 		CPUPercent:    cpuPercent,
 		MemoryMB:      memMB,
+		MemoryRSSMB:   memMB,
+		MemoryMetric:  "rss",
 		MemoryPercent: float64(memPercent),
 		ProcessCount:  processCount,
 		FDCount:       fdCount,

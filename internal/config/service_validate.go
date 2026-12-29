@@ -126,6 +126,13 @@ func validateService(sc *ServiceConfig) error {
 		return fmt.Errorf("command: is required and command[0] must be non-empty")
 	}
 
+	// C-09 / K-01-1：service.yaml runtime 别名格式校验，提前在配置加载/校验期暴露非法别名
+	if sc.Runtime != "" {
+		if err := ValidateRuntimeAlias("runtime", sc.Runtime); err != nil {
+			return err
+		}
+	}
+
 	// system 与 runtime / readonly_host_system 校验
 	if sc.System != "" {
 		if !serviceNameRegex.MatchString(sc.System) {

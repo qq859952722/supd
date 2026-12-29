@@ -93,19 +93,19 @@ func TestValidateAll_WarnDedup(t *testing.T) {
 func TestRuntimeWarnDedup_Unit(t *testing.T) {
 	resetRuntimeWarnDedup()
 	e := &RuntimeEntry{Alias: "a", Path: "p", Source: RuntimeSourceConfig, UnavailableReason: "not_found"}
-	if !warnRuntimeOnce(e) {
+	if !warnRuntimeOnce("", e) {
 		t.Fatal("first warn should return true")
 	}
-	if warnRuntimeOnce(e) {
+	if warnRuntimeOnce("", e) {
 		t.Fatal("second same-key warn should return false (dedup)")
 	}
 	e.UnavailableReason = "not_executable"
-	if !warnRuntimeOnce(e) {
+	if !warnRuntimeOnce("", e) {
 		t.Fatal("reason change should allow re-warn")
 	}
 	// 恢复可用清除后，同一 key 可再告警
-	clearRuntimeWarn(&RuntimeEntry{Alias: "a", Path: "p", Source: RuntimeSourceConfig, UnavailableReason: "not_found"})
-	if !warnRuntimeOnce(&RuntimeEntry{Alias: "a", Path: "p", Source: RuntimeSourceConfig, UnavailableReason: "not_found"}) {
+	clearRuntimeWarn("", &RuntimeEntry{Alias: "a", Path: "p", Source: RuntimeSourceConfig, UnavailableReason: "not_found"})
+	if !warnRuntimeOnce("", &RuntimeEntry{Alias: "a", Path: "p", Source: RuntimeSourceConfig, UnavailableReason: "not_found"}) {
 		t.Fatal("cleared key should allow re-warn")
 	}
 }

@@ -104,11 +104,11 @@ func TestGetSettings(t *testing.T) {
 func TestUpdateSettings(t *testing.T) {
 	server := newSettingsTestServer(t, &fakeSettingsProvider{})
 
-	body, _ := json.Marshal(SettingsUpdateRequest{
-		Settings:      config.Settings{LogLevel: "debug"},
-		EnvFiles:      []string{"env/00-base.yaml"},
-		ExtensionDirs: []string{"extensions"},
-		Defaults:      &config.DefaultRestart{Restart: config.RestartConfig{MaxRetries: config.IntPtr(5)}},
+	body, _ := json.Marshal(map[string]any{
+		"log_level":      "debug",
+		"env_files":      []string{"env/00-base.yaml"},
+		"extension_dirs": []string{"extensions"},
+		"defaults":       &config.DefaultRestart{Restart: config.RestartConfig{MaxRetries: config.IntPtr(5)}},
 	})
 	resp := doAPICall(t, server, http.MethodPut, "/api/settings", body)
 	if resp.Code != http.StatusOK {
@@ -116,7 +116,7 @@ func TestUpdateSettings(t *testing.T) {
 	}
 
 	// 缺 EnvFiles/ExtensionDirs/Defaults（全 nil）→ 仅更新 Settings
-	body2, _ := json.Marshal(SettingsUpdateRequest{Settings: config.Settings{LogLevel: "warn"}})
+	body2, _ := json.Marshal(map[string]any{"log_level": "warn"})
 	resp = doAPICall(t, server, http.MethodPut, "/api/settings", body2)
 	if resp.Code != http.StatusOK {
 		t.Errorf("PUT settings partial: expected 200, got %d", resp.Code)

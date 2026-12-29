@@ -435,7 +435,9 @@ func strictValidateByFileNameWithEnvFiles(baseDir, path string, content []byte, 
 		if err := config.StrictUnmarshal(content, &em, config.DefaultSafeYAMLOptions); err != nil {
 			return err
 		}
-		em.TimeoutOmitted = em.TimeoutSeconds == 0
+		if err := config.ApplyTimeoutPresenceYAML(content, &em); err != nil {
+			return err
+		}
 		config.SetExtensionDefaults(&em)
 		if err := config.ValidateExtension(&em); err != nil {
 			return err
@@ -464,6 +466,9 @@ func strictValidateByFileNameWithEnvFiles(baseDir, path string, content []byte, 
 		}
 		var cfg config.Config
 		if err := config.StrictUnmarshal(content, &cfg, config.DefaultSafeYAMLOptions); err != nil {
+			return err
+		}
+		if err := config.ValidateExplicitZeroGuardFieldsYAML(content); err != nil {
 			return err
 		}
 		config.SetDefaults(&cfg)

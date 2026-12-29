@@ -42,10 +42,11 @@ func init() {
 
 // ValidateResult 校验结果结构
 type ValidateResult struct {
-	Valid    bool     `json:"valid"`
-	File     string   `json:"file"`
-	Errors   []string `json:"errors,omitempty"`
-	Warnings []string `json:"warnings,omitempty"`
+	Valid        bool     `json:"valid"`
+	File         string   `json:"file"`
+	CheckedFiles []string `json:"checked_files,omitempty"`
+	Errors       []string `json:"errors,omitempty"`
+	Warnings     []string `json:"warnings,omitempty"`
 }
 
 // runValidate 执行 validate 命令
@@ -163,7 +164,10 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		if result.Valid {
 			infof("%s: 校验通过", result.File)
 			if extraCount > 0 {
-				infof("  (另校验 %d 个服务/扩展配置文件均通过)", extraCount)
+				infof("  (另校验 %d 个服务/扩展/虚拟系统配置文件均通过)", extraCount)
+				for _, f := range result.CheckedFiles {
+					infof("    - %s", f)
+				}
 			}
 		} else {
 			for _, e := range result.Errors {
@@ -286,6 +290,7 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 		}
 		warnSingleFileRWMounts(sysPath, sysDir, sc.Mounts, result)
 		validSystems[sysName] = rootfsPath
+		recordCheckedFile(workDir, sysPath, result)
 		count++
 	}
 
@@ -334,6 +339,7 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 				}
 			}
 		}
+		recordCheckedFile(workDir, svcPath, result)
 		count++
 	}
 
@@ -381,6 +387,7 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 				}
 			}
 			warnSingleFileRWMounts(metaPath, filepath.Dir(metaPath), meta.Mounts, result)
+			recordCheckedFile(workDir, metaPath, result)
 			count++
 		}
 	}
@@ -432,11 +439,20 @@ func validateServicesAndExtensionsAt(workDir string, extensionDirs []string, res
 				result.Errors = append(result.Errors, fmt.Sprintf("%s: extension runs inside virtual system %q and cannot use outer runtime %q (set inherit_service_env: false if outer runtime is needed)", metaPath, effectiveSys, meta.Runtime))
 			}
 			warnSingleFileRWMounts(metaPath, filepath.Dir(metaPath), meta.Mounts, result)
+			recordCheckedFile(workDir, metaPath, result)
 			count++
 		}
 	}
 
 	return count
+}
+
+func recordCheckedFile(workDir, fullPath string, result *ValidateResult) {
+	if rel, err := filepath.Rel(workDir, fullPath); err == nil && !strings.HasPrefix(rel, "..") {
+		result.CheckedFiles = append(result.CheckedFiles, filepath.ToSlash(rel))
+		return
+	}
+	result.CheckedFiles = append(result.CheckedFiles, fullPath)
 }
 
 // shouldSkipManagedEntry 直接委托 watch.ResolveEntryDir / watch.IsBackupDir，

@@ -256,6 +256,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		retentionDays = extension.DefaultTaskRetentionDays
 	}
 	taskMgr := extension.NewTaskManager(retentionDays) // REQ-F-020: 默认7天保留
+	dispatcher.SetTaskManager(taskMgr)
 	// A-10-3 修复：超期任务从内存历史淘汰时同步清理对应磁盘 .log 文件（§2.2.16）
 	// 注意：extension_log.go 中服务级与全局扩展均统一落盘于 <logDir>/extensions/<ext>/<runID>.log
 	taskMgr.SetOnEvict(func(r *extension.RunResult) {
@@ -544,6 +545,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	apiServer.SetGuardEngines(snapEngine, orphanGuard, storageGuard)
 	orphanGuardRef.Store(orphanGuard)
+	// C-06 / A-14-02：隔离扩展启动时向孤儿治理注册 Mount Namespace inode 血缘
+	executor.SetOnIsolatedStart(func(inode uint64, svcName, extName, sysName string) {
+		orphanGuard.RegisterMountNSOwner(inode, guard.MountNSOwner{
+			Kind:        "extension",
+			ServiceName: svcName,
+			ExtName:     extName,
+			SystemName:  sysName,
+		})
+	})
 	rt.Hooks.OnPreStop = func(pCtx context.Context, svcName string) error {
 		pid := 0
 		if p, ok := rt.ProcessMgr.Get(svcName); ok && p != nil {

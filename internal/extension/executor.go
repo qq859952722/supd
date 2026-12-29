@@ -50,6 +50,16 @@ type Executor struct {
 	// svcLogHub / runLogHub 日志中心（经 SetLogHubs 注入，不破坏 NewExecutor 签名）。
 	svcLogHub *logging.ServiceLogHub
 	runLogHub *logging.RunLogHub
+
+	// onIsolatedStart 隔离扩展启动回调（C-06 / A-14-02：登记扩展进程的 Mount Namespace inode 至孤儿治理血缘表）。
+	onIsolatedStart func(mountNSInode uint64, serviceName, extName, systemName string)
+}
+
+// SetOnIsolatedStart 注册隔离扩展启动回调，用于将扩展的 Mount Namespace inode 登记至孤儿治理血缘表（C-06 / A-14-02）。
+func (e *Executor) SetOnIsolatedStart(fn func(mountNSInode uint64, serviceName, extName, systemName string)) {
+	e.mu.Lock()
+	e.onIsolatedStart = fn
+	e.mu.Unlock()
 }
 
 // SetLogHubs 注入共享服务日志中心与扩展任务日志唤醒中心（G-01-EX-01, G-02-01）。
@@ -65,6 +75,18 @@ func (e *Executor) RunLogHub() *logging.RunLogHub {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.runLogHub
+}
+
+func (e *Executor) notifyIsolatedStart(mountNSInode uint64, serviceName, extName, systemName string) {
+	if mountNSInode == 0 {
+		return
+	}
+	e.mu.RLock()
+	fn := e.onIsolatedStart
+	e.mu.RUnlock()
+	if fn != nil {
+		fn(mountNSInode, serviceName, extName, systemName)
+	}
 }
 
 func (e *Executor) registerActiveProc(runID string, proc *core.Process) {
@@ -159,6 +181,7 @@ type execContext struct {
 	command    []string
 	credential *syscall.Credential
 	workDir    string
+	systemName string
 	isolation  *nsenter.IsolationSpec // 仅扩展需要运行在虚拟系统或虚拟路径隔离中时非 nil
 }
 
@@ -381,6 +404,7 @@ func (e *Executor) buildExecContext(runID string, meta *config.ExtensionMeta, tc
 		command:    command,
 		credential: credential,
 		workDir:    workDir,
+		systemName: effectiveSystem,
 		isolation:  isolation,
 	}, nil
 }
@@ -699,6 +723,10 @@ func (e *Executor) Execute(ctx context.Context, meta *config.ExtensionMeta, tc T
 	}
 	e.registerActiveProc(ec.runID, process)
 	defer e.unregisterActiveProc(ec.runID)
+	// C-06 / A-14-02：隔离扩展启动后立即登记其 Mount Namespace inode，使四维血缘第 1 维对扩展生效
+	if ec.isolation != nil {
+		e.notifyIsolatedStart(process.MountNSInode(), tc.ServiceName, meta.Name, ec.systemName)
+	}
 	if tc.OnStart != nil {
 		tc.OnStart()
 	}

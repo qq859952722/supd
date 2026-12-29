@@ -4,6 +4,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -120,7 +121,7 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
-	if err := validateExplicitZeroGuardFields(data); err != nil {
+	if err := ValidateExplicitZeroGuardFieldsYAML(data); err != nil {
 		return nil, err
 	}
 	SetDefaults(cfg)
@@ -131,29 +132,21 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// validateExplicitZeroGuardFields 检测 YAML 中对正数守护阈值显式写入 0 的情况（K-06-1），
-// 防止 SetDefaults 静默将非法 0 替换为默认值而绕过下界校验；不改变结构体字段类型保持兼容。
-func validateExplicitZeroGuardFields(data []byte) error {
-	var raw struct {
-		Settings struct {
-			OrphanGuard struct {
-				ConfirmSeconds     *int `yaml:"confirm_seconds"`
-				GracePeriodSeconds *int `yaml:"grace_period_seconds"`
-				KillTimeoutSeconds *int `yaml:"kill_timeout_seconds"`
-			} `yaml:"orphan_guard"`
-			StorageGuard struct {
-				DiskWarnPercent     *int `yaml:"disk_warn_percent"`
-				DiskCriticalPercent *int `yaml:"disk_critical_percent"`
-				WriteTriggerMB      *int `yaml:"write_trigger_mb"`
-				MinRescanMinutes    *int `yaml:"min_rescan_minutes"`
-			} `yaml:"storage_guard"`
-		} `yaml:"settings"`
-	}
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil
-	}
+type rawOrphanGuardZeroCheck struct {
+	ConfirmSeconds     *int `yaml:"confirm_seconds" json:"confirm_seconds"`
+	GracePeriodSeconds *int `yaml:"grace_period_seconds" json:"grace_period_seconds"`
+	KillTimeoutSeconds *int `yaml:"kill_timeout_seconds" json:"kill_timeout_seconds"`
+}
+
+type rawStorageGuardZeroCheck struct {
+	DiskWarnPercent     *int `yaml:"disk_warn_percent" json:"disk_warn_percent"`
+	DiskCriticalPercent *int `yaml:"disk_critical_percent" json:"disk_critical_percent"`
+	WriteTriggerMB      *int `yaml:"write_trigger_mb" json:"write_trigger_mb"`
+	MinRescanMinutes    *int `yaml:"min_rescan_minutes" json:"min_rescan_minutes"`
+}
+
+func checkExplicitZeroGuardFields(og rawOrphanGuardZeroCheck, sg rawStorageGuardZeroCheck) error {
 	var errs []string
-	og := raw.Settings.OrphanGuard
 	if og.ConfirmSeconds != nil && *og.ConfirmSeconds == 0 {
 		errs = append(errs, "settings.orphan_guard.confirm_seconds: must be positive, got 0")
 	}
@@ -163,7 +156,6 @@ func validateExplicitZeroGuardFields(data []byte) error {
 	if og.KillTimeoutSeconds != nil && *og.KillTimeoutSeconds == 0 {
 		errs = append(errs, "settings.orphan_guard.kill_timeout_seconds: must be between 1 and 60, got 0")
 	}
-	sg := raw.Settings.StorageGuard
 	if sg.DiskWarnPercent != nil && *sg.DiskWarnPercent == 0 {
 		errs = append(errs, "settings.storage_guard.disk_warn_percent: must be between 50 and 98, got 0")
 	}
@@ -180,4 +172,32 @@ func validateExplicitZeroGuardFields(data []byte) error {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// ValidateExplicitZeroGuardFieldsYAML 检测 config.yaml 中对正数守护阈值显式写入 0 的情况（K-06-1），
+// 防止 SetDefaults 静默将非法 0 替换为默认值而绕过下界校验；不改变结构体字段类型保持兼容。
+func ValidateExplicitZeroGuardFieldsYAML(data []byte) error {
+	var raw struct {
+		Settings struct {
+			OrphanGuard  rawOrphanGuardZeroCheck  `yaml:"orphan_guard"`
+			StorageGuard rawStorageGuardZeroCheck `yaml:"storage_guard"`
+		} `yaml:"settings"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	return checkExplicitZeroGuardFields(raw.Settings.OrphanGuard, raw.Settings.StorageGuard)
+}
+
+// ValidateExplicitZeroGuardFieldsJSON 检测 PUT /api/settings 请求 JSON 中对正数守护阈值显式传入 0 的情况（C-01 / K-06-1），
+// 与 config.yaml 加载口径保持单一事实源。
+func ValidateExplicitZeroGuardFieldsJSON(body []byte) error {
+	var raw struct {
+		OrphanGuard  rawOrphanGuardZeroCheck  `json:"orphan_guard"`
+		StorageGuard rawStorageGuardZeroCheck `json:"storage_guard"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil
+	}
+	return checkExplicitZeroGuardFields(raw.OrphanGuard, raw.StorageGuard)
 }

@@ -413,19 +413,6 @@ func (rm *ReloadManager) ReloadServiceEnv(envPath string, serviceName string) *R
 	return result
 }
 
-// ReloadGlobalEnv 对比全局 env 变更
-// REQ-F-027: env/*.yaml（全局）→ 不影响已运行服务；新启动的服务用新 env
-func (rm *ReloadManager) ReloadGlobalEnv(envPath string) *ReloadResult {
-	result := &ReloadResult{}
-
-	changes := ClassifyChange(envPath, nil, nil)
-	// 全局 env 属于 NoImpact 类型，不记入 PendingChanges；
-	// 仅通过 ImmediateChanges 返回给调用方，让调用方感知变更类别。
-	result.ImmediateChanges = changes
-
-	return result
-}
-
 // GetAllPendingChanges 获取所有待生效变更
 // REQ-F-027: 用于 WebUI 展示所有待生效变更
 // RACE-1 修复：加读锁并深拷贝 Changes slice，避免与热重载并发读写

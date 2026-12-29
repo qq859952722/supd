@@ -39,7 +39,7 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 
 ## 三、已知偏差与待办
 
-> **当前状态**：无活动阻断、无活动偏差（`blockers.md` 与 `deviations.md` 均已清空）；主文档外记录清理的 **A 类（29 项）、B 类（16 项）与 C 类（2 项）已全部闭环**，仅剩 **E 类（38 项）**汇总于 [文档清理评估清单.md](file:///mnt/inas/dev/supd/docs/devlog/文档清理评估清单.md)，留待下一轮逐项评估。
+> **当前状态**：无活动阻断、无活动偏差、无剩余待办（`blockers.md` 与 `deviations.md` 均已清空；主文档外全部 A/B/C/D/E 清理项与 17 项代码待办已于 2026-12-29 全部闭环清零）。
 
 ---
 
@@ -116,10 +116,16 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-28 | **v0.3.8 全量只读审计（63.84 🟡 阻塞发布）+ 报告评估与根因/重构分析** | 先删历史 `tmp/audit/` 仅留 `audit_plan.md`；Phase 0 门禁全绿（build/vet/staticcheck 0 警告、17/17 包、`-race -count=3` 0 竞态、覆盖 64.6%、隔离 5/5、前端 123/123、106 路由/26 码）；Phase 1 WP1~WP5 omp 并发≤5 + WP6~WP8 主审直查；Phase 2 **主审独立 E1 复现 8 项**（B-03-01 `-race` / H-06-01 `unshare -rm` 嵌套挂载 / A-15-01 symlink 配额 / A-06-1 崩溃自愈 apply pending / A-06-4 删 service.yaml 静默停服 / A-08-5 防抖饥饿对照 / A-05-01 重试计数 1-2-3-0 / C-02-01 stopping 中 start 阻塞 7s 后 202）+ 自我证伪 3 项；Phase 3 脚本计分 **63.84（🔴3/🟠10/🟡51/🔵45=109 项）**，A/B/H 熔断封顶；三个 🔴 = 指针别名 Data Race、`:ro` 嵌套子挂载可写、扫描失败当 0 落盘致配额失效；Phase 4 报告 429 行 + 自洽门禁 5/5 PASS + 26 引用 0 越界；**评估文档**复核结论真实、相关性实测严格归链仅 **18/109=16.5%**（草稿曾高估 60% 已修正）、真根因为「生命周期 3 套实现（`.Transition()` 39 处仅 8 处门控）+ 失败/空类型不可区分」、重构仅覆盖 **8/109=7.3%**（3🔴 各 1~2 行可止血，P0→P3 约 6~7 天，P1/P2 前须先补回归测试）；全程只读（`git status` 61 项 md5 一致），并先推送 `832eac9` | [notes/2026-12-28.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-28.md) |
 | 12-28 | **本轮审计修复质量全面评估（52.34 🟠 不可发布）** | 对象 `42deac0`/`a338f1a`/`b61048c`（56 文件） vs 基线 `2b79ffb`；逐项读码 109 项 + 17 项 E1 实测 + 4 项变异测试 + A/B 双 worktree 对照。**3 个 🔴 止血修复全部实测生效**（`B-03-01` `-race` 零竞态、`H-06-01` `unshare -rm` 嵌套子挂载 RO、`A-15-01` 不覆零不落盘）；但**新增 3 🟠 回归**（`R-N1` 非 root 隔离扩展无法启动、`R-N2` dry_run 丢 TempEnv/4 层 env、`R-N4` tracker 永久泄漏，前两项 A/B 证实基线 PASS→当前 FAIL）+ `R-N3`🟡（`A-03-02` 白名单 4 个规格外值）+ 3 项 🔵；**42 项未落地**（B12 全批 15 项 diff=0、`A-08-2` 全仓 0 处、12 项暂缓未登记台账）；已落地 57 项中仅 7 项有守护（方案点名 7 用例全缺，`A-05-01` 变异回滚仍 PASS）。门禁全绿但未暴露缺陷。产物 `tmp/audit/修复质量审计报告-2026-12-28.md` + `results/fix_quality_rescore.py`；工作区全程干净 | [notes/2026-12-28.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-28.md) |
 | 12-28 | **v0.4.0 发布：回归收口 + 真实运行 E2E + Chrome 159 UI 13/13 实测全绿** | 完成 `R-N1`～`R-N7`、B10～B13 剩余项与 `concurrency.go` TOCTOU 收口，补 8 回归测试与 `DEV-039`；`2b79ffb` 基线 68 文件逐行核验 3🔴/9🟠 彻底修复；`go vet`/`staticcheck`/17 包单测/`extension -race`/前端 `tsc`+19 文件 Vitest+`build`+`verify-embed` 全绿；隔离 E2E（C-02-01/A-15-01/R-N2/R-N3/A-03-04/A-06-1/A-06-4/A-08-5/D-06-01~03/R-N7/notify/穿越）与真实 Chrome 159 CDP 13/13 UI 实测全绿；升级至 `v0.4.0` | [notes/2026-12-28.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-28.md) |
+| 12-29 | **主文档外记录全面清零 + C-01～C-09 / E-01～E-08 全量收口** | 合并 `K-03-1` 至 `v1.7` §2.5.3，清空 `blockers.md`/`deviations.md` 并删除临时清理清单；逐项实施并静态审计+动态验证全部 17 项代码待办（显式 `0` 校验统一、YAML AST 无损写回、孤儿治理补发事件与内核存活时长、隔离扩展 MountNS 注册、隔离引擎单测覆盖 9.6%→45.7%、`sys rm` 联动、`validate` 列出文件清单、`runtime` 别名校验、删两处死代码、隐藏目录跳过统一、发现期 WARN 去重、`serialize` 全路径 `pending` 登记、`runtimeWarnDedup` 分桶、fallback `MemoryMetric: "rss"`） | [notes/2026-12-29.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-29.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-28：v0.4.0 正式升级发版）
+## 七、最近会话重点（2026-12-29：主文档外记录与 17 项代码待办全部清零）
+
+- **文档收口**：合并 `K-03-1` 至 `docs/需求规格说明_v1.7.md` §2.5.3；清空 `blockers.md`/`deviations.md`，删除临时过程文件 `docs/devlog/文档清理评估清单.md`，全仓 0 活动阻断、0 活动偏差、0 剩余待办。
+- **代码收口（17 项全部闭环）**：完成 C 类 9 项（`C-01`～`C-09`）与 E 类 8 项（`E-01`～`E-08`），均通过静态审计与动态/竞态测试。
+
+### 更早会话重点（2026-12-28：v0.4.0 正式升级发版）
 
 - **触发**：用户要求「以出审计报告时的代码版本为基础评估测试，并组织一次深入而全面的真实运行测试以及 UI 测试，通过后升级到 0.4.0」。
 - **基线核验**：完成 `2b79ffb` 至当前工作区 68 个变更文件的逐行评估与回归修复（3🔴/9🟠 彻底修复，`concurrency.go` 补持锁 TOCTOU 检查）。

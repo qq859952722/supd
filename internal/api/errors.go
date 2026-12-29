@@ -53,12 +53,21 @@ func respondJSON(w http.ResponseWriter, status int, data any) {
 // decodeJSONBody 解析请求体 JSON（X-11 修复：默认限制单次解码上限 1MB 防大包 DoS）。
 // N-01-001 修复：空 body 时返回友好错误消息（避免向用户暴露 "EOF"）。
 func decodeJSONBody(r *http.Request, dst any) error {
-	limited := io.LimitReader(r.Body, MaxConfigSize+1)
-	if err := json.NewDecoder(limited).Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return errors.New("请求体不能为空")
-		}
-		return fmt.Errorf("invalid request body: %w", err)
+	_, err := decodeJSONBodyWithRaw(r, dst)
+	return err
+}
+
+// decodeJSONBodyWithRaw 读取受限请求体并解码为 JSON，同时返回原始字节供字段显式存在性检查。
+func decodeJSONBodyWithRaw(r *http.Request, dst any) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxConfigSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("invalid request body: %w", err)
 	}
-	return nil
+	if len(raw) == 0 {
+		return nil, errors.New("请求体不能为空")
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return nil, fmt.Errorf("invalid request body: %w", err)
+	}
+	return raw, nil
 }

@@ -61,6 +61,20 @@ type Dispatcher struct {
 	mu               sync.RWMutex        // B-06-001 修复：保护 eventPublisher 与 globalEnvFiles 并发读写
 	eventPublisher   core.EventPublisher // P-03-001 修复：事件发布器
 	globalEnvFiles   []string            // config.yaml env_files；相对路径基于 baseDir
+	taskMgr          *TaskManager        // E-06 / A-04-01：供 serialize 排队时统一记录 pending→running 状态
+}
+
+// SetTaskManager 注入任务管理器，用于 serialize 排队任务的 pending→running 状态统一登记（E-06 / A-04-01）。
+func (d *Dispatcher) SetTaskManager(tm *TaskManager) {
+	d.mu.Lock()
+	d.taskMgr = tm
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) getTaskManager() *TaskManager {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.taskMgr
 }
 
 // SetHardLimitSeconds 并发安全更新扩展硬超时上限（K-04-1 热重载立即生效）。
@@ -623,7 +637,41 @@ func (d *Dispatcher) executeWithConcurrency(ctx context.Context, meta *config.Ex
 		})
 	}
 
-	result, err := tracker.Apply(ctx, runID, func(childCtx context.Context) (*RunResult, error) {
+	// E-06 / A-04-01：serialize 排队时在锁同步入队点记录 TaskPending，真正执行时经 OnStart 推进为 TaskRunning，
+	// 覆盖 on_demand / cron / service_lifecycle / supd_lifecycle / operation 全路径，消除预检 TOCTOU。
+	var onQueued func()
+	if tm := d.getTaskManager(); tm != nil && !tc.DryRun {
+		onQueued = func() {
+			tm.RecordRun(&RunResult{
+				RunID:         runID,
+				ExtensionName: meta.Name,
+				ActionID:      actionID,
+				State:         TaskPending,
+				StartedAt:     time.Now(),
+				TriggerType:   tc.EventType,
+				ServiceName:   tc.ServiceName,
+			})
+		}
+		prevOnStart := tc.OnStart
+		tc.OnStart = func() {
+			if cur := tm.GetRun(runID); cur != nil && cur.State == TaskPending {
+				tm.RecordRun(&RunResult{
+					RunID:         runID,
+					ExtensionName: meta.Name,
+					ActionID:      actionID,
+					State:         TaskRunning,
+					StartedAt:     time.Now(),
+					TriggerType:   tc.EventType,
+					ServiceName:   tc.ServiceName,
+				})
+			}
+			if prevOnStart != nil {
+				prevOnStart()
+			}
+		}
+	}
+
+	result, err := tracker.ApplyWithQueuedHook(ctx, runID, onQueued, func(childCtx context.Context) (*RunResult, error) {
 		d.mu.RLock()
 		hardLimit := d.hardLimitSeconds
 		d.mu.RUnlock()

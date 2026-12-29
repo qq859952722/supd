@@ -731,23 +731,6 @@ func TestReloadManager_ReloadServiceEnv(t *testing.T) {
 	}
 }
 
-// REQ-F-027: ReloadGlobalEnv 便捷方法
-
-func TestReloadManager_ReloadGlobalEnv(t *testing.T) {
-	d := NewDiscovery("/etc/supd", "/var/log/supd")
-	rm := NewReloadManager(d)
-
-	result := rm.ReloadGlobalEnv("/etc/supd/env/00-base.yaml")
-
-	// 全局 env → NoImpact，不放入 PendingChanges
-	if len(result.ImmediateChanges) == 0 {
-		t.Error("expected changes for global env modification")
-	}
-	if result.ImmediateChanges[0].Category != CategoryNoImpact {
-		t.Errorf("expected NoImpact category, got %s", result.ImmediateChanges[0].Category)
-	}
-}
-
 // REQ-F-027: 全局扩展变更正确分类
 
 func TestReloadManager_GlobalExtensionChanges(t *testing.T) {

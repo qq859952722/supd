@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 
@@ -102,6 +101,8 @@ type Discovery struct {
 	baseDir       string   // /etc/supd/
 	logDir        string   // /var/log/supd/
 	extensionDirs []string // 全局扩展目录；相对路径基于 baseDir
+	warnMu        sync.Mutex
+	warnSeen      map[string]struct{} // E-05 / WP4-EX-4: 实例级发现期 WARN 去重表
 }
 
 // NewDiscovery 创建文件发现器。
@@ -114,6 +115,7 @@ func NewDiscovery(baseDir, logDir string, extensionDirs ...string) *Discovery {
 		baseDir:       baseDir,
 		logDir:        logDir,
 		extensionDirs: extensionDirs,
+		warnSeen:      make(map[string]struct{}),
 	}
 }
 
@@ -171,18 +173,37 @@ func (d *Discovery) Scan() *DiscoveryResult {
 }
 
 // warnMissingDependencies 对 depends_on 引用不存在的服务输出 WARN（K-01-2，不记 DiscoveryError 以保持 reload 契约）。
+// E-05 / WP4-EX-4：按实例去重，避免任意无关文件变更触发热重载时重复刷屏；依赖恢复后自动摘除记录。
 func (d *Discovery) warnMissingDependencies(result *DiscoveryResult) {
+	active := make(map[string]struct{})
+	d.warnMu.Lock()
+	if d.warnSeen == nil {
+		d.warnSeen = make(map[string]struct{})
+	}
 	for svcName, svc := range result.Services {
 		if svc == nil || svc.Config == nil {
 			continue
 		}
 		for _, dep := range svc.Config.DependsOn {
 			if _, ok := result.Services[dep]; !ok {
-				slog.Warn("service depends_on references non-existent service",
-					"service", svcName, "dependency", dep, "config", svc.ConfigPath)
+				key := "dep:" + svcName + "->" + dep
+				active[key] = struct{}{}
+				if _, seen := d.warnSeen[key]; !seen {
+					d.warnSeen[key] = struct{}{}
+					slog.Warn("service depends_on references non-existent service",
+						"service", svcName, "dependency", dep, "config", svc.ConfigPath)
+				}
 			}
 		}
 	}
+	for k := range d.warnSeen {
+		if strings.HasPrefix(k, "dep:") {
+			if _, stillActive := active[k]; !stillActive {
+				delete(d.warnSeen, k)
+			}
+		}
+	}
+	d.warnMu.Unlock()
 }
 
 // discoverSystems 扫描 baseDir/systems/ 发现虚拟系统。
@@ -367,8 +388,8 @@ func (d *Discovery) discoverServices(result *DiscoveryResult) {
 		}
 
 		svcName := entry.Name()
-		// 跳过删除服务时生成的备份目录（<name>.bak.<timestamp>）
-		if isBackupDir(svcName) {
+		// 跳过删除服务时生成的备份目录（<name>.bak.<timestamp>）与点前缀隐藏/staging 目录（E-04 / A-08-4，对齐 systems）
+		if isBackupDir(svcName) || strings.HasPrefix(svcName, ".") {
 			continue
 		}
 		svcDir := filepath.Join(servicesDir, svcName)
@@ -467,8 +488,8 @@ func (d *Discovery) discoverGlobalExtensionsDir(extDir string, result *Discovery
 		}
 
 		extName := entry.Name()
-		// 跳过删除扩展时生成的备份目录（<name>.bak.<timestamp>）
-		if isBackupDir(extName) {
+		// 跳过删除扩展时生成的备份目录（<name>.bak.<timestamp>）与点前缀隐藏/staging 目录（E-04 / A-08-4，对齐 systems）
+		if isBackupDir(extName) || strings.HasPrefix(extName, ".") {
 			continue
 		}
 		extSubDir := filepath.Join(extDir, extName)
@@ -607,8 +628,8 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 		}
 
 		extName := entry.Name()
-		// 跳过删除扩展时生成的备份目录（<name>.bak.<timestamp>）
-		if isBackupDir(extName) {
+		// 跳过删除扩展时生成的备份目录（<name>.bak.<timestamp>）与点前缀隐藏/staging 目录（E-04 / A-08-4，对齐 systems）
+		if isBackupDir(extName) || strings.HasPrefix(extName, ".") {
 			continue
 		}
 		extSubDir := filepath.Join(svcExtDir, extName)
@@ -673,29 +694,4 @@ func (d *Discovery) discoverServiceExtensions(svcEntry *ServiceEntry, result *Di
 
 		svcEntry.Extensions[extName] = extEntry
 	}
-}
-
-// DiscoverEnvFiles 环境变量文件发现
-// REQ-F-025: 全局 baseDir/env/ 下所有 *.yaml 文件
-func (d *Discovery) DiscoverEnvFiles() []string {
-	envDir := filepath.Join(d.baseDir, "env")
-	var envFiles []string
-
-	entries, err := os.ReadDir(envDir)
-	if err != nil {
-		return envFiles
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if strings.HasSuffix(entry.Name(), ".yaml") {
-			envFiles = append(envFiles, filepath.Join(envDir, entry.Name()))
-		}
-	}
-
-	// 按文件名排序保证稳定顺序
-	sort.Strings(envFiles)
-	return envFiles
 }

@@ -124,14 +124,23 @@ func BuildRegistryAt(baseDir string, configRuntimes map[string]string, scanRunti
 			resolved[alias] = path
 		}
 	}
-	return BuildRegistry(resolved, scanRuntimes)
+	scope := ""
+	if baseDir != "" {
+		scope = filepath.Clean(baseDir)
+	}
+	return buildRegistryWithScope(scope, resolved, scanRuntimes)
 }
 
 // BuildRegistry 便捷函数：按三层优先级构建完整的运行时注册表。
 // REQ-F-028: 优先级 config > scan > builtin
 // REQ-F-029: 构建完成后校验所有运行时可用性
 func BuildRegistry(configRuntimes map[string]string, scanRuntimes map[string]string) *RuntimeRegistry {
+	return buildRegistryWithScope("", configRuntimes, scanRuntimes)
+}
+
+func buildRegistryWithScope(scope string, configRuntimes map[string]string, scanRuntimes map[string]string) *RuntimeRegistry {
 	registry := NewRuntimeRegistry()
+	registry.scope = scope
 
 	// 第1层：注册内置默认（最低优先级）
 	RegisterBuiltin(registry)

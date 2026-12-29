@@ -1,9 +1,12 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"go.yaml.in/yaml/v4"
 
 	"github.com/supdorg/supd/internal/identity"
 )
@@ -20,7 +23,7 @@ type ExtensionMeta struct {
 	InheritServiceEnv *bool    `yaml:"inherit_service_env" json:"inherit_service_env,omitempty"`
 	System            string   `yaml:"system" json:"system,omitempty"`
 	Mounts            []string `yaml:"mounts" json:"mounts,omitempty"`
-	TimeoutSeconds    int      `yaml:"timeout_seconds,omitempty" json:"timeout_seconds"`
+	TimeoutSeconds    int      `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
 	TimeoutOmitted    bool     `yaml:"-" json:"-"` // LoadExtension 标记 meta.yaml 是否省略了 timeout_seconds，供运行期应用全局 extension_default_timeout_seconds（K-04-1）
 	RunAs          string   `yaml:"run_as" json:"run_as,omitempty"`
 	RunAsUID       int      `yaml:"run_as_uid" json:"run_as_uid,omitempty"`       // UID 模式：直接指定 uid（与 run_as 互斥）
@@ -129,6 +132,48 @@ func SetExtensionDefaults(meta *ExtensionMeta) {
 	}
 }
 
+// ApplyTimeoutPresenceYAML 根据原始 YAML 中是否显式声明 timeout_seconds 设置 TimeoutOmitted，
+// 并在显式写入 0 时直接拒绝（E-01 / K-02-1），防止后续 SetExtensionDefaults 静默改写为默认 600。
+func ApplyTimeoutPresenceYAML(data []byte, meta *ExtensionMeta) error {
+	var raw struct {
+		TimeoutSeconds *int `yaml:"timeout_seconds"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		meta.TimeoutOmitted = meta.TimeoutSeconds == 0
+		return nil
+	}
+	if raw.TimeoutSeconds == nil {
+		meta.TimeoutOmitted = true
+		return nil
+	}
+	meta.TimeoutOmitted = false
+	if *raw.TimeoutSeconds == 0 {
+		return fmt.Errorf("timeout_seconds: must be positive, got 0")
+	}
+	return nil
+}
+
+// ApplyTimeoutPresenceJSON 根据原始 JSON 中是否显式声明 timeout_seconds 设置 TimeoutOmitted，
+// 并在显式传入 0 时直接拒绝（E-01 / K-02-1），防止后续 SetExtensionDefaults 静默改写为默认 600。
+func ApplyTimeoutPresenceJSON(data []byte, meta *ExtensionMeta) error {
+	var raw struct {
+		TimeoutSeconds *int `json:"timeout_seconds"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		meta.TimeoutOmitted = meta.TimeoutSeconds == 0
+		return nil
+	}
+	if raw.TimeoutSeconds == nil {
+		meta.TimeoutOmitted = true
+		return nil
+	}
+	meta.TimeoutOmitted = false
+	if *raw.TimeoutSeconds == 0 {
+		return fmt.Errorf("timeout_seconds: must be positive, got 0")
+	}
+	return nil
+}
+
 // LoadExtension 从 meta.yaml 文件加载扩展配置，填充默认值并校验
 func LoadExtension(path string) (*ExtensionMeta, error) {
 	data, err := os.ReadFile(path)
@@ -141,7 +186,9 @@ func LoadExtension(path string) (*ExtensionMeta, error) {
 		return nil, fmt.Errorf("parse extension meta %s: %w", path, err)
 	}
 
-	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
+	if err := ApplyTimeoutPresenceYAML(data, meta); err != nil {
+		return nil, err
+	}
 	SetExtensionDefaults(meta)
 	if err := ValidateExtension(meta); err != nil {
 		return nil, err

@@ -218,12 +218,16 @@ func (s *Server) handleCreateExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var meta config.ExtensionMeta
-	if err := decodeJSONBody(r, &meta); err != nil {
+	rawBody, err := decodeJSONBodyWithRaw(r, &meta)
+	if err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
 
-	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
+	if err := config.ApplyTimeoutPresenceJSON(rawBody, &meta); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+		return
+	}
 	config.SetExtensionDefaults(&meta)
 	if err := config.ValidateExtension(&meta); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
@@ -321,13 +325,15 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 				respondError(w, errors.ErrInvalidRequest, err.Error())
 				return
 			}
-			// 保留 TimeoutOmitted 语义：该字段带 json:"-"，未显式传 timeout_seconds 时继承原值，避免硬上限下调误拒部分更新
+			// 保留 TimeoutOmitted 语义：该字段带 json:"-"，未显式传 timeout_seconds 时继承原值，避免硬上限下调误拒部分更新；
+			// 显式传入 timeout_seconds: 0 时直接拒绝（E-01 / K-02-1）。
 			var rawFields map[string]json.RawMessage
 			if err := json.Unmarshal(rawBody, &rawFields); err == nil {
 				if _, hasTimeout := rawFields["timeout_seconds"]; !hasTimeout {
 					merged.TimeoutOmitted = existing.Meta.TimeoutOmitted
-				} else {
-					merged.TimeoutOmitted = merged.TimeoutSeconds == 0
+				} else if err := config.ApplyTimeoutPresenceJSON(rawBody, &merged); err != nil {
+					respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+					return
 				}
 			}
 			merged.Name = existing.Meta.Name
@@ -349,7 +355,10 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 			respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("extension name mismatch: path %q vs body %q", name, meta.Name))
 			return
 		}
-		meta.TimeoutOmitted = meta.TimeoutSeconds == 0
+		if err := config.ApplyTimeoutPresenceJSON(rawBody, &meta); err != nil {
+			respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+			return
+		}
 		config.SetExtensionDefaults(&meta)
 		if err := config.ValidateExtension(&meta); err != nil {
 			respondError(w, errors.ErrServiceConfigInvalid, err.Error())
@@ -728,6 +737,10 @@ func (s *Server) handleImportExtension(w http.ResponseWriter, r *http.Request) {
 		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid meta.yaml: %v", err))
 		return
 	}
+	if err := config.ApplyTimeoutPresenceYAML(metaData, &meta); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("meta.yaml validation failed: %v", err))
+		return
+	}
 	config.SetExtensionDefaults(&meta)
 	if err := config.ValidateExtension(&meta); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, fmt.Sprintf("meta.yaml validation failed: %v", err))
@@ -996,12 +1009,16 @@ func (s *Server) handleCreateServiceExtension(w http.ResponseWriter, r *http.Req
 	}
 
 	var meta config.ExtensionMeta
-	if err := decodeJSONBody(r, &meta); err != nil {
+	rawBody, err := decodeJSONBodyWithRaw(r, &meta)
+	if err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
 
-	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
+	if err := config.ApplyTimeoutPresenceJSON(rawBody, &meta); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+		return
+	}
 	config.SetExtensionDefaults(&meta)
 	if err := config.ValidateExtension(&meta); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
@@ -1041,12 +1058,16 @@ func (s *Server) handleUpdateServiceExtension(w http.ResponseWriter, r *http.Req
 	}
 
 	var meta config.ExtensionMeta
-	if err := decodeJSONBody(r, &meta); err != nil {
+	rawBody, err := decodeJSONBodyWithRaw(r, &meta)
+	if err != nil {
 		respondError(w, errors.ErrInvalidRequest, err.Error())
 		return
 	}
 
-	meta.TimeoutOmitted = meta.TimeoutSeconds == 0
+	if err := config.ApplyTimeoutPresenceJSON(rawBody, &meta); err != nil {
+		respondError(w, errors.ErrServiceConfigInvalid, err.Error())
+		return
+	}
 	config.SetExtensionDefaults(&meta)
 	if err := config.ValidateExtension(&meta); err != nil {
 		respondError(w, errors.ErrServiceConfigInvalid, err.Error())

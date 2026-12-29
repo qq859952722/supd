@@ -124,14 +124,31 @@ func (g *OrphanGuard) enforcePolicies(ctx context.Context, cfg config.OrphanGuar
 			Success:       err == nil,
 			Error:         errString(err),
 		})
+		origin := p.tree.OriginService
+		if origin == "" {
+			origin = "未知来源"
+		}
+		// C-03 / A-14-04：自动清理或触发资源熔断时同步发布 system_resource_warning 事件（规格 §2.17.1）
+		if g.hooks.OnEvent != nil {
+			g.hooks.OnEvent(map[string]any{
+				"category":        "orphan_guard",
+				"action":          p.action,
+				"pid":             p.tree.PID,
+				"comm":            p.tree.Comm,
+				"origin_service":  origin,
+				"virtual_system":  p.tree.VirtualSystem,
+				"risk_category":   p.tree.RiskCategory,
+				"released_mem_mb": p.tree.MemoryMB,
+				"success":         err == nil,
+				"reason":          p.reason,
+				"message": fmt.Sprintf("已自动清理孤儿进程 PID %d (%s，来源: %s，释放 %.1f MB)：%s",
+					p.tree.PID, p.tree.Comm, origin, p.tree.MemoryMB, p.reason),
+			})
+		}
 		if cfg.EffectiveNotifyOnAction() && g.hooks.OnNotify != nil {
 			level := "info"
 			if p.action == "resource_fuse" {
 				level = "warning"
-			}
-			origin := p.tree.OriginService
-			if origin == "" {
-				origin = "未知来源"
 			}
 			g.hooks.OnNotify(level, fmt.Sprintf("已自动清理孤儿进程 PID %d (%s，来源: %s，释放 %.1f MB)：%s",
 				p.tree.PID, p.tree.Comm, origin, p.tree.MemoryMB, p.reason))
