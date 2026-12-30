@@ -10,7 +10,7 @@
 
 - **阶段**：维护/修复/测试阶段（57 Task 全部完成，8 阶段任务执行计划闭合）
 - **质量水位**：⭐ 优秀，1000+ 单元测试通过（Go + 前端），零竞态；go vet 零警告
-- **当前版本**：v0.4.3（Monaco 本地化打包 + 仪表盘版本双前缀修复；版本升级见 `version-upgrade-guide.md`）
+- **当前版本**：v0.4.4（Monaco 本地化打包 + `monaco-yaml` Worker 兼容桥接 + 仪表盘 `vv` 双前缀修复；版本升级见 `version-upgrade-guide.md`）
 
 ### 验证命令（每次改动后必跑）
 ```bash
@@ -141,6 +141,7 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-30 | **Batch Y5.2（CI 工作流、构建脚本、规格同步与仓库卫生 / Stage 5 最终收尾）** | 0 生产业务代码改动，收口 6 项交付卫生项：`release.yml` 与 `README.md` 全面清理旧 `USER supd` / 冗余 `--user 0:0`（同模式补齐 `README` 额外 3 处）并升 `Node.js 24+`；`release.yml` 与 `build-push.yml` 补顶层 `permissions: { contents: read }` 并引入 `ALPINE_VERSION: "3.21"` / `ALPINE_CACHE_TAG: "alpine321"` 消除 `alpine320` 缓存键漂移；`scripts/build-debian-slim-rootfs.sh` unshare 分支补合并 `trap` 同时清理 `TMP_OUTPUT` 与 `WORK_TMP`；`docs/需求规格说明_v1.7.md` §2.4.3 精准拆分 `starting` 期 `needs_restart` 与 `immediate` 行为消除 M5 漂移；`.workbuddy/` 6 文件 `git rm -r --cached` 移出索引（本地保留）并加入 `.gitignore`/`.dockerignore`；Y5.2 专项+Skill 12 示例+Stage 5 最终全量门禁（`vet`/`staticcheck`/`unshare -rm`/前端 39 文件 207 测/`make all` `verify-embed`/17 包 `-race`）全部 PASS | [notes/2026-12-30.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-30.md) |
 | 12-30 | **v0.4.2 发版：Stage 1～Stage 5（`Batch Y1.1`～`Y5.2`）全量收口与 PATCH 发布** | 更新 `README.md`、`version-upgrade-guide.md`、`session-notes.md` 至 `v0.4.2`；保留忽略目录 `tmp/audit/` 不入库；提交 `main` 并打 annotated tag `v0.4.2`，重跑 `make all` 注入干净版本 `v0.4.2` 后推送 GitHub（触发 Release CI） | [notes/2026-12-30.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-30.md) |
 | 12-30 | **v0.4.3 发版：Monaco 本地化打包 + 仪表盘 `vv` 双前缀修复** | `MonacoEditor.tsx` 显式引入本地 `monaco-editor` 与 `editor`/`json`/`yaml` Worker 并调用 `loader.config({ monaco })`，彻底移除公网 `cdn.jsdelivr.net` 依赖；修复 `SystemResources.tsx` 运行时间卡片 `vv` 双前缀；补齐 2 个单测文件的 `MonacoEditor` mock；前端 39/39 全绿、`make all` 嵌入并推送 `v0.4.3` | [notes/2026-12-30.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-30.md) |
+| 12-30 | **v0.4.4 发版：修复 `monaco-yaml` 与 `monaco-editor@0.55.1` Worker 兼容性** | 浏览器复验发现 `monaco-editor@0.55.1` 的 `editor.createWebWorker` 不再识别 `monaco-yaml@5.5.1` 传入的 `label`/`moduleId`/`createData`；在 `MonacoEditor.tsx` 桥接转交本地 `yaml.worker`，浏览器实测零 CDN、0 控制台错误、`yaml.worker` 200 OK；发布 `v0.4.4` 并推送 GitHub | [notes/2026-12-30.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-30.md) |
 
 ---
 

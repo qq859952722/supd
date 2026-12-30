@@ -31,6 +31,22 @@ let yamlConfigured = false
 function ensureYamlSetup(monaco: Monaco) {
   if (yamlConfigured) return
   yamlConfigured = true
+  // 兼容 monaco-yaml@5.5.x 与 monaco-editor@0.55.x：
+  // monaco-editor 0.55 的 editor.createWebWorker 仅接受 { worker }，不再解析 label/moduleId/createData，
+  // 否则 monaco-worker-manager 会回退到通用 editor.worker 并报 Missing requestHandler or method。
+  const origCreateWebWorker = monaco.editor.createWebWorker.bind(monaco.editor)
+  monaco.editor.createWebWorker = ((opts: Record<string, unknown>) => {
+    if (!opts.worker && (opts.label === 'yaml' || opts.label === 'yml')) {
+      const w = new yamlWorker()
+      w.postMessage('ignore')
+      w.postMessage(opts.createData)
+      return origCreateWebWorker({
+        ...opts,
+        worker: Promise.resolve(w),
+      } as never)
+    }
+    return origCreateWebWorker(opts as never)
+  }) as typeof monaco.editor.createWebWorker
   configureMonacoYaml(monaco, {
     enableSchemaRequest: false,
     schemas: supdYamlSchemas,
