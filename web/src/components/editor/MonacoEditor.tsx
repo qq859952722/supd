@@ -2,8 +2,25 @@
 // monaco-yaml语言服务集成、多语言高亮、查找替换、格式化、Ctrl+S保存、编辑器工具栏
 
 import { useRef, useCallback, useEffect, useState, type CSSProperties } from 'react'
-import Editor, { type OnMount, type Monaco } from '@monaco-editor/react'
+import Editor, { loader, type OnMount, type Monaco } from '@monaco-editor/react'
+import * as monacoEditor from 'monaco-editor'
+import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker'
+import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker'
+import yamlWorker from 'monaco-yaml/yaml.worker?worker'
 import { configureMonacoYaml } from 'monaco-yaml'
+
+// 本地化打包 Monaco：避免 @monaco-editor/react 默认从 cdn.jsdelivr.net 拉取静态资源，
+// 保障内网/离线环境秒开并消除公网 CDN 依赖
+if (typeof self !== 'undefined' && !self.MonacoEnvironment) {
+  self.MonacoEnvironment = {
+    getWorker(_workerId: string, label: string) {
+      if (label === 'json') return new jsonWorker()
+      if (label === 'yaml' || label === 'yml') return new yamlWorker()
+      return new editorWorker()
+    },
+  }
+}
+loader.config({ monaco: monacoEditor })
 import { Save, Wand2, Search, Replace, Code } from 'lucide-react'
 import { useTheme } from '@/lib/theme'
 import { Select } from '@/components/ui/Select'

@@ -1,6 +1,11 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import YAML from 'yaml'
 import { QueryClient } from '@tanstack/react-query'
+
+vi.mock('@/components/editor/MonacoEditor', () => ({
+  MonacoEditor: () => null,
+}))
+
 import { parseExtConfig, serializeExtConfig } from './ExtensionDetail'
 import { buildCreateExtensionPayload, initialFormState } from './Extensions'
 import { validateSettingsBeforeSave } from './Settings'

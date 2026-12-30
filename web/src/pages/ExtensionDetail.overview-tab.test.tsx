@@ -19,6 +19,12 @@ vi.mock('@/lib/api-client', async () => {
   }
 })
 
+vi.mock('@/components/editor/MonacoEditor', () => ({
+  MonacoEditor: ({ value, onChange }: { value: string; onChange?: (v: string) => void }) => (
+    <textarea data-testid="monaco-mock" value={value} onChange={(e) => onChange?.(e.target.value)} />
+  ),
+}))
+
 import { OverviewTab } from '@/pages/ExtensionDetail'
 import { TaskToastProvider } from '@/components/ui/TaskToast'
 

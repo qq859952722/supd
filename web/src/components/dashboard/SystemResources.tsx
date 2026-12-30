@@ -220,7 +220,7 @@ export function SystemResourcesPanel() {
               </div>
             )}
             <div className="text-xs text-[var(--color-text-tertiary)]">
-              {data ? `v${data.version}` : '-'}
+              {data?.version ?? '-'}
             </div>
           </div>
         </div>
