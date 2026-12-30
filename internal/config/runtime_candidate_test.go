@@ -193,7 +193,7 @@ func TestClassifyRuntimeContent_Basic(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := classifyRuntimeContent([]byte(c.data))
+			err := classifyRuntimeContent("", []byte(c.data))
 			if (err == nil) != c.wantNil {
 				t.Errorf("wantNil=%v, got err=%v", c.wantNil, err)
 			}
@@ -271,5 +271,30 @@ func TestClassifyRuntimeFile_SharedObjectRenamed(t *testing.T) {
 	}
 	if err := ClassifyRuntimeFile(renamed); err == nil {
 		t.Error("expected reject renamed shared object, got nil")
+	}
+}
+
+// TestClassifyRuntimeUpload_SharedObjectAndShebang_A1202 验证 A-12-02：
+// ELF 分支拦截 *.so / *.so.*，同 ELF 合法名称放行；名为 legit.so 的 shebang 脚本不被误拒。
+func TestClassifyRuntimeUpload_SharedObjectAndShebang_A1202(t *testing.T) {
+	shBin, err := execLookPathForTest("sh")
+	if err != nil {
+		t.Skip("sh binary not found")
+	}
+	elfData, err := os.ReadFile(shBin)
+	if err != nil {
+		t.Fatalf("read %s: %v", shBin, err)
+	}
+	if err := ClassifyRuntimeUpload("libc.so.6", elfData); err == nil {
+		t.Error("expected ClassifyRuntimeUpload to reject ELF named libc.so.6")
+	}
+	if err := ClassifyRuntimeUpload("libfoo.so", elfData); err == nil {
+		t.Error("expected ClassifyRuntimeUpload to reject ELF named libfoo.so")
+	}
+	if err := ClassifyRuntimeUpload("my-rt", elfData); err != nil {
+		t.Errorf("expected ClassifyRuntimeUpload to accept ELF named my-rt, got %v", err)
+	}
+	if err := ClassifyRuntimeUpload("legit.so", []byte("#!/bin/sh\necho ok\n")); err != nil {
+		t.Errorf("expected ClassifyRuntimeUpload to accept shebang named legit.so, got %v", err)
 	}
 }

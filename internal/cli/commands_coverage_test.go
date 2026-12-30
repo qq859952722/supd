@@ -44,41 +44,77 @@ func resetCommandGlobals(t *testing.T) {
 	origStartAll := startAll
 	origStopAll := stopAll
 	origStatusJSON := statusOutputJSON
+	origStatusFormat := statusOutputFormat
 	origFollow := logsFollow
 	origLines := logsLines
 	origSince := logsSince
 	origExtAction := extAction
+	origExtService := extService
 	origExtEnv := extEnv
+	origExtFormat := extOutputFormat
 	origExportExt := exportExtension
 	origExportOut := exportOutput
+	origExportService := exportService
 	origImportYes := importYes
+	origImportExt := importExtension
+	origImportService := importService
 	origReveal := tokenShowReveal
+	origOrphansRefresh := orphansRefresh
+	origOrphansForce := orphansForce
+	origOrphansAll := orphansAll
+	origOrphansYes := orphansYes
+	origInitForce := initForce
+	origInitDryRun := initDryRun
 	t.Cleanup(func() {
 		startAll = origStartAll
 		stopAll = origStopAll
 		statusOutputJSON = origStatusJSON
+		statusOutputFormat = origStatusFormat
 		logsFollow = origFollow
 		logsLines = origLines
 		logsSince = origSince
 		extAction = origExtAction
+		extService = origExtService
 		extEnv = origExtEnv
+		extOutputFormat = origExtFormat
 		exportExtension = origExportExt
 		exportOutput = origExportOut
+		exportService = origExportService
 		importYes = origImportYes
+		importExtension = origImportExt
+		importService = origImportService
 		tokenShowReveal = origReveal
+		orphansRefresh = origOrphansRefresh
+		orphansForce = origOrphansForce
+		orphansAll = origOrphansAll
+		orphansYes = origOrphansYes
+		initForce = origInitForce
+		initDryRun = origInitDryRun
 	})
 	startAll = false
 	stopAll = false
 	statusOutputJSON = false
+	statusOutputFormat = string(OutputTable)
 	logsFollow = false
 	logsLines = 100
 	logsSince = ""
 	extAction = ""
+	extService = ""
 	extEnv = nil
+	extOutputFormat = string(OutputTable)
 	exportExtension = false
 	exportOutput = ""
+	exportService = ""
 	importYes = false
+	importExtension = false
+	importService = ""
 	tokenShowReveal = false
+	orphansRefresh = true
+	orphansForce = false
+	orphansAll = false
+	orphansYes = false
+	initForce = false
+	initDryRun = false
 }
 
 // ===== start / stop 命令成功路径 =====
@@ -162,27 +198,21 @@ func TestRunStop_AllSuccess(t *testing.T) {
 	resetCommandGlobals(t)
 	stopAll = true
 	_, mux := newCLITestServer(t)
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"services":[{"name":"a"},{"name":"b"}]}`))
-	})
-	stopped := map[string]bool{}
-	mux.HandleFunc("/api/services/a/stop", func(w http.ResponseWriter, r *http.Request) {
-		stopped["a"] = true
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("{}"))
-	})
-	mux.HandleFunc("/api/services/b/stop", func(w http.ResponseWriter, r *http.Request) {
-		stopped["b"] = true
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("{}"))
+	called := false
+	mux.HandleFunc("/api/services/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"stopped":2,"skipped":1,"failed":0}`))
 	})
 
 	if err := runStop(nil, []string{}); err != nil {
 		t.Errorf("runStop --all 失败: %v", err)
 	}
-	if !stopped["a"] || !stopped["b"] {
-		t.Error("runStop --all 应停止所有服务")
+	if !called {
+		t.Error("runStop --all 应调用 POST /api/services/stop")
 	}
 }
 
@@ -562,6 +592,114 @@ func TestRunExport_NoOutputError(t *testing.T) {
 	_, _ = newCLITestServer(t)
 	if err := runExport(nil, []string{"svc1"}); err == nil {
 		t.Error("未指定 -o 应返回错误")
+	}
+}
+
+func TestRunExport_ExtensionWithService_F0702(t *testing.T) {
+	resetCommandGlobals(t)
+	f := exportCmd.Flags().Lookup("service")
+	if f == nil || f.Shorthand != "s" {
+		t.Fatalf("exportCmd 应注册 -s/--service 标志，实际=%v", f)
+	}
+	tmp := t.TempDir()
+	outPath := filepath.Join(tmp, "ext1.tar.gz")
+	if err := exportCmd.Flags().Set("extension", "true"); err != nil {
+		t.Fatalf("set --extension: %v", err)
+	}
+	if err := exportCmd.Flags().Set("service", "svc-a"); err != nil {
+		t.Fatalf("set --service: %v", err)
+	}
+	if err := exportCmd.Flags().Set("output", outPath); err != nil {
+		t.Fatalf("set --output: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = exportCmd.Flags().Set("service", "")
+	})
+
+	_, mux := newCLITestServer(t)
+	var gotService string
+	mux.HandleFunc("/api/extensions/ext1/export", func(w http.ResponseWriter, r *http.Request) {
+		gotService = r.URL.Query().Get("service")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("archive-bytes"))
+	})
+
+	if err := runExport(exportCmd, []string{"ext1"}); err != nil {
+		t.Fatalf("runExport --extension -s svc-a 失败: %v", err)
+	}
+	if gotService != "svc-a" {
+		t.Errorf("export query service = %q, want svc-a", gotService)
+	}
+}
+
+func TestRunExport_ServiceFlagWithoutExtension_F0702(t *testing.T) {
+	resetCommandGlobals(t)
+	if exportCmd.Flags().Lookup("service") == nil {
+		t.Fatalf("exportCmd 未注册 --service 标志")
+	}
+	tmp := t.TempDir()
+	exportExtension = false
+	exportOutput = filepath.Join(tmp, "svc1.tar.gz")
+	if err := exportCmd.Flags().Set("service", "svc-a"); err != nil {
+		t.Fatalf("set --service: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = exportCmd.Flags().Set("service", "")
+	})
+
+	_, mux := newCLITestServer(t)
+	reqHit := false
+	mux.HandleFunc("/api/services/svc1/export", func(w http.ResponseWriter, r *http.Request) {
+		reqHit = true
+		w.WriteHeader(http.StatusOK)
+	})
+
+	err := runExport(exportCmd, []string{"svc1"})
+	if err == nil {
+		t.Fatalf("未带 --extension 但指定 --service 应报错拦截")
+	}
+	if reqHit {
+		t.Errorf("拦截参数错误时不应发送导出请求")
+	}
+}
+
+func TestRunImportExtension_PreviewCarriesService_F0701(t *testing.T) {
+	resetCommandGlobals(t)
+	importExtension = true
+	importService = "svc-b"
+	importYes = true
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "hook.tar.gz")
+	if err := os.WriteFile(src, []byte("fake-archive"), 0644); err != nil {
+		t.Fatalf("写源文件失败: %v", err)
+	}
+	_, mux := newCLITestServer(t)
+	var previewService, confirmService string
+	mux.HandleFunc("/api/extensions/import", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(10 << 20); err != nil {
+			t.Errorf("preview ParseMultipartForm: %v", err)
+		}
+		previewService = r.FormValue("service")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"hook","archive_version":"2.0","exists_local":true,"local_version":"1.0","service":"svc-b"}`))
+	})
+	mux.HandleFunc("/api/extensions/import/confirm", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(10 << 20); err != nil {
+			t.Errorf("confirm ParseMultipartForm: %v", err)
+		}
+		confirmService = r.FormValue("service")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"name":"hook"}`))
+	})
+
+	if err := runImport(nil, []string{src}); err != nil {
+		t.Fatalf("runImport --extension --service svc-b 失败: %v", err)
+	}
+	if previewService != "svc-b" {
+		t.Errorf("preview service = %q, want svc-b", previewService)
+	}
+	if confirmService != "svc-b" {
+		t.Errorf("confirm service = %q, want svc-b", confirmService)
 	}
 }
 

@@ -3,6 +3,7 @@ package logging
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -461,4 +462,86 @@ func TestSearchLogs_SubstringMatch(t *testing.T) {
 	if result.TotalMatches != 1 {
 		t.Errorf("TotalMatches = %d, want 1", result.TotalMatches)
 	}
+}
+
+// TestSearchLogs_LineFilterAppliedBeforeMaxLines_G0101 验证 G-01-01：
+// LineFilter 在计入 TotalMatches / MaxLines 之前执行，被过滤行不消耗上限且不影响 ContextLines 上下文完整性。
+func TestSearchLogs_LineFilterAppliedBeforeMaxLines_G0101(t *testing.T) {
+	t.Run("old_matches_filtered_do_not_consume_max_lines", func(t *testing.T) {
+		dir := t.TempDir()
+		svcDir := filepath.Join(dir, "svc1")
+		if err := os.MkdirAll(svcDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		var sb strings.Builder
+		for i := 0; i < 50; i++ {
+			sb.WriteString("OLD ERROR line\n")
+		}
+		for i := 0; i < 5; i++ {
+			sb.WriteString("NEW ERROR line\n")
+		}
+		if err := os.WriteFile(filepath.Join(svcDir, "current"), []byte(sb.String()), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := SearchLogs(SearchParams{
+			Pattern:     "ERROR",
+			ServiceName: "svc1",
+			LogDir:      dir,
+			MaxLines:    20,
+			LineFilter: func(line string) bool {
+				return strings.HasPrefix(line, "NEW ")
+			},
+		})
+		if err != nil {
+			t.Fatalf("SearchLogs failed: %v", err)
+		}
+		if len(res.Lines) != 5 || res.TotalMatches != 5 || res.Truncated {
+			t.Fatalf("got len=%d TotalMatches=%d Truncated=%v, want len=5 TotalMatches=5 Truncated=false",
+				len(res.Lines), res.TotalMatches, res.Truncated)
+		}
+	})
+
+	t.Run("max_lines_truncation_and_context_lines_preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		svcDir := filepath.Join(dir, "svc1")
+		if err := os.MkdirAll(svcDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		var sb strings.Builder
+		sb.WriteString("OLD ERROR before\n")
+		for i := 0; i < 30; i++ {
+			sb.WriteString("ctx-before\n")
+			sb.WriteString("NEW ERROR hit\n")
+			sb.WriteString("ctx-after\n")
+		}
+		if err := os.WriteFile(filepath.Join(svcDir, "current"), []byte(sb.String()), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := SearchLogs(SearchParams{
+			Pattern:      "ERROR",
+			ServiceName:  "svc1",
+			LogDir:       dir,
+			MaxLines:     10,
+			ContextLines: 1,
+			LineFilter: func(line string) bool {
+				return strings.HasPrefix(line, "NEW ")
+			},
+		})
+		if err != nil {
+			t.Fatalf("SearchLogs failed: %v", err)
+		}
+		if len(res.Lines) != 10 || res.TotalMatches != 30 || !res.Truncated {
+			t.Fatalf("got len=%d TotalMatches=%d Truncated=%v, want len=10 TotalMatches=30 Truncated=true",
+				len(res.Lines), res.TotalMatches, res.Truncated)
+		}
+		for i, sl := range res.Lines {
+			if len(sl.Context) != 2 || sl.Context[0] != "ctx-before" || sl.Context[1] != "ctx-after" {
+				t.Fatalf("line %d context = %v, want [ctx-before ctx-after]", i, sl.Context)
+			}
+		}
+	})
 }

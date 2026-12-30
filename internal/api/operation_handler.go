@@ -2,8 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	stderrors "errors"
-	"io"
 	"net/http"
 	"strconv"
 
@@ -60,16 +58,9 @@ func (s *Server) handleRunOperation(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxRunBodyBytes)
 	var req runOperationRequest
-	// C-02-001 修复：兼容无 body 的 POST /run，并将 MaxBytesError 正确映射为 HTTP 413
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !stderrors.Is(err, io.EOF) {
-		var maxErr *http.MaxBytesError
-		if stderrors.As(err, &maxErr) {
-			respondError(w, errors.ErrFileTooLarge, "request body too large")
-			return
-		}
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	// C-02-001 / D-06-01：兼容无 body 的 POST /run，并将 MaxBytesError 正确映射为 HTTP 413
+	if !decodeJSONBodyLimit(w, r, &req, maxRunBodyBytes, true) {
 		return
 	}
 

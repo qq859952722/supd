@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -452,5 +453,55 @@ func TestGenerateAuthToken_Uniqueness(t *testing.T) {
 	}
 	if len(tokens) != count {
 		t.Errorf("生成 %d 个 token，去重后 %d 个", count, len(tokens))
+	}
+}
+
+// TestInitHelpAndTokenHint_P0201 测试 supd init 帮助文案与 auth_token 提示同步实际行为（P-02-01）
+func TestInitHelpAndTokenHint_P0201(t *testing.T) {
+	if strings.Contains(initCmd.Long, "supd_workdir/") || strings.Contains(initCmd.Long, "示例服务") {
+		t.Errorf("initCmd.Long 仍包含过时描述: %q", initCmd.Long)
+	}
+	if !strings.Contains(initCmd.Long, "/etc/supd") {
+		t.Errorf("initCmd.Long 应明确默认工作目录 /etc/supd，实际: %q", initCmd.Long)
+	}
+	if strings.Contains(initCmd.Example, "supd_workdir/") || strings.Contains(initCmd.Example, "示例服务") {
+		t.Errorf("initCmd.Example 仍包含过时描述: %q", initCmd.Example)
+	}
+	if !strings.Contains(initCmd.Example, "/etc/supd") {
+		t.Errorf("initCmd.Example 应明确默认工作目录 /etc/supd，实际: %q", initCmd.Example)
+	}
+
+	origForce, origDryRun, origQuiet := initForce, initDryRun, quiet
+	defer func() {
+		initForce = origForce
+		initDryRun = origDryRun
+		quiet = origQuiet
+	}()
+	initForce = false
+	initDryRun = false
+	quiet = false
+
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe 失败: %v", err)
+	}
+	os.Stdout = w
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	createErr := createDefaultConfig(cfgPath)
+	_ = w.Close()
+	os.Stdout = origStdout
+	outBytes, _ := io.ReadAll(r)
+	_ = r.Close()
+
+	if createErr != nil {
+		t.Fatalf("createDefaultConfig 失败: %v", createErr)
+	}
+	out := string(outBytes)
+	if strings.Contains(out, "不会再次显示") {
+		t.Errorf("createDefaultConfig 输出仍误称 token '不会再次显示': %q", out)
+	}
+	if !strings.Contains(out, "supd token show --reveal") {
+		t.Errorf("createDefaultConfig 输出应提示 'supd token show --reveal'，实际: %q", out)
 	}
 }

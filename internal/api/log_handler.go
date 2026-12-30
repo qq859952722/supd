@@ -237,10 +237,11 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 
-	// D-04-2 修复：解析时间范围参数并实际用于搜索结果过滤 + 解析结构化字段
+	// D-04-2 / G-01-01 修复：解析时间范围参数（RFC3339Nano 向下兼容秒级 RFC3339），
+	// 下沉至流式扫描阶段前置过滤，避免旧日志先耗尽 limit 导致新时间窗口返回假空。
 	var sinceTime, untilTime time.Time
 	if sinceStr := r.URL.Query().Get("since"); sinceStr != "" {
-		t, err := time.Parse(time.RFC3339, sinceStr)
+		t, err := time.Parse(time.RFC3339Nano, sinceStr)
 		if err != nil {
 			respondError(w, errors.ErrInvalidRequest, "invalid since parameter, expected ISO8601 format")
 			return
@@ -249,7 +250,7 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if untilStr := r.URL.Query().Get("until"); untilStr != "" {
-		t, err := time.Parse(time.RFC3339, untilStr)
+		t, err := time.Parse(time.RFC3339Nano, untilStr)
 		if err != nil {
 			respondError(w, errors.ErrInvalidRequest, "invalid until parameter, expected ISO8601 format")
 			return
@@ -257,51 +258,93 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 		untilTime = t
 	}
 
-	// 调用日志搜索
-	results, err := s.logProvider.SearchServiceLogs(name, q, limit)
+	hasTimeFilter := !sinceTime.IsZero() || !untilTime.IsZero()
+	type filteredLogSearchProvider interface {
+		SearchServiceLogsFiltered(serviceName string, pattern string, maxLines int, filter func(line string) bool) ([]string, error)
+	}
+
+	// 调用日志搜索（优先使用支持前置过滤的扩展接口，自定义/Mock Provider 自动回退后置过滤）
+	var (
+		results            []string
+		err                error
+		filteredInProvider bool
+	)
+	if fp, ok := s.logProvider.(filteredLogSearchProvider); ok {
+		var lineFilter func(string) bool
+		if hasTimeFilter {
+			lineFilter = func(line string) bool {
+				return matchesLogTimeRange(line, sinceTime, untilTime)
+			}
+		}
+		results, err = fp.SearchServiceLogsFiltered(name, q, limit, lineFilter)
+		filteredInProvider = true
+	} else {
+		results, err = s.logProvider.SearchServiceLogs(name, q, limit)
+	}
 	if err != nil {
 		respondError(w, errors.ErrInternal, fmt.Sprintf("search failed: %v", err))
 		return
 	}
 
-	// 转换为 API 响应格式，解析 [timestamp] [level] ([ext:name]) 结构并按 since/until 过滤
+	// 转换为 API 响应格式，解析 [timestamp] [level] ([ext:name]) 结构
 	response := LogSearchResponse{
 		Lines: make([]LogLine, 0, len(results)),
 	}
 
 	for _, raw := range results {
-		ll := parseStructuredLogLine(raw)
-		if !sinceTime.IsZero() || !untilTime.IsZero() {
-			if ll.Timestamp != "" {
-				if ts, err := time.Parse(time.RFC3339Nano, ll.Timestamp); err == nil {
-					if !sinceTime.IsZero() && ts.Before(sinceTime) {
-						continue
-					}
-					if !untilTime.IsZero() && ts.After(untilTime) {
-						continue
-					}
-				}
-			}
+		if hasTimeFilter && !filteredInProvider && !matchesLogTimeRange(raw, sinceTime, untilTime) {
+			continue
 		}
-		response.Lines = append(response.Lines, ll)
+		response.Lines = append(response.Lines, parseStructuredLogLine(raw))
 	}
 	response.Total = len(response.Lines)
 
 	respondJSON(w, http.StatusOK, response)
 }
 
+// extractLogLineTimestamp 解析日志行开头的 "[RFC3339Nano]" 时间戳前缀。
+func extractLogLineTimestamp(raw string) (time.Time, string, string, bool) {
+	if !strings.HasPrefix(raw, "[") {
+		return time.Time{}, "", raw, false
+	}
+	idx := strings.IndexByte(raw, ']')
+	if idx <= 1 {
+		return time.Time{}, "", raw, false
+	}
+	tsStr := raw[1:idx]
+	ts, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		return time.Time{}, "", raw, false
+	}
+	return ts, tsStr, strings.TrimSpace(raw[idx+1:]), true
+}
+
+// matchesLogTimeRange 检查日志行是否落在 [sinceTime, untilTime] 闭区间内（G-01-01）。
+// 无 [RFC3339Nano] 前缀的非结构化续行（如多行堆栈）保持放行，与既有契约一致。
+func matchesLogTimeRange(raw string, sinceTime, untilTime time.Time) bool {
+	if sinceTime.IsZero() && untilTime.IsZero() {
+		return true
+	}
+	ts, _, _, ok := extractLogLineTimestamp(raw)
+	if !ok {
+		return true
+	}
+	if !sinceTime.IsZero() && ts.Before(sinceTime) {
+		return false
+	}
+	if !untilTime.IsZero() && ts.After(untilTime) {
+		return false
+	}
+	return true
+}
+
 // parseStructuredLogLine 解析形如 "[2026-01-01T00:00:00Z] [info] [ext:foo] msg" 的日志行（D-04-2）。
 func parseStructuredLogLine(raw string) LogLine {
 	ll := LogLine{Content: raw}
 	rest := raw
-	if strings.HasPrefix(rest, "[") {
-		if idx := strings.IndexByte(rest, ']'); idx > 1 {
-			ts := rest[1:idx]
-			if _, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-				ll.Timestamp = ts
-				rest = strings.TrimSpace(rest[idx+1:])
-			}
-		}
+	if _, tsStr, afterTS, ok := extractLogLineTimestamp(rest); ok {
+		ll.Timestamp = tsStr
+		rest = afterTS
 	}
 	if strings.HasPrefix(rest, "[") {
 		if idx := strings.IndexByte(rest, ']'); idx > 1 {

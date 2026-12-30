@@ -5,10 +5,13 @@
 
 import { useCallback, useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { X, FileText, History, RotateCcw, CheckSquare, Loader2 } from 'lucide-react'
+import { X, FileText, History, RotateCcw, CheckSquare, Loader2, AlertTriangle } from 'lucide-react'
 import { useEditorStore, type EditorTab } from '@/stores/editor'
 import { MonacoEditor, type EditorMarker } from './MonacoEditor'
 import { Button } from '@/components/ui/Button'
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from '@/components/ui/Dialog'
 import { ApiException, apiGet, apiPost, apiPutFile } from '@/lib/api-client'
 import { extractFileValidationErrors } from '@/lib/file-validation'
 import { toast } from '@/components/ui/Toast'
@@ -38,6 +41,12 @@ export function EditorTabs() {
   const [loadingTabId, setLoadingTabId] = useState<string | null>(null)
   const [loadErrors, setLoadErrors] = useState<Record<string, string>>({})
   const [validationMarkers, setValidationMarkers] = useState<Record<string, EditorMarker[]>>({})
+  const [pendingRollback, setPendingRollback] = useState<{
+    path: string
+    name: string
+    version: number
+    isDirty: boolean
+  } | null>(null)
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
   const isActiveTabLoaded = activeTab ? activeTab.loaded !== false : false
@@ -76,9 +85,15 @@ export function EditorTabs() {
   }, [activeTab?.id, activeTab?.path, activeTab?.loaded, setTabLoadedContent])
 
   // REQ-2.3.1: 当前激活标签的版本历史
-  const { data: versions } = useQuery({
+  const {
+    data: versions,
+    isLoading: versionsLoading,
+    isFetching: versionsFetching,
+    isError: versionsError,
+    refetch: refetchVersions,
+  } = useQuery({
     queryKey: ['file-versions', activeTab?.path],
-    queryFn: () => apiGet<FileVersion[]>('/api/files/history', { path: activeTab!.path }),
+    queryFn: () => apiGet<FileVersion[]>('/api/files/history', { path: activeTab!.path }, true),
     enabled: !!activeTab && showVersions,
   })
 
@@ -467,7 +482,14 @@ export function EditorTabs() {
                 创建快照
               </Button>
             </div>
-            {versions && versions.length > 0 ? (
+            {versionsLoading ? (
+              <p className="text-xs text-[var(--color-text-tertiary)]">{t.common.loading}</p>
+            ) : versionsError ? (
+              <div className="flex items-center justify-between rounded border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-2.5 py-1.5 text-xs text-[var(--color-text-error)]">
+                <span>加载历史版本失败</span>
+                <Button size="sm" variant="default" disabled={versionsFetching} onClick={() => refetchVersions()}>重试</Button>
+              </div>
+            ) : versions && versions.length > 0 ? (
               versions.map((v) => (
                 <div
                   key={v.version}
@@ -483,14 +505,14 @@ export function EditorTabs() {
                   <Button
                     variant="default"
                     size="sm"
-                    onClick={() => {
-                      const msg = activeTab.isDirty
-                        ? `当前文件有未保存的修改，确认回滚到版本 ${v.version} 并覆盖当前内容？`
-                        : `确认将 ${activeTab.name} 回滚到版本 ${v.version}？`
-                      if (window.confirm(msg)) {
-                        rollbackMutation.mutate({ path: activeTab.path, version: v.version })
-                      }
-                    }}
+                    onClick={() =>
+                      setPendingRollback({
+                        path: activeTab.path,
+                        name: activeTab.name,
+                        version: v.version,
+                        isDirty: activeTab.isDirty,
+                      })
+                    }
                     disabled={rollbackMutation.isPending}
                   >
                     <RotateCcw className="h-3 w-3" />
@@ -553,6 +575,52 @@ export function EditorTabs() {
           </button>
         </div>
       )}
+
+      {/* 版本回滚二次确认弹窗（快照锁定 path/version，避免切标签误操作） */}
+      <Dialog
+        open={!!pendingRollback}
+        onOpenChange={(open) => {
+          if (!open && !rollbackMutation.isPending) setPendingRollback(null)
+        }}
+      >
+        <DialogContent showClose={!rollbackMutation.isPending}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
+              确认回滚版本
+            </DialogTitle>
+            <DialogDescription>
+              {pendingRollback?.isDirty
+                ? `当前文件有未保存的修改，确认回滚到版本 ${pendingRollback.version} 并覆盖当前内容？`
+                : `确认将 ${pendingRollback?.name} 回滚到版本 ${pendingRollback?.version}？`}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => setPendingRollback(null)}
+              disabled={rollbackMutation.isPending}
+            >
+              {t.common.cancel}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={rollbackMutation.isPending}
+              onClick={() => {
+                if (!pendingRollback) return
+                const { path, version } = pendingRollback
+                setPendingRollback(null)
+                rollbackMutation.mutate({ path, version })
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              确认回滚
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

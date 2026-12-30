@@ -104,3 +104,139 @@ func TestExtractRootFSArchive_RejectsHardlinkEscape(t *testing.T) {
 		t.Fatalf("expected hardlink escape to be rejected")
 	}
 }
+
+func TestDetectRootFSOS_BlocksIntermediateSymlinkEscape_H0301(t *testing.T) {
+	t.Run("etc_symlink_to_host_etc_blocked", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Symlink("/etc", filepath.Join(root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root); id != "" || pretty != "" {
+			t.Fatalf("etc -> /etc escaped to host: got (%q, %q), want (\"\", \"\")", id, pretty)
+		}
+	})
+
+	t.Run("etc_symlink_to_outside_dir_blocked", func(t *testing.T) {
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "os-release"), []byte("ID=hostleak\nPRETTY_NAME=\"Host Leak OS\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root); id != "" || pretty != "" {
+			t.Fatalf("etc -> outside escaped: got (%q, %q), want (\"\", \"\")", id, pretty)
+		}
+	})
+
+	t.Run("relative_parent_escape_blocked", func(t *testing.T) {
+		parent := t.TempDir()
+		outside := filepath.Join(parent, "outside")
+		if err := os.MkdirAll(outside, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "os-release"), []byte("ID=relleak\nPRETTY_NAME=\"Rel Leak\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		root1 := filepath.Join(parent, "a", "root1")
+		if err := os.MkdirAll(root1, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../../outside", filepath.Join(root1, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root1); id != "" || pretty != "" {
+			t.Fatalf("etc -> ../../outside escaped: got (%q, %q)", id, pretty)
+		}
+
+		root2 := filepath.Join(parent, "a", "b", "root2")
+		if err := os.MkdirAll(filepath.Join(root2, "usr"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../../../../outside", filepath.Join(root2, "usr", "lib")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root2); id != "" || pretty != "" {
+			t.Fatalf("usr/lib -> ../../../../outside escaped: got (%q, %q)", id, pretty)
+		}
+	})
+
+	t.Run("symlink_cycle_blocked", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Symlink("a", filepath.Join(root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("etc", filepath.Join(root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root); id != "" || pretty != "" {
+			t.Fatalf("cyclic symlink got (%q, %q), want empty", id, pretty)
+		}
+	})
+
+	t.Run("directory_os_release_rejected", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "etc", "os-release"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root); id != "" || pretty != "" {
+			t.Fatalf("directory os-release got (%q, %q), want empty", id, pretty)
+		}
+	})
+
+	t.Run("legitimate_relative_leaf_symlink", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "etc"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "usr", "lib"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "usr", "lib", "os-release"), []byte("ID=debian\nPRETTY_NAME=\"Debian 12\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../usr/lib/os-release", filepath.Join(root, "etc", "os-release")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root); id != "debian" || pretty != "Debian 12" {
+			t.Fatalf("relative leaf symlink got (%q, %q), want (debian, Debian 12)", id, pretty)
+		}
+	})
+
+	t.Run("legitimate_abs_leaf_symlink_confined_in_root", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "etc"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "usr", "lib"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "usr", "lib", "os-release"), []byte("ID=wolfi\nPRETTY_NAME=\"Wolfi\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/usr/lib/os-release", filepath.Join(root, "etc", "os-release")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root); id != "wolfi" || pretty != "Wolfi" {
+			t.Fatalf("abs leaf symlink got (%q, %q), want (wolfi, Wolfi)", id, pretty)
+		}
+	})
+
+	t.Run("legitimate_in_root_intermediate_symlink", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "real-etc"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "real-etc", "os-release"), []byte("ID=alpine\nPRETTY_NAME=\"Alpine Linux\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real-etc", filepath.Join(root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		if id, pretty := DetectRootFSOS(root); id != "alpine" || pretty != "Alpine Linux" {
+			t.Fatalf("in-root intermediate symlink got (%q, %q), want (alpine, Alpine Linux)", id, pretty)
+		}
+	})
+}

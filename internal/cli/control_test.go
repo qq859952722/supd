@@ -3,9 +3,12 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -275,28 +278,17 @@ func TestStartAllServices_SkipsEmptyName(t *testing.T) {
 	}
 }
 
-// TestStopAllServices_Success 测试 stopAllServices 停止所有服务
+// TestStopAllServices_Success 测试 stopAllServices 调用批量停止端点 POST /api/services/stop（F-07-EX-01）
 func TestStopAllServices_Success(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]any{
-			"services": []map[string]any{
-				{"name": "svc1"},
-				{"name": "svc2"},
-			},
-		})
-	})
-	stoppedCount := 0
-	mux.HandleFunc("/api/services/svc1/stop", func(w http.ResponseWriter, r *http.Request) {
-		stoppedCount++
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "stopped"})
-	})
-	mux.HandleFunc("/api/services/svc2/stop", func(w http.ResponseWriter, r *http.Request) {
-		stoppedCount++
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "stopped"})
+	called := false
+	mux.HandleFunc("/api/services/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]int{"stopped": 2, "skipped": 1, "failed": 0})
 	})
 
 	server := httptest.NewServer(mux)
@@ -306,15 +298,15 @@ func TestStopAllServices_Success(t *testing.T) {
 	if err := stopAllServices(client); err != nil {
 		t.Errorf("stopAllServices 失败: %v", err)
 	}
-	if stoppedCount != 2 {
-		t.Errorf("应停止 2 个服务，实际 %d", stoppedCount)
+	if !called {
+		t.Errorf("应调用 POST /api/services/stop")
 	}
 }
 
-// TestStopAllServices_ListError 测试获取服务列表失败
+// TestStopAllServices_ListError 测试批量停止请求失败
 func TestStopAllServices_ListError(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/services/stop", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 
@@ -324,38 +316,52 @@ func TestStopAllServices_ListError(t *testing.T) {
 	client := NewAPIClient(server.URL, "")
 	err := stopAllServices(client)
 	if err == nil {
-		t.Errorf("获取服务列表失败应返回错误")
+		t.Errorf("批量停止失败应返回错误")
 	}
 }
 
-// TestStopAllServices_PartialFailure 测试部分服务停止失败时不影响其他
+// TestStopAllServices_PartialFailure 测试部分服务停止失败时返回汇总错误
 func TestStopAllServices_PartialFailure(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]any{
-			"services": []map[string]any{
-				{"name": "svc1"},
-				{"name": "svc2"}, // 这个会失败
-			},
-		})
-	})
-	mux.HandleFunc("/api/services/svc1/stop", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{"status": "stopped"})
-	})
-	mux.HandleFunc("/api/services/svc2/stop", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"服务器内部错误"}}`))
+	called := false
+	mux.HandleFunc("/api/services/stop", func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]int{"stopped": 1, "skipped": 0, "failed": 1})
 	})
 
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
 	client := NewAPIClient(server.URL, "")
-	// WP7-005 修复：部分失败时继续停止其他服务，但最终应返回汇总错误（非零退出码）
+	// WP7-005 / F-07-EX-01：批量停止存在失败时应返回汇总错误（非零退出码）
 	if err := stopAllServices(client); err == nil {
 		t.Errorf("部分失败时应返回汇总错误")
+	}
+	if !called {
+		t.Errorf("应调用 POST /api/services/stop")
+	}
+}
+
+// TestStopAllServices_AllSkipped 测试全部服务已处于未运行态（skipped）时返回 nil
+func TestStopAllServices_AllSkipped(t *testing.T) {
+	mux := http.NewServeMux()
+	called := false
+	mux.HandleFunc("/api/services/stop", func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]int{"stopped": 0, "skipped": 2, "failed": 0})
+	})
+
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	client := NewAPIClient(server.URL, "")
+	if err := stopAllServices(client); err != nil {
+		t.Errorf("全部跳过不应返回错误: %v", err)
+	}
+	if !called {
+		t.Errorf("应调用 POST /api/services/stop")
 	}
 }
 
@@ -693,28 +699,20 @@ func TestPrintServiceStatus(t *testing.T) {
 	printServiceStatus(emptySvc)
 }
 
-// TestStopAllServices_SkipsStopped 验证 stop --all 基于 API 的 status 字段跳过 down/failed/pending（N-EX-05 / F-07-01）
+// TestStopAllServices_SkipsStopped 验证 stop --all 直接调用批量端点 POST /api/services/stop，不再走 GET /api/services N+1 循环（F-07-EX-01）
 func TestStopAllServices_SkipsStopped(t *testing.T) {
-	var stopped []string
+	calledBatch := false
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/services", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"services": []map[string]any{
-				{"name": "svc-up", "status": "up"},
-				{"name": "svc-down", "status": "down"},
-				{"name": "svc-failed", "status": "failed"},
-				{"name": "svc-pending", "status": "pending"},
-			},
-		})
-	})
-	mux.HandleFunc("/api/services/svc-up/stop", func(w http.ResponseWriter, r *http.Request) {
-		stopped = append(stopped, "svc-up")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"stopping"}`))
+	mux.HandleFunc("/api/services/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST /api/services/stop, got %s", r.Method)
+		}
+		calledBatch = true
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"stopped":1,"skipped":3,"failed":0}`))
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected stop request: %s %s", r.Method, r.URL.Path)
+		t.Errorf("unexpected request (must use POST /api/services/stop): %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusBadRequest)
 	})
 	srv := httptest.NewServer(mux)
@@ -724,8 +722,8 @@ func TestStopAllServices_SkipsStopped(t *testing.T) {
 	if err := stopAllServices(client); err != nil {
 		t.Fatalf("stopAllServices failed: %v", err)
 	}
-	if len(stopped) != 1 || stopped[0] != "svc-up" {
-		t.Fatalf("expected only svc-up stopped, got %v", stopped)
+	if !calledBatch {
+		t.Fatalf("expected POST /api/services/stop to be called")
 	}
 }
 
@@ -910,12 +908,31 @@ func TestRunTokenShow_NoToken(t *testing.T) {
 	}
 }
 
-// TestRunTokenVerify_WithoutSupd 测试 runTokenVerify 在 supd 未运行时返回错误
+// TestRunTokenVerify_WithoutSupd 测试 runTokenVerify 在 supd 未运行时返回友好中文提示，且不暴露底层 dial tcp 堆栈（P-01-01）
 func TestRunTokenVerify_WithoutSupd(t *testing.T) {
+	resetCommandGlobals(t)
 	withUnconnectableClient(t)
 	err := runTokenVerify(nil, []string{"some-token"})
 	if err == nil {
-		t.Errorf("supd 未运行时应返回错误")
+		t.Fatalf("supd 未运行时应返回错误")
+	}
+	if !strings.Contains(err.Error(), "无法连接到 supd 服务") {
+		t.Errorf("错误应包含友好提示 '无法连接到 supd 服务'，实际: %v", err)
+	}
+	if strings.Contains(err.Error(), "dial tcp") {
+		t.Errorf("错误不应泄漏底层 'dial tcp' 技术堆栈，实际: %v", err)
+	}
+
+	// 离线空 token 优先在本地拦截，不触发连接错误
+	errBlank := runTokenVerify(nil, []string{"   "})
+	if errBlank == nil {
+		t.Fatalf("全空白 token 应返回错误")
+	}
+	if !strings.Contains(errBlank.Error(), "token 不能为空") {
+		t.Errorf("空白 token 应返回 'token 不能为空'，实际: %v", errBlank)
+	}
+	if strings.Contains(errBlank.Error(), "无法连接到 supd 服务") {
+		t.Errorf("空白 token 不应走网络连通性检查，实际: %v", errBlank)
 	}
 }
 
@@ -1117,22 +1134,230 @@ func TestFetchLogs_APIError(t *testing.T) {
 
 // ===== runExport/runImport 测试 =====
 
-// TestRunExport_WithoutSupd 测试 runExport 在 supd 未运行时返回错误
+// TestRunExport_WithoutSupd 测试 runExport 在本地校验通过且 supd 未运行时返回连接错误
 func TestRunExport_WithoutSupd(t *testing.T) {
+	resetCommandGlobals(t)
 	withUnconnectableClient(t)
+	exportOutput = filepath.Join(t.TempDir(), "svc1.tar.gz")
 	err := runExport(nil, []string{"svc1"})
 	if err == nil {
-		t.Errorf("supd 未运行时应返回错误")
+		t.Fatalf("supd 未运行时应返回错误")
+	}
+	if !strings.Contains(err.Error(), "无法连接到 supd 服务") {
+		t.Errorf("期望连接错误，实际: %v", err)
 	}
 }
 
-// TestRunImport_WithoutSupd 测试 runImport 在 supd 未运行时返回错误
+// TestRunImport_WithoutSupd 测试 runImport 在本地文件有效且 supd 未运行时返回连接错误
 func TestRunImport_WithoutSupd(t *testing.T) {
+	resetCommandGlobals(t)
 	withUnconnectableClient(t)
-	err := runImport(nil, []string{"ext1"})
-	if err == nil {
-		t.Errorf("supd 未运行时应返回错误")
+	src := filepath.Join(t.TempDir(), "ext1.tar.gz")
+	if err := os.WriteFile(src, []byte("placeholder"), 0644); err != nil {
+		t.Fatalf("写临时文件失败: %v", err)
 	}
+	err := runImport(nil, []string{src})
+	if err == nil {
+		t.Fatalf("supd 未运行时应返回错误")
+	}
+	if !strings.Contains(err.Error(), "无法连接到 supd 服务") {
+		t.Errorf("期望连接错误，实际: %v", err)
+	}
+}
+
+// TestOfflineLocalValidationBeforeConnect_P0202 测试 CLI 本地参数与文件校验优先于 CheckSupdRunning（P-02-02）
+func TestOfflineLocalValidationBeforeConnect_P0202(t *testing.T) {
+	assertLocalErr := func(t *testing.T, err error, wantSub string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("期望返回包含 %q 的本地校验错误，实际 nil", wantSub)
+		}
+		if strings.Contains(err.Error(), "无法连接到 supd 服务") {
+			t.Errorf("本地校验应在 CheckSupdRunning 之前触发，不应报连接错误，实际: %v", err)
+		}
+		if !strings.Contains(err.Error(), wantSub) {
+			t.Errorf("错误 = %q，期望包含 %q", err.Error(), wantSub)
+		}
+	}
+
+	t.Run("ext_run_missing_action", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		extAction = ""
+		assertLocalErr(t, runExtRun(nil, []string{"backup"}), "必须指定 --action 参数")
+	})
+
+	t.Run("ext_run_invalid_env", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		extAction = "start"
+		extEnv = []string{"BADENV"}
+		assertLocalErr(t, runExtRun(nil, []string{"backup"}), "无效的 --env 参数")
+	})
+
+	t.Run("ext_list_invalid_output", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		extOutputFormat = "xml"
+		assertLocalErr(t, runExtList(nil, []string{}), "不支持的输出格式")
+	})
+
+	t.Run("ext_show_invalid_output", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		extOutputFormat = "xml"
+		assertLocalErr(t, runExtShow(nil, []string{"backup"}), "不支持的输出格式")
+	})
+
+	t.Run("export_missing_output", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		exportOutput = ""
+		assertLocalErr(t, runExport(nil, []string{"nginx"}), "必须指定 -o/--output")
+	})
+
+	t.Run("export_service_without_extension", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		exportExtension = false
+		exportService = "svc-a"
+		exportOutput = filepath.Join(t.TempDir(), "out.tar.gz")
+		assertLocalErr(t, runExport(nil, []string{"nginx"}), "--service/-s 仅在配合 --extension")
+	})
+
+	t.Run("logs_non_positive_lines", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		logsLines = 0
+		assertLocalErr(t, runLogs(nil, []string{"nginx"}), "无效的 -n/--lines")
+	})
+
+	t.Run("logs_negative_since", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		logsLines = 100
+		logsSince = "-1h"
+		assertLocalErr(t, runLogs(nil, []string{"nginx"}), "无效的 --since")
+	})
+
+	t.Run("import_missing_file", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		missing := filepath.Join(t.TempDir(), "does-not-exist.tar.gz")
+		assertLocalErr(t, runImport(nil, []string{missing}), "不存在")
+	})
+
+	t.Run("import_directory_path", func(t *testing.T) {
+		resetCommandGlobals(t)
+		withUnconnectableClient(t)
+		assertLocalErr(t, runImport(nil, []string{t.TempDir()}), "目录")
+	})
+}
+
+// TestRunOrphansKill_NotFoundAndFailures_P0203 测试 supd orphans kill 单 PID 未命中与失败退出码收口（P-02-03）
+func TestRunOrphansKill_NotFoundAndFailures_P0203(t *testing.T) {
+	captureStdout := func(t *testing.T, fn func() error) (string, error) {
+		t.Helper()
+		origStdout := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe 失败: %v", err)
+		}
+		os.Stdout = w
+		runErr := fn()
+		_ = w.Close()
+		os.Stdout = origStdout
+		outBytes, _ := io.ReadAll(r)
+		_ = r.Close()
+		return string(outBytes), runErr
+	}
+
+	t.Run("pid_not_in_orphan_list_returns_error", func(t *testing.T) {
+		resetCommandGlobals(t)
+		_, mux := newCLITestServer(t)
+		mux.HandleFunc("/api/system/orphans/kill", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"requested":0,"killed":0,"skipped":0,"released_mem_mb":0}`))
+		})
+		out, err := captureStdout(t, func() error {
+			return runOrphansKill(nil, []string{"999999"})
+		})
+		if err == nil {
+			t.Fatalf("PID 未命中当前孤儿列表时应返回非 nil 错误")
+		}
+		if !strings.Contains(err.Error(), "PID 999999 不在当前孤儿进程列表中") {
+			t.Errorf("错误 = %q，期望包含 'PID 999999 不在当前孤儿进程列表中'", err.Error())
+		}
+		if strings.Contains(out, "0/0") {
+			t.Errorf("未命中时不应输出 0/0 摘要，实际 stdout=%q", out)
+		}
+	})
+
+	t.Run("single_target_kill_error_returns_error", func(t *testing.T) {
+		resetCommandGlobals(t)
+		_, mux := newCLITestServer(t)
+		mux.HandleFunc("/api/system/orphans/kill", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"requested":1,"killed":0,"skipped":1,"released_mem_mb":0,"errors":["PID 12345: permission denied"]}`))
+		})
+		_, err := captureStdout(t, func() error {
+			return runOrphansKill(nil, []string{"12345"})
+		})
+		if err == nil {
+			t.Fatalf("单目标查杀报错时应返回非 nil 错误")
+		}
+		if !strings.Contains(err.Error(), "12345") || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("错误 = %q，期望包含 PID 12345 及失败原因", err.Error())
+		}
+	})
+
+	t.Run("single_target_kill_success_returns_nil", func(t *testing.T) {
+		resetCommandGlobals(t)
+		_, mux := newCLITestServer(t)
+		mux.HandleFunc("/api/system/orphans/kill", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"requested":1,"killed":1,"skipped":0,"released_mem_mb":12.5}`))
+		})
+		out, err := captureStdout(t, func() error {
+			return runOrphansKill(nil, []string{"23456"})
+		})
+		if err != nil {
+			t.Fatalf("查杀成功应返回 nil，实际: %v", err)
+		}
+		if !strings.Contains(out, "已清理 1/1 个孤儿进程树") {
+			t.Errorf("stdout = %q，期望包含成功摘要", out)
+		}
+	})
+
+	t.Run("concurrent_already_killing_skipped_without_error_returns_nil", func(t *testing.T) {
+		resetCommandGlobals(t)
+		_, mux := newCLITestServer(t)
+		mux.HandleFunc("/api/system/orphans/kill", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"requested":1,"killed":0,"skipped":1,"released_mem_mb":0}`))
+		})
+		_, err := captureStdout(t, func() error {
+			return runOrphansKill(nil, []string{"34567"})
+		})
+		if err != nil {
+			t.Fatalf("并发查杀中（requested=1, skipped=1, 无 errors）应返回 nil，实际: %v", err)
+		}
+	})
+
+	t.Run("orphans_clean_zero_targets_remains_idempotent_nil", func(t *testing.T) {
+		resetCommandGlobals(t)
+		_, mux := newCLITestServer(t)
+		mux.HandleFunc("/api/system/orphans/kill", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"requested":0,"killed":0,"skipped":0,"released_mem_mb":0}`))
+		})
+		_, err := captureStdout(t, func() error {
+			return runOrphansClean(nil, []string{})
+		})
+		if err != nil {
+			t.Fatalf("orphans clean 0/0 应保持幂等返回 nil，实际: %v", err)
+		}
+	})
 }
 
 // TestParseDuration_AdditionalCases 测试 parseDuration 更多场景
@@ -1145,9 +1370,18 @@ func TestParseDuration_AdditionalCases(t *testing.T) {
 		{"1h", false, "1h0m0s"},
 		{"30m", false, "30m0s"},
 		{"60s", false, "1m0s"},
+		{"2d", false, "48h0m0s"},
 		{"", true, ""},
 		{"  ", true, ""},
-		{"1x", true, ""}, // 不支持的后缀，time.ParseDuration 会失败
+		{"1x", true, ""},         // 不支持的后缀，time.ParseDuration 会失败
+		{"0s", true, ""},         // P-02-02: 拒绝非正时长
+		{"0", true, ""},          // P-02-02: 拒绝 0
+		{"-1h", true, ""},        // P-02-02: 拒绝负时长
+		{"-30m", true, ""},       // P-02-02: 拒绝负时长
+		{"0d", true, ""},         // P-02-02: 拒绝 0 天
+		{"-2d", true, ""},        // P-02-02: 拒绝负天数
+		{"1d_bad_d", true, ""},   // P-02-02: 拒绝 fmt.Sscanf 前缀误匹配畸形输入
+		{"999999999d", true, ""}, // P-02-02: 拒绝天数乘法 int64 溢出
 	}
 
 	for _, tt := range tests {

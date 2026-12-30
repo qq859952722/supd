@@ -89,16 +89,21 @@ func (p *ConfigRuntimeProvider) UploadRuntime(name string, data []byte) error {
 		return supderrors.NewServiceError(supderrors.ErrInvalidRequest,
 			"invalid runtime name: must be a simple filename without path separators")
 	}
+	// A-12-02：Sink 终审防线——校验运行时别名格式（同步拦截 .hidden/-bad/空格/超64字符）
+	if err := config.ValidateRuntimeAlias("name", name); err != nil {
+		return supderrors.NewServiceError(supderrors.ErrInvalidRequest, err.Error())
+	}
 
+	// A-12-02：严格格式分类（ELF 分支同步拦截 *.so / *.so.*，shebang 放行；不要求执行位，后续统一 chmod 0755）
+	if err := config.ClassifyRuntimeUpload(name, data); err != nil {
+		return supderrors.NewServiceError(supderrors.ErrInvalidRequest,
+			"uploaded content is not a startable runtime: "+err.Error())
+	}
+
+	// 全部校验通过后再创建 runtimes/ 目录，避免非法上传空建目录
 	rtDir := filepath.Join(p.BaseDir, "runtimes")
 	if err := os.MkdirAll(rtDir, 0755); err != nil {
 		return fmt.Errorf("create runtimes dir: %w", err)
-	}
-
-	// 严格格式分类（不要求执行位，后续统一 chmod 0755）
-	if err := config.ClassifyRuntimeBytes(data); err != nil {
-		return supderrors.NewServiceError(supderrors.ErrInvalidRequest,
-			"uploaded content is not a startable runtime: "+err.Error())
 	}
 
 	// 原子写：临时文件在运行目录内，避免写出 runtimes/ 且避免半成品被并发发现。

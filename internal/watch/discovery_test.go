@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -1203,5 +1204,80 @@ func TestDiscoverServices_SkipsBackupDirs(t *testing.T) {
 	}
 	if _, ok := result.Services["real-svc.bak.20260723-100440"]; ok {
 		t.Errorf("backup directory should not be scanned as service")
+	}
+}
+
+// TestDiscovery_WarnMissingDependencies_DedupAcrossInstances_A0603 验证 A-06-03：
+// 1) 同一 baseDir 跨新 Discovery 实例（含尾斜杠差异）去重；
+// 2) 不同 baseDir 互不干扰；
+// 3) 依赖恢复后再次缺失能重新告警；
+// 4) 并发新建 Discovery 实例扫描无竞态且仅告警 1 次。
+func TestDiscovery_WarnMissingDependencies_DedupAcrossInstances_A0603(t *testing.T) {
+	resetDepWarnDedup()
+	t.Cleanup(resetDepWarnDedup)
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+
+	writeAppWithMissingDep := func(baseDir string) {
+		svcDir := filepath.Join(baseDir, "services", "app")
+		if err := os.MkdirAll(svcDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(svcDir, "service.yaml"), []byte("name: app\nversion: 1.0.0\ncommand: [\"/bin/true\"]\ndepends_on: [\"db\"]\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAppWithMissingDep(dirA)
+	writeAppWithMissingDep(dirC)
+
+	var warns atomic.Int64
+	prev := slog.Default()
+	slog.SetDefault(slog.New(countWarnHandler{count: &warns}))
+	defer slog.SetDefault(prev)
+
+	// 1) 同一 baseDir（不带与带尾斜杠）使用两个全新 Discovery 实例扫描 → 仅告警 1 次
+	NewDiscovery(dirA, "").Scan()
+	NewDiscovery(dirA+string(filepath.Separator), "").Scan()
+	if got := warns.Load(); got != 1 {
+		t.Fatalf("expected 1 deduplicated WARN across new Discovery instances for dirA, got %d", got)
+	}
+
+	// 2) 独立目录 dirB（无悬空依赖）扫描不得清掉 dirA 的去重状态
+	NewDiscovery(dirB, "").Scan()
+	NewDiscovery(dirA, "").Scan()
+	if got := warns.Load(); got != 1 {
+		t.Fatalf("scanning unrelated dirB must not clear dirA dedup state, got %d warns", got)
+	}
+
+	// 3) 补建 db 服务后扫描（清掉记录），再删除 db 重新扫描 → 应重新触发 1 次告警
+	dbDir := filepath.Join(dirA, "services", "db")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "service.yaml"), []byte(validServiceYAML("db")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	NewDiscovery(dirA, "").Scan()
+	if err := os.RemoveAll(dbDir); err != nil {
+		t.Fatal(err)
+	}
+	NewDiscovery(dirA, "").Scan()
+	if got := warns.Load(); got != 2 {
+		t.Fatalf("expected re-warn after recovery and re-break (total 2), got %d", got)
+	}
+
+	// 4) 8 goroutine 并发新建 Discovery 实例扫描 dirC → 仅新增 1 次告警（total=3）且无竞态
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			NewDiscovery(dirC, "").Scan()
+		}()
+	}
+	wg.Wait()
+	if got := warns.Load(); got != 3 {
+		t.Fatalf("expected exactly 1 WARN across 8 concurrent scans on dirC (total 3), got %d", got)
 	}
 }

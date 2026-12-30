@@ -433,8 +433,8 @@ func TestValidateAll(t *testing.T) {
 	}
 }
 
-// TestValidateAll_AliasCycleDetection K-03-001 循环引用检测
-// 验证配置加载阶段能识别别名循环引用并输出警告（不修改 Available 状态）
+// TestValidateAll_AliasCycleDetection K-03-001 / A-12-01 循环引用检测
+// 验证配置加载阶段能识别别名循环引用并标记 alias_cycle（裸名指向自身如 node->node 属合法 PATH 查找，A-12-2）。
 func TestValidateAll_AliasCycleDetection(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -447,9 +447,9 @@ func TestValidateAll_AliasCycleDetection(t *testing.T) {
 			hasCycle: false,
 		},
 		{
-			name:     "self cycle (alias == path)",
+			name:     "self bare path (PATH lookup, not cycle per A-12-2)",
 			entries:  map[string]string{"node": "node"},
-			hasCycle: true,
+			hasCycle: false,
 		},
 		{
 			name:     "two-node cycle (node<->python)",
@@ -478,10 +478,14 @@ func TestValidateAll_AliasCycleDetection(t *testing.T) {
 					Source: RuntimeSourceConfig,
 				}
 			}
-			// 调用 detectAliasCycles 不应 panic
-			detectAliasCycles(registry)
-			// 不论是否检测到循环，Available 状态不应改变（循环检测是纯诊断）
-			// 这里仅验证函数不 panic 即可
+			// 调用 detectAliasCycles 不应 panic，且对有环项标记 alias_cycle、无环项保持不变
+			cycles := detectAliasCycles(registry)
+			if tc.hasCycle && len(cycles) == 0 {
+				t.Errorf("expected cycle detected for %s", tc.name)
+			}
+			if !tc.hasCycle && len(cycles) != 0 {
+				t.Errorf("expected no cycle for %s, got %v", tc.name, cycles)
+			}
 		})
 	}
 }

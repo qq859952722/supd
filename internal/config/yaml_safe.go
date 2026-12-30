@@ -49,6 +49,12 @@ var DefaultSafeYAMLOptions = SafeYAMLOptions{
 	MaxAliases: 50,
 }
 
+// SafeParseNode 安全解析 YAML 为 AST Node 树（H-01-01），
+// 执行与 SafeUnmarshal/StrictUnmarshal 一致的五层安全防护（1MB 上限、单文档、深度、别名/展开节点数、标签白名单）。
+func SafeParseNode(data []byte, opts SafeYAMLOptions) (*yaml.Node, error) {
+	return safeParse(data, opts)
+}
+
 // safeParse 执行 SafeUnmarshal 与 StrictUnmarshal 共用的安全校验逻辑：
 // 规范化 opts、限制文档原始字节数、解析到 Node 树并校验嵌套深度/别名数/展开节点数。
 // I-03-002 修复：提取原本两个函数重复的 21 行校验逻辑。

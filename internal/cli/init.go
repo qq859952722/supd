@@ -20,8 +20,8 @@ var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "初始化 supd 目录结构",
 	Args:  maximumNArgs(0),
-	Long:  "创建 supd 工作目录的完整结构，包括配置文件、环境变量文件、随机生成的 auth_token，以及覆盖核心特性的示例服务与扩展。",
-	Example: `  # 初始化默认工作目录（当前目录下的 supd_workdir/）
+	Long: "初始化 supd 工作目录骨架（默认 /etc/supd），创建目录结构、默认 config.yaml（含随机生成的 auth_token）及 env/00-base.yaml；services/ 与 extensions/ 保持为空，教学示例见仓库 examples/。",
+	Example: `  # 初始化默认工作目录（/etc/supd）
   supd init
 
   # 初始化指定工作目录
@@ -246,7 +246,7 @@ defaults:
 
 	verbosef("已创建: %s", path)
 	infof("  生成的 auth_token: %s", token)
-	infof("  请妥善保存此 token，它不会再次显示")
+	infof("  请妥善保存此 token，后续可通过 supd token show --reveal 查看")
 	return nil
 }
 

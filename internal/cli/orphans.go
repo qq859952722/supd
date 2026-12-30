@@ -136,9 +136,16 @@ func runOrphansKill(cmd *cobra.Command, args []string) error {
 	if err := client.PostJSON("/api/system/orphans/kill", body, &res); err != nil {
 		return fmt.Errorf("终止孤儿进程失败: %w", err)
 	}
+	// P-02-03：单 PID 明确指定场景下，未命中当前孤儿列表应明确提示并返回非 0 退出码，便于脚本判断
+	if res.Requested == 0 && len(res.Errors) == 0 {
+		return fmt.Errorf("PID %d 不在当前孤儿进程列表中", pid)
+	}
 	fmt.Printf("已清理 %d/%d 个孤儿进程树（释放内存 %.1f MB）\n", res.Killed, res.Requested, res.ReleasedMemMB)
 	for _, e := range res.Errors {
 		fmt.Printf("  警告: %s\n", e)
+	}
+	if res.Killed == 0 && len(res.Errors) > 0 {
+		return fmt.Errorf("终止孤儿进程 PID %d 失败: %s", pid, strings.Join(res.Errors, "; "))
 	}
 	return nil
 }

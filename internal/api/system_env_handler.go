@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -262,8 +261,8 @@ func (p *CoreVirtualSystemProvider) GetSystem(name string) (*VirtualSystemItem, 
 }
 
 func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualSystemRequest) (*VirtualSystemItem, error) {
-	if !validSystemNameRe.MatchString(name) {
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q", name))
+	if !isValidServiceName(name) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q, must match ^[a-z][a-z0-9-]*$ (max 64 characters)", name))
 	}
 	sysDir := filepath.Join(p.BaseDir, "systems", name)
 	if info, err := os.Stat(sysDir); err != nil || !info.IsDir() {
@@ -324,8 +323,8 @@ func (p *CoreVirtualSystemProvider) UpdateSystem(name string, req UpdateVirtualS
 
 func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtualSystemRequest) (*VirtualSystemItem, error) {
 	dstName := req.TargetName
-	if !validSystemNameRe.MatchString(srcName) || !validSystemNameRe.MatchString(dstName) {
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, "invalid system name, must match ^[a-z][a-z0-9-]*$")
+	if !isValidServiceName(srcName) || !isValidServiceName(dstName) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, "invalid system name, must match ^[a-z][a-z0-9-]*$ (max 64 characters)")
 	}
 	if srcName == dstName {
 		return nil, errors.NewServiceError(errors.ErrInvalidRequest, "target_name must differ from source name")
@@ -422,8 +421,8 @@ func (p *CoreVirtualSystemProvider) CloneSystem(srcName string, req CloneVirtual
 }
 
 func (p *CoreVirtualSystemProvider) ImportSystem(name, description, filename string, r io.Reader) (*VirtualSystemItem, error) {
-	if !validSystemNameRe.MatchString(name) {
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q, must match ^[a-z][a-z0-9-]*$", name))
+	if !isValidServiceName(name) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q, must match ^[a-z][a-z0-9-]*$ (max 64 characters)", name))
 	}
 	ext := detectArchiveExt(filename)
 	tmpFile, err := os.CreateTemp("", "supd-rootfs-*"+ext)
@@ -505,8 +504,8 @@ func detectArchiveExt(filename string) string {
 }
 
 func (p *CoreVirtualSystemProvider) importSystemFromArchiveFile(name, description, tmpPath string) (*VirtualSystemItem, error) {
-	if !validSystemNameRe.MatchString(name) {
-		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q, must match ^[a-z][a-z0-9-]*$", name))
+	if !isValidServiceName(name) {
+		return nil, errors.NewServiceError(errors.ErrInvalidRequest, fmt.Sprintf("invalid system name %q, must match ^[a-z][a-z0-9-]*$ (max 64 characters)", name))
 	}
 	sysDir := filepath.Join(p.BaseDir, "systems", name)
 	rootfsDir := filepath.Join(sysDir, "rootfs")
@@ -744,8 +743,7 @@ func (s *Server) handleUpdateVirtualSystem(w http.ResponseWriter, r *http.Reques
 	}
 	name := chi.URLParam(r, "name")
 	var req UpdateVirtualSystemRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 	item, err := s.virtualSystemProvider.UpdateSystem(name, req)
@@ -767,8 +765,7 @@ func (s *Server) handleCloneVirtualSystem(w http.ResponseWriter, r *http.Request
 	}
 	srcName := chi.URLParam(r, "name")
 	var req CloneVirtualSystemRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 	item, err := s.virtualSystemProvider.CloneSystem(srcName, req)

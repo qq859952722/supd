@@ -32,9 +32,15 @@ on:
           - both
         default: "alpine"
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # Alpine 编译与运行时基础镜像版本（与 Dockerfile FROM alpine:3.21 保持一致）
+  ALPINE_VERSION: "3.21"
+  ALPINE_CACHE_TAG: "alpine321"
   # tjs 编译流程、补丁或基础镜像变化时递增
   TJS_CACHE_SCHEMA: "v3"
   TJS_CACHE_RELEASE: "tjs-cache"
@@ -112,7 +118,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: /tmp/tjs-binary
-          key: tjs-alpine-${{ env.TJS_CACHE_SCHEMA }}-alpine320-${{ matrix.arch }}-${{ inputs.tjs_version }}
+          key: tjs-alpine-${{ env.TJS_CACHE_SCHEMA }}-${{ env.ALPINE_CACHE_TAG }}-${{ matrix.arch }}-${{ inputs.tjs_version }}
 
       - name: 从固定 Release 获取 tjs
         id: release-cache
@@ -139,7 +145,7 @@ jobs:
           docker run --rm \
             -e TJS_VERSION="${{ inputs.tjs_version }}" \
             -v /tmp/tjs-binary:/output \
-            alpine:3.21 sh -c '
+            alpine:${{ env.ALPINE_VERSION }} sh -c '
               set -e
               apk add --no-cache \
                 build-base cmake ninja \

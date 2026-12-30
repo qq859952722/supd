@@ -419,7 +419,7 @@ func (sc *ShutdownCoordinator) stopServiceLayer(ctx context.Context, layer []str
 // stopSingleService 停止单个服务
 // REQ-F-032: 每个服务执行完整停止流程：pre_stop扩展→SIGTERM→等grace_seconds→SIGKILL
 // 状态变更：stopping → down
-// A-07-001 修复：starting 状态服务在关机时使用 ResetTo(StateDown) 绕过状态机规则
+// A-07-001 修复：starting 状态服务在关机时同样走正常 Transition(EventStopRequested)（starting → stopping → down）
 func (sc *ShutdownCoordinator) stopSingleService(ctx context.Context, name string) error {
 	unlock := func() {}
 	if sc.acquireLifecycleLock != nil {

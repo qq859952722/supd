@@ -189,6 +189,9 @@ func ValidateExtension(meta *ExtensionMeta) error {
 		if !serviceNameRegex.MatchString(meta.System) {
 			return fmt.Errorf("system: invalid value %q, must match ^[a-z][a-z0-9-]*$", meta.System)
 		}
+		if len(meta.System) > 64 {
+			return fmt.Errorf("system: length %d exceeds max 64 characters", len(meta.System))
+		}
 		if meta.Runtime != "" {
 			return fmt.Errorf("system and runtime are mutually exclusive: outer runtime %q is not visible inside virtual system %q", meta.Runtime, meta.System)
 		}

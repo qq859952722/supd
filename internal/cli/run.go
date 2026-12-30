@@ -404,8 +404,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 	apiServer.SetVirtualSystemProvider(vsysProvider)
 
-	// 提升 RLIMIT_NOFILE 软限制以适配多进程虚拟系统服务，并注册归档解压子进程 PID 追踪
-	core.BumpNoFileLimit()
+	// 注册归档解压子进程 PID 追踪
 	archive.StartManagedCmd = core.StartManagedCmd
 	archive.TrackChildPID = func(pid int) func() {
 		core.RegisterManagedPID(pid)
@@ -461,9 +460,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 			}
 		},
 		OnPersistIgnoreCommand: func(cmd string, add bool) error {
-			// 通过 ConfigSettingsProvider 持久化白名单并写回 config.yaml
-			cur := cfg.Settings
+			// 通过 ConfigSettingsProvider 单锁原子持久化白名单并写回 config.yaml（H-07-EX-01）
 			if sp, ok := apiServer.SettingsProvider(); ok {
+				if csp, ok := sp.(*api.ConfigSettingsProvider); ok {
+					return csp.MutateOrphanIgnoreCommands(cmd, add)
+				}
+				cur := cfg.Settings
 				if latest := sp.GetSettings(); latest != nil {
 					cur = *latest
 				}

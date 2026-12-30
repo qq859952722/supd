@@ -171,3 +171,95 @@ func TestDiscoverSystems_RejectsBrokenAndForbiddenRootFSSymlink_H0601(t *testing
 		}(), "missing rootfs directory")
 	}
 }
+
+// TestDiscoverSystems_ExtensionSystemReferences_K0501 验证 K-05-01：
+// Discovery.validateSystemReferences 必须同步校验全局扩展与服务级扩展对虚拟系统的引用，
+// 仅追加 DiscoveryError 而不清空 ext.Meta 或误写 ParseError。
+func TestDiscoverSystems_ExtensionSystemReferences_K0501(t *testing.T) {
+	baseDir := t.TempDir()
+
+	// 有效虚拟系统 deb
+	goodSysDir := filepath.Join(baseDir, "systems", "deb")
+	if err := os.MkdirAll(filepath.Join(goodSysDir, "rootfs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goodSysDir, "system.yaml"), []byte("name: deb\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 损坏虚拟系统 bad-sys（缺少 rootfs）
+	badSysDir := filepath.Join(baseDir, "systems", "bad-sys")
+	if err := os.MkdirAll(badSysDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badSysDir, "system.yaml"), []byte("name: bad-sys\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3 个全局扩展：g-ok（有效引用）、g-missing（不存在引用）、g-broken（损坏系统引用）
+	writeGlobalExt := func(name, sys string) string {
+		dir := filepath.Join(baseDir, "extensions", name)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "meta.yaml")
+		content := "name: " + name + "\nversion: 1.0.0\nentry: run.sh\nsystem: " + sys + "\n"
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	gOkPath := writeGlobalExt("g-ok", "deb")
+	gMissingPath := writeGlobalExt("g-missing", "missing-sys")
+	gBrokenPath := writeGlobalExt("g-broken", "bad-sys")
+
+	// 服务 app 及服务级扩展 s-missing（inherit_service_env: false + 显式引用 missing-sys）
+	svcDir := filepath.Join(baseDir, "services", "app")
+	sExtDir := filepath.Join(svcDir, "extensions", "s-missing")
+	if err := os.MkdirAll(sExtDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, "service.yaml"), []byte("name: app\nversion: 1.0.0\ncommand: [\"/bin/true\"]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sMissingPath := filepath.Join(sExtDir, "meta.yaml")
+	if err := os.WriteFile(sMissingPath, []byte("name: s-missing\nversion: 1.0.0\nentry: run.sh\ninherit_service_env: false\nsystem: missing-sys\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := NewDiscovery(baseDir, "").Scan()
+
+	findErr := func(path string) (string, bool) {
+		for _, e := range res.Errors {
+			if e.Path == path {
+				return e.Message, true
+			}
+		}
+		return "", false
+	}
+
+	if msg, found := findErr(gOkPath); found {
+		t.Fatalf("g-ok referencing valid system must not error, got: %s", msg)
+	}
+	if msg, found := findErr(gMissingPath); !found || !strings.Contains(msg, "not found") {
+		t.Fatalf("expected not found DiscoveryError for g-missing, found=%v msg=%q (all=%+v)", found, msg, res.Errors)
+	}
+	if msg, found := findErr(gBrokenPath); !found || !strings.Contains(msg, "is invalid") {
+		t.Fatalf("expected is invalid DiscoveryError for g-broken, found=%v msg=%q (all=%+v)", found, msg, res.Errors)
+	}
+	if msg, found := findErr(sMissingPath); !found || !strings.Contains(msg, "not found") {
+		t.Fatalf("expected not found DiscoveryError for service ext s-missing, found=%v msg=%q (all=%+v)", found, msg, res.Errors)
+	}
+
+	// 副作用反证：不得清空任何扩展的 Meta 或填充 ParseError
+	for _, ext := range []*ExtensionEntry{
+		res.GlobalExts["g-ok"],
+		res.GlobalExts["g-missing"],
+		res.GlobalExts["g-broken"],
+		res.Services["app"].Extensions["s-missing"],
+	} {
+		if ext == nil || ext.Meta == nil || ext.ParseError != "" {
+			t.Fatalf("validateSystemReferences must not clear Meta or set ParseError, got %+v", ext)
+		}
+	}
+}

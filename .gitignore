@@ -12,6 +12,7 @@ Thumbs.db
 !.trae/skills/supd-service-extension-dev/**
 .idea/
 .vscode/
+.workbuddy/
 *.suo
 *.ntvs*
 *.njsproj

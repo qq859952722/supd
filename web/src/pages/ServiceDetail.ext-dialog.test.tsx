@@ -164,3 +164,80 @@ describe('ServiceDetail 服务级扩展编辑弹窗 ConcurrencySelect 交互与�
     )
   })
 })
+
+describe('ServiceDetail 扩展列表 last_status 统一映射（F-04-01）', () => {
+  it('使用 getTaskStatusMeta 渲染 killed/canceled/timeout 为中文标签与统一语义色标', async () => {
+    mockApiGet.mockImplementation((path: string) => {
+      if (path === '/api/services/demo-svc') {
+        return Promise.resolve({
+          name: 'demo-svc',
+          status: 'ready',
+          pid: 1234,
+          uptime_seconds: 60,
+          restart_count: 0,
+          config: { command: ['sleep', '60'] },
+        })
+      }
+      if (path === '/api/services/demo-svc/extensions') {
+        return Promise.resolve([
+          {
+            name: 'ext-killed',
+            version: '1.0.0',
+            enabled: true,
+            display_state: 'active',
+            run_count: 1,
+            success_count: 0,
+            fail_count: 1,
+            last_run_at: '2026-12-30T10:00:00Z',
+            last_status: 'killed',
+          },
+          {
+            name: 'ext-canceled',
+            version: '1.0.0',
+            enabled: true,
+            display_state: 'active',
+            run_count: 1,
+            success_count: 0,
+            fail_count: 0,
+            last_run_at: '2026-12-30T10:01:00Z',
+            last_status: 'canceled',
+          },
+          {
+            name: 'ext-timeout',
+            version: '1.0.0',
+            enabled: true,
+            display_state: 'active',
+            run_count: 1,
+            success_count: 0,
+            fail_count: 1,
+            last_run_at: '2026-12-30T10:02:00Z',
+            last_status: 'timeout',
+          },
+        ])
+      }
+      if (path === '/api/runtimes') return Promise.resolve({ runtimes: [] })
+      if (path === '/api/services/demo-svc/resources') {
+        return Promise.resolve({
+          cpu_percent: 0, memory_mb: 0, memory_percent: 0,
+          disk_used_mb: 0, disk_total_mb: 1000, disk_percent: 0, process_count: 1,
+        })
+      }
+      if (path === '/api/files') return Promise.resolve({ path: 'services/demo-svc/env.yaml', content: '' })
+      if (path === '/api/services/demo-svc/history') return Promise.resolve({ startup: [], death: [] })
+      return Promise.resolve({})
+    })
+
+    renderServiceExtensionsTab()
+
+    const killedBadge = await screen.findByText('已强杀')
+    const canceledBadge = screen.getByText('已取消')
+    const timeoutBadge = screen.getByText('超时')
+
+    expect(killedBadge.className).toContain('--color-surface-warning')
+    expect(canceledBadge.className).toContain('--color-surface-tertiary')
+    expect(timeoutBadge.className).toContain('--color-surface-warning')
+    expect(screen.queryByText('killed')).toBeNull()
+    expect(screen.queryByText('canceled')).toBeNull()
+    expect(screen.queryByText('timeout')).toBeNull()
+  })
+})

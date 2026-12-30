@@ -39,12 +39,16 @@ func NewNotifyChecker(cfg *config.ReadinessConfig) (*NotifyChecker, error) {
 
 // WriterFd 返回写端的文件描述符，供设置到cmd.ExtraFiles
 func (n *NotifyChecker) WriterFd() *os.File {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	return n.writer
 }
 
 // CloseWriter 在cmd.Start()之后调用，关闭supd侧的写端
 // 这样子进程关闭写端后，supd读端能收到EOF
 func (n *NotifyChecker) CloseWriter() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.writer != nil {
 		err := n.writer.Close()
 		n.writer = nil

@@ -178,3 +178,55 @@ func TestAuditGuard_NoBareHTTPError(t *testing.T) {
 		}
 	}
 }
+
+func containsRequestBodyExpr(e ast.Expr) bool {
+	switch v := e.(type) {
+	case *ast.SelectorExpr:
+		if v.Sel.Name == "Body" {
+			return true
+		}
+		return containsRequestBodyExpr(v.X)
+	case *ast.CallExpr:
+		for _, arg := range v.Args {
+			if containsRequestBodyExpr(arg) {
+				return true
+			}
+		}
+	case *ast.ParenExpr:
+		return containsRequestBodyExpr(v.X)
+	}
+	return false
+}
+
+// TestAuditGuard_NoRawRequestBodyJSONDecode 锁定 D-06-01 单一事实源：
+// 除 errors.go 外，internal/api/ 中禁止任何非测试文件直接调用 json.NewDecoder(*.Body)（0 豁免），
+// 防止新增端点漏加 MaxBytesReader 限流或漏做 413 FILE_TOO_LARGE 映射。
+func TestAuditGuard_NoRawRequestBodyJSONDecode(t *testing.T) {
+	for name, f := range scanAPISources(t) {
+		if name == "errors.go" {
+			continue
+		}
+		count := 0
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "NewDecoder" {
+				return true
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			if !ok || pkg.Name != "json" {
+				return true
+			}
+			if len(call.Args) > 0 && containsRequestBodyExpr(call.Args[0]) {
+				count++
+			}
+			return true
+		})
+		if count > 0 {
+			t.Errorf("%s: 发现 %d 处裸 json.NewDecoder(*.Body) 调用（允许 0）——请统一改用 errors.go 的 decodeJSONBodyLimit / decodeJSONBodyWithRawLimit", name, count)
+		}
+	}
+}

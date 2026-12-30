@@ -63,32 +63,18 @@ func stopService(client *APIClient, name string) error {
 }
 
 func stopAllServices(client *APIClient) error {
+	// F-07-EX-01：直接调用批量停止端点 POST /api/services/stop，与 start --all 及 WebUI 语义统一（自动跳过 down/failed/pending）
 	var response struct {
-		Services []map[string]any `json:"services"`
+		Stopped int `json:"stopped"`
+		Failed  int `json:"failed"`
+		Skipped int `json:"skipped"`
 	}
-	if err := client.GetJSON("/api/services", &response); err != nil {
-		return fmt.Errorf("获取服务列表失败: %w", err)
+	if err := client.PostJSON("/api/services/stop", nil, &response); err != nil {
+		return fmt.Errorf("批量停止服务失败: %w", err)
 	}
-
-	services := response.Services
-	var failed int
-	for _, svc := range services {
-		name, _ := svc["name"].(string)
-		if name == "" {
-			continue
-		}
-		// N-02-01 / F-07-01：API 返回 status 字段（而非 state），CLI stop --all 过滤已停止状态跳过
-		if status, _ := svc["status"].(string); status == "down" || status == "failed" || status == "pending" {
-			infof("  服务 %s 已停止（状态: %s），跳过", name, status)
-			continue
-		}
-		if err := stopService(client, name); err != nil {
-			failed++
-			infof("  停止 %s 失败: %v", name, err)
-		}
-	}
-	if failed > 0 {
-		return fmt.Errorf("%d 个服务停止失败", failed)
+	infof("批量停止完成：已停止 %d，跳过 %d（未运行），失败 %d", response.Stopped, response.Skipped, response.Failed)
+	if response.Failed > 0 {
+		return fmt.Errorf("%d 个服务停止失败", response.Failed)
 	}
 	return nil
 }

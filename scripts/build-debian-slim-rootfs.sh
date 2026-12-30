@@ -260,6 +260,7 @@ UNSHARE_EOF
 
   echo ">>> 打包 RootFS 至 ${ABS_OUTPUT}..."
   TMP_OUTPUT="${ABS_OUTPUT}.tmp.$$"
+  trap 'rm -f "${TMP_OUTPUT}"; rm -rf "${WORK_TMP}"' EXIT
   tar --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='./tmp/*' \
     -cf - -C "${WORK_TMP}/rootfs" . | compress_tar_stream "${ABS_OUTPUT}" > "${TMP_OUTPUT}"
   mv -f "${TMP_OUTPUT}" "${ABS_OUTPUT}"

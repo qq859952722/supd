@@ -300,6 +300,9 @@ func classifyServiceChange(filePath string, old, new_ *config.ServiceConfig) []C
 // R-06 修复回归：old/new_ 任一为 nil（meta.yaml 解析失败/恢复）时，归类为 Immediate 变更，
 // 由调用方按"扩展恢复/损坏"路径处理，避免对 nil Meta 解引用导致 panic。
 func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) []ClassifiedChange {
+	if old == nil && new_ == nil {
+		return nil
+	}
 	if old == nil || new_ == nil {
 		// 一侧为 nil 表示 meta.yaml 解析状态发生转换（坏→好 或 好→坏），
 		// 此处无法按字段对比归类，统一作为 Immediate（立即生效）变更。
@@ -394,6 +397,9 @@ func classifyExtensionChange(filePath string, old, new_ *config.ExtensionMeta) [
 // classifyConfigChange 对比 Config 各字段变更，按分类表归类
 // REQ-F-027: 需求规格说明书2.4.3节 config.yaml 分类表
 func classifyConfigChange(filePath string, old, new_ *config.Config) []ClassifiedChange {
+	if old == nil || new_ == nil {
+		return nil
+	}
 	var changes []ClassifiedChange
 
 	// http_listen/extension_dirs → NeedSupdRestart
@@ -501,6 +507,9 @@ func classifyConfigChange(filePath string, old, new_ *config.Config) []Classifie
 // classifySystemChange 对比 SystemConfig 各字段变更。
 // readonly/inherit_host_net_files/env/mounts 变更归入 NeedRestart（需重启绑定该虚拟系统的服务生效）。
 func classifySystemChange(filePath string, old, new_ *config.SystemConfig) []ClassifiedChange {
+	if old == nil && new_ == nil {
+		return nil
+	}
 	if old == nil || new_ == nil {
 		return []ClassifiedChange{{
 			File:     filePath,

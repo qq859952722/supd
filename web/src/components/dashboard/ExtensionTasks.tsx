@@ -1,6 +1,7 @@
 // REQ-U-004: 扩展任务 — 运行中任务+最近完成+下次定时
 import { useQuery } from '@tanstack/react-query'
 import { apiGet } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { t } from '@/lib/i18n'
 import { getExtensionDetailPath, getExtensionScopeKey } from '@/lib/extension-scope'
 import { getTaskStatusMeta } from '@/lib/task-status'
@@ -48,7 +49,7 @@ function formatTime(iso: string): string {
 export function ExtensionTasks() {
   // E-01-001: silent=true 避免轮询错误时弹出 toast
   const { data: extData, isLoading: extLoading, isError: extError } = useQuery({
-    queryKey: ['extensions-dashboard'],
+    queryKey: QUERY_KEYS.EXTENSIONS_DASHBOARD,
     queryFn: () => apiGet<ExtensionSummary[]>('/api/extensions', undefined, true),
     refetchInterval: 5_000,
   })

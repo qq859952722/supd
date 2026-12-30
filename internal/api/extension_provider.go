@@ -96,7 +96,7 @@ func (p *CoreExtensionProvider) extEntryToInfo(name string, extEntry *watch.Exte
 		}
 		if extEntry != nil && extEntry.ParseError != "" {
 			info.DisplayState = string(extension.DisplayConfigError)
-			info.ConfigErrors = []string{extEntry.ParseError}
+			info.ConfigErrors = []string{config.SanitizeBaseDir(p.BaseDir, extEntry.ParseError)}
 			info.ConfigPath = extEntry.ConfigPath
 			info.EnvPath = extEntry.EnvPath
 		}
@@ -106,6 +106,14 @@ func (p *CoreExtensionProvider) extEntryToInfo(name string, extEntry *watch.Exte
 	enabled := meta.IsEnabled()
 	displayState := string(extension.GetDisplayState(meta))
 	triggerType := extension.GetTriggerType(meta)
+
+	// R-06 / Y21-AUD-01：除 trigger.action 等语义校验错误外，热重载 PreserveOldConfigOnError
+	// 保留旧 Meta 同时填充的 extEntry.ParseError 也必须暴露到 ConfigErrors（脱敏 BaseDir），
+	// 与服务（state_provider.go）及虚拟系统（system_env_handler.go）错误可见性保持一致。
+	configErrors := extension.GetConfigErrors(meta)
+	if extEntry.ParseError != "" {
+		configErrors = append(configErrors, config.SanitizeBaseDir(p.BaseDir, extEntry.ParseError))
+	}
 
 	info := ExtensionInfo{
 		Name:         name,
@@ -118,8 +126,7 @@ func (p *CoreExtensionProvider) extEntryToInfo(name string, extEntry *watch.Exte
 		Meta:         meta,
 		ConfigPath:   extEntry.ConfigPath,
 		EnvPath:      extEntry.EnvPath,
-		// R-06 修复：将 trigger.action 引用错误等配置错误暴露到 API 层
-		ConfigErrors: extension.GetConfigErrors(meta),
+		ConfigErrors: configErrors,
 	}
 
 	// REQ-2.2.14: 扩展列表展示运行历史统计

@@ -11,6 +11,7 @@ import (
 
 	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/core"
+	"github.com/supdorg/supd/internal/guard"
 )
 
 // TestHandleServiceResources_VirtualSystemDiskStatUsesHostServiceDir_G0601 验证 G-06-01：
@@ -177,5 +178,49 @@ func TestHandleServiceResources_VirtualSystemDiskStatUsesHostServiceDir_G0601(t 
 				}
 			}
 		})
+	}
+}
+
+func TestHandleServiceResources_SnapEnginePopulatesMemoryPercent_G06EX01(t *testing.T) {
+	baseDir := t.TempDir()
+	svcDir := filepath.Join(baseDir, "services", "selfsvc")
+	if err := os.MkdirAll(svcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(svcDir, "service.yaml")
+	if err := os.WriteFile(cfgPath, []byte("name: selfsvc\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
+	server.stateProvider = &fakeStateProvider{
+		states: map[string]ServiceStateInfo{
+			"selfsvc": {
+				Name:       "selfsvc",
+				State:      core.StateReady,
+				PID:        os.Getpid(),
+				ConfigPath: cfgPath,
+				Config:     &config.ServiceConfig{Name: "selfsvc"},
+			},
+		},
+	}
+	server.snapEngine = guard.NewProcessSnapshotEngine()
+
+	rec := doAPICall(t, server, http.MethodGet, "/api/services/selfsvc/resources", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var got ResourceResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if got.ProcessCount < 1 {
+		t.Fatalf("ProcessCount = %d, want >= 1", got.ProcessCount)
+	}
+	if got.MemoryMB <= 0 {
+		t.Fatalf("MemoryMB = %v, want > 0", got.MemoryMB)
+	}
+	if got.MemoryPercent <= 0 || got.MemoryPercent > 100 {
+		t.Fatalf("MemoryPercent = %v, want in (0, 100]", got.MemoryPercent)
 	}
 }

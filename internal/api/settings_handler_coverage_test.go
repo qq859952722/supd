@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
@@ -156,14 +157,17 @@ func TestUpdateSettings(t *testing.T) {
 		t.Errorf("PUT settings defaults err: expected 500, got %d", resp.Code)
 	}
 
-	// 超大 body（>1MB）→ 经 MaxBytesReader 限制后 json 解析失败 → 400
+	// 超大 body（>1MB）→ 经 MaxBytesReader 限制并映射 413 FILE_TOO_LARGE（D-06-01）
 	big := make([]byte, settingsMaxBodyBytes+10)
 	copy(big, []byte(`{"log_level":"debug"`))
 	req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(big))
 	rec := httptest.NewRecorder()
 	server.router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("PUT settings too large: expected 400, got %d", rec.Code)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("PUT settings too large: expected 413, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "FILE_TOO_LARGE") {
+		t.Errorf("PUT settings too large: expected FILE_TOO_LARGE, got body=%s", rec.Body.String())
 	}
 }
 

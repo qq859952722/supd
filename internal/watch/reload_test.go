@@ -3,6 +3,7 @@ package watch
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
@@ -269,10 +270,10 @@ func TestClassifyExtensionChange_NilMeta_R06Regression(t *testing.T) {
 		t.Errorf("expected CategoryImmediate for valid→nil transition, got %s", changes[0].Category)
 	}
 
-	// 场景 3：双 nil（持续解析失败，少见但不应 panic）
+	// 场景 3：双 nil（持续解析失败，不应 panic 且不误报变更，与 classifyServiceChange 对齐，A-06-04）
 	changes = ClassifyChange("/etc/supd/extensions/broken/meta.yaml", nilMeta, nilMeta)
-	if len(changes) == 0 {
-		t.Fatalf("expected Immediate change for nil→nil, got 0")
+	if len(changes) != 0 {
+		t.Fatalf("expected 0 changes for nil→nil, got %v", changes)
 	}
 }
 
@@ -1191,5 +1192,201 @@ func TestReloadManager_ClearPendingChangesIfOlderThan_A0602(t *testing.T) {
 	// GetPendingChanges 返回的副本应携带 Seq
 	if pcs := rm.GetPendingChanges("svcB"); len(pcs) != 1 || pcs[0].Seq != seqB {
 		t.Fatalf("GetPendingChanges(svcB) = %+v, want Seq=%d", pcs, seqB)
+	}
+}
+
+// TestClassifyChange_NilGuards_A0604 验证 A-06-04 Part A：
+// 四类 classify*Change 均具备完备 nil 守卫，双侧 nil 不误报变更、config.yaml 任一侧 nil 不 panic。
+func TestClassifyChange_NilGuards_A0604(t *testing.T) {
+	var nilExt *config.ExtensionMeta
+	var nilSys *config.SystemConfig
+	var nilCfg *config.Config
+	validExt := &config.ExtensionMeta{Name: "demo", Version: "1.0.0", Entry: "run.sh"}
+	validSys := &config.SystemConfig{Name: "deb"}
+	validCfg := &config.Config{}
+
+	// 双侧 typed nil：全部返回空且无 panic
+	for _, tc := range []struct {
+		name string
+		path string
+		old  interface{}
+		new_ interface{}
+	}{
+		{"meta.yaml nil-nil", "/etc/supd/extensions/demo/meta.yaml", nilExt, nilExt},
+		{"meta.yml nil-nil", "/etc/supd/extensions/demo/meta.yml", nilExt, nilExt},
+		{"system.yaml nil-nil", "/etc/supd/systems/deb/system.yaml", nilSys, nilSys},
+		{"config.yaml nil-nil", "/etc/supd/config.yaml", nilCfg, nilCfg},
+		{"config.yaml nil-valid", "/etc/supd/config.yaml", nilCfg, validCfg},
+		{"config.yaml valid-nil", "/etc/supd/config.yaml", validCfg, nilCfg},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyChange(tc.path, tc.old, tc.new_); len(got) != 0 {
+				t.Fatalf("ClassifyChange(%s) = %+v, want empty", tc.path, got)
+			}
+		})
+	}
+
+	// 单侧 nil：meta.yaml / system.yaml 仍保留“解析状态变更”语义
+	if got := ClassifyChange("/etc/supd/extensions/demo/meta.yaml", nilExt, validExt); len(got) != 1 || got[0].Category != CategoryImmediate {
+		t.Fatalf("meta.yaml nil->valid = %+v, want 1 CategoryImmediate", got)
+	}
+	if got := ClassifyChange("/etc/supd/extensions/demo/meta.yaml", validExt, nilExt); len(got) != 1 || got[0].Category != CategoryImmediate {
+		t.Fatalf("meta.yaml valid->nil = %+v, want 1 CategoryImmediate", got)
+	}
+	if got := ClassifyChange("/etc/supd/systems/deb/system.yaml", nilSys, validSys); len(got) != 1 || got[0].Category != CategoryNeedRestart {
+		t.Fatalf("system.yaml nil->valid = %+v, want 1 CategoryNeedRestart", got)
+	}
+	if got := ClassifyChange("/etc/supd/systems/deb/system.yaml", validSys, nilSys); len(got) != 1 || got[0].Category != CategoryNeedRestart {
+		t.Fatalf("system.yaml valid->nil = %+v, want 1 CategoryNeedRestart", got)
+	}
+
+	// 端到端 ComputeReload：持续损坏的扩展（oldExt.Meta == nil && newExt.Meta == nil）不得产生虚变更
+	oldDisc := &DiscoveryResult{
+		GlobalExts: map[string]*ExtensionEntry{
+			"broken": {Name: "broken", ConfigPath: "/etc/supd/extensions/broken/meta.yaml", Meta: nil, ParseError: "bad yaml"},
+		},
+	}
+	newDisc := &DiscoveryResult{
+		GlobalExts: map[string]*ExtensionEntry{
+			"broken": {Name: "broken", ConfigPath: "/etc/supd/extensions/broken/meta.yaml", Meta: nil, ParseError: "bad yaml"},
+		},
+	}
+	rm := NewReloadManager(nil)
+	res, pending := rm.ComputeReload(oldDisc, newDisc)
+	if len(res.ImmediateChanges) != 0 || len(res.PendingChanges) != 0 || len(pending) != 0 {
+		t.Fatalf("persistent broken extension must not emit spurious changes: imm=%+v pend=%+v", res.ImmediateChanges, pending)
+	}
+}
+
+// TestPreserveOldConfigOnError_DeletedExtensionMeta_A0604 验证 A-06-04 Part B：
+// 1) 仅删除全局扩展（meta.yaml / meta.yml）或服务级扩展的 meta 文件而目录仍在时，保留旧 Meta、填充 ParseError 并上报错误，不污染 oldResult；
+// 2) 删除整个扩展目录时正常卸载，不误保留；
+// 3) newResult.GlobalExts / newSvc.Extensions 为 nil map 时回填不 panic。
+func TestPreserveOldConfigOnError_DeletedExtensionMeta_A0604(t *testing.T) {
+	baseDir := t.TempDir()
+
+	// 创建全局扩展 g-yaml (meta.yaml) 与 g-yml (meta.yml)
+	gYamlDir := filepath.Join(baseDir, "extensions", "g-yaml")
+	gYmlDir := filepath.Join(baseDir, "extensions", "g-yml")
+	for _, d := range []string{gYamlDir, gYmlDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(gYamlDir, "meta.yaml"), []byte("name: g-yaml\nversion: 1.0.0\nentry: run.sh\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gYmlDir, "meta.yml"), []byte("name: g-yml\nversion: 1.0.0\nentry: run.sh\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 创建服务 app 及其服务级扩展 s-ext
+	svcDir := filepath.Join(baseDir, "services", "app")
+	sExtDir := filepath.Join(svcDir, "extensions", "s-ext")
+	if err := os.MkdirAll(sExtDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, "service.yaml"), []byte("name: app\nversion: 1.0.0\ncommand: [\"/bin/true\"]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sExtDir, "meta.yaml"), []byte("name: s-ext\nversion: 1.0.0\nentry: run.sh\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldDisc := NewDiscovery(baseDir, "").Scan()
+	if oldDisc.GlobalExts["g-yaml"] == nil || oldDisc.GlobalExts["g-yml"] == nil || oldDisc.Services["app"].Extensions["s-ext"] == nil {
+		t.Fatalf("initial discovery missing extensions: %+v", oldDisc.Errors)
+	}
+
+	// 场景 1：仅删除 meta.yaml / meta.yml（目录仍在）
+	if err := os.Remove(filepath.Join(gYamlDir, "meta.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(gYmlDir, "meta.yml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(sExtDir, "meta.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	newDisc := NewDiscovery(baseDir, "").Scan()
+	rm := NewReloadManager(nil)
+	res := rm.Reload(oldDisc, newDisc)
+
+	for _, name := range []string{"g-yaml", "g-yml"} {
+		ext := newDisc.GlobalExts[name]
+		if ext == nil || ext.Meta == nil {
+			t.Fatalf("expected global extension %q preserved with old Meta, got %+v", name, ext)
+		}
+		if ext.ParseError != "missing meta.yaml" {
+			t.Fatalf("global extension %q ParseError = %q, want %q", name, ext.ParseError, "missing meta.yaml")
+		}
+		if oldDisc.GlobalExts[name].ParseError != "" {
+			t.Fatalf("oldResult global extension %q ParseError mutated: %q", name, oldDisc.GlobalExts[name].ParseError)
+		}
+	}
+	sExt := newDisc.Services["app"].Extensions["s-ext"]
+	if sExt == nil || sExt.Meta == nil {
+		t.Fatalf("expected service extension s-ext preserved with old Meta, got %+v", sExt)
+	}
+	if sExt.ParseError != "missing meta.yaml" {
+		t.Fatalf("service extension s-ext ParseError = %q, want %q", sExt.ParseError, "missing meta.yaml")
+	}
+	if oldDisc.Services["app"].Extensions["s-ext"].ParseError != "" {
+		t.Fatalf("oldResult service extension ParseError mutated: %q", oldDisc.Services["app"].Extensions["s-ext"].ParseError)
+	}
+
+	// 检查 reloadResult.Errors 覆盖全部 3 个保留项
+	joinedErrs := make([]string, 0, len(res.Errors))
+	for _, e := range res.Errors {
+		joinedErrs = append(joinedErrs, e.Error())
+	}
+	allErrText := strings.Join(joinedErrs, "\n")
+	for _, wantSub := range []string{
+		`extension "g-yaml" meta.yaml load failed, using old config`,
+		`extension "g-yml" meta.yaml load failed, using old config`,
+		`extension "app/s-ext" meta.yaml load failed, using old config`,
+	} {
+		if !strings.Contains(allErrText, wantSub) {
+			t.Fatalf("expected reload error containing %q, got:\n%s", wantSub, allErrText)
+		}
+	}
+
+	// 场景 2：真正删除整个扩展目录 → 不得被误保留
+	if err := os.RemoveAll(gYamlDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(gYmlDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(sExtDir); err != nil {
+		t.Fatal(err)
+	}
+	removedDisc := NewDiscovery(baseDir, "").Scan()
+	resRemoved := rm.Reload(oldDisc, removedDisc)
+	if len(removedDisc.GlobalExts) != 0 {
+		t.Fatalf("deleted global extension dirs must not be preserved, got %+v", removedDisc.GlobalExts)
+	}
+	if len(removedDisc.Services["app"].Extensions) != 0 {
+		t.Fatalf("deleted service extension dir must not be preserved, got %+v", removedDisc.Services["app"].Extensions)
+	}
+	if len(resRemoved.Errors) != 0 {
+		t.Fatalf("deleting entire extension dirs should yield 0 reload errors, got %+v", resRemoved.Errors)
+	}
+
+	// 场景 3：newResult.GlobalExts 与 newSvc.Extensions 为 nil map 时回填不 panic
+	nilMapNew := &DiscoveryResult{
+		Services: map[string]*ServiceEntry{
+			"app": {Name: "app", ConfigPath: oldDisc.Services["app"].ConfigPath, Config: oldDisc.Services["app"].Config, Extensions: nil},
+		},
+		GlobalExts: nil,
+		Errors: []DiscoveryError{
+			{Path: gYamlDir, Message: "missing meta.yaml"},
+			{Path: sExtDir, Message: "missing meta.yaml"},
+		},
+	}
+	preserved := PreserveOldConfigOnError(oldDisc, nilMapNew)
+	if len(preserved) != 2 || nilMapNew.GlobalExts["g-yaml"] == nil || nilMapNew.Services["app"].Extensions["s-ext"] == nil {
+		t.Fatalf("nil-map backfill failed: preserved=%v global=%+v svcExt=%+v", preserved, nilMapNew.GlobalExts, nilMapNew.Services["app"].Extensions)
 	}
 }

@@ -11,10 +11,13 @@ import { FileTree, type FileNode, type FileTreeActions } from '@/components/file
 import { EditorTabs } from '@/components/editor/EditorTabs'
 import { useEditorStore } from '@/stores/editor'
 import { Button } from '@/components/ui/Button'
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from '@/components/ui/Dialog'
 import { Input } from '@/components/ui/Input'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { t } from '@/lib/i18n'
-import { Plus, Trash2, RefreshCw, AlertTriangle, Upload } from 'lucide-react'
+import { Plus, Trash2, RefreshCw, AlertTriangle, Upload, Loader2 } from 'lucide-react'
 import { getErrorMessage } from '@/lib/error-utils'
 
 type CreateMode = 'file' | 'folder' | null
@@ -386,35 +389,47 @@ export default function FilesPage() {
         </div>
       )}
 
-      {/* E-09 修复：删除确认 — 非阻塞浮动 Dialog，动作按钮在 header */}
-      {confirmingDelete && (
-        <div className="fixed top-16 left-1/2 z-50 w-96 -translate-x-1/2 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-primary)] shadow-xl">
-          <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-3 py-2">
-            <div className="flex items-center gap-2">
+      {/* 删除确认（统一标准 <Dialog>） */}
+      <Dialog
+        open={!!confirmingDelete}
+        onOpenChange={(open) => {
+          if (!open && !deleteMutation.isPending) setConfirmingDelete(null)
+        }}
+      >
+        <DialogContent showClose={!deleteMutation.isPending}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
-              <span className="text-sm font-medium text-[var(--color-text-primary)]">确认删除？</span>
-            </div>
-            <div className="flex gap-1">
-              <Button variant="default" size="sm" onClick={() => setConfirmingDelete(null)}>取消</Button>
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={deleteMutation.isPending}
-                onClick={() => deleteMutation.mutate(confirmingDelete.path)}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                删除
-              </Button>
-            </div>
-          </div>
-          <div className="p-3">
-            <p className="text-xs text-[var(--color-text-secondary)]">
-              {confirmingDelete.is_dir ? '文件夹' : '文件'}: {confirmingDelete.name}
-            </p>
-            <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">此操作不可恢复</p>
-          </div>
-        </div>
-      )}
+              确认删除？
+            </DialogTitle>
+            <DialogDescription>
+              {confirmingDelete && `${confirmingDelete.is_dir ? '文件夹' : '文件'}: ${confirmingDelete.name}`}
+            </DialogDescription>
+          </DialogHeader>
+          <p className="text-xs text-[var(--color-text-tertiary)]">此操作不可恢复</p>
+          <DialogFooter>
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => setConfirmingDelete(null)}
+              disabled={deleteMutation.isPending}
+            >
+              {t.common.cancel}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deleteMutation.isPending}
+              onClick={() => {
+                if (confirmingDelete) deleteMutation.mutate(confirmingDelete.path)
+              }}
+            >
+              {deleteMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 隐藏的文件上传 input（由右键菜单或工具栏按钮触发） */}
       <input

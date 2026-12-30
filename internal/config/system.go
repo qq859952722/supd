@@ -252,17 +252,16 @@ func ValidateSystem(sc *SystemConfig, expectedName string) error {
 	if !serviceNameRegex.MatchString(sc.Name) {
 		return fmt.Errorf("name: invalid value %q, must match ^[a-z][a-z0-9-]*$", sc.Name)
 	}
+	if len(sc.Name) > 64 {
+		return fmt.Errorf("name: length %d exceeds max 64 characters", len(sc.Name))
+	}
 	if expectedName != "" && sc.Name != expectedName {
 		return fmt.Errorf("name: %q does not match directory name %q", sc.Name, expectedName)
 	}
 
 	for k, v := range sc.Env {
-		if k == "" {
-			return fmt.Errorf("env: key must not be empty")
-		}
-		// K-05-1: 拒绝环境变量键/值包含 NUL 字节，避免 execve 参数截断
-		if strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
-			return fmt.Errorf("env: key or value for %q must not contain NUL byte", k)
+		if err := validateEnvKeyValue(k, v); err != nil {
+			return err
 		}
 	}
 

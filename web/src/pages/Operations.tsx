@@ -4,6 +4,7 @@
 
 import { useState, useCallback, useEffect, Fragment } from 'react'
 import { getTaskStatusMeta } from '@/lib/task-status'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router'
 import {
@@ -81,7 +82,7 @@ export default function OperationsPage() {
 
   // 操作卡片
   const { data: operationsData, isLoading, isError } = useQuery({
-    queryKey: ['operations'],
+    queryKey: QUERY_KEYS.OPERATIONS,
     queryFn: () => getOperations(),
   })
   const cards: OperationCard[] = Array.isArray(operationsData) ? operationsData : []
@@ -155,9 +156,9 @@ export default function OperationsPage() {
       toast.error(t.operations.paramInvalid)
       return
     }
-    // danger 二次确认（复用现有内联确认模式）
+    // danger 二次确认（统一走标准 <Dialog>）
     if (card.button_style === 'danger') {
-      setConfirming(card.id)
+      setConfirmingOp(card)
       return
     }
     doRun(card.id, params)
@@ -167,16 +168,20 @@ export default function OperationsPage() {
     runMutation.mutate({ id, params })
   }
 
-  const [confirming, setConfirming] = useState<string | null>(null)
+  const [confirmingOp, setConfirmingOp] = useState<OperationCard | null>(null)
 
   // 执行历史删除（单条/清空，二次确认）
   const [confirmDeleteExec, setConfirmDeleteExec] = useState<ExecutionDetail | null>(null)
   const [confirmClearExecs, setConfirmClearExecs] = useState(false)
+  const [deletingExec, setDeletingExec] = useState(false)
+  const [clearingExecs, setClearingExecs] = useState(false)
   const refreshAfterExecChange = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ['operations'] })
     queryClient.invalidateQueries({ queryKey: ['operation-executions'] })
   }, [queryClient])
   const handleDeleteExec = async (ex: ExecutionDetail) => {
+    if (deletingExec) return
+    setDeletingExec(true)
     try {
       await deleteOperationExecution(ex.id)
       if (selectedId === ex.id) {
@@ -187,10 +192,14 @@ export default function OperationsPage() {
       refreshAfterExecChange()
     } catch (err) {
       toast.error(getErrorMessage(err, t.operations.executionDeleteFailed))
+    } finally {
+      setDeletingExec(false)
+      setConfirmDeleteExec(null)
     }
-    setConfirmDeleteExec(null)
   }
   const handleClearExecs = async () => {
+    if (clearingExecs) return
+    setClearingExecs(true)
     try {
       await deleteAllOperationExecutions()
       setSelectedId(null)
@@ -199,8 +208,10 @@ export default function OperationsPage() {
       refreshAfterExecChange()
     } catch (err) {
       toast.error(getErrorMessage(err, t.operations.executionsClearFailed))
+    } finally {
+      setClearingExecs(false)
+      setConfirmClearExecs(false)
     }
-    setConfirmClearExecs(false)
   }
 
   const runningId = runMutation.isPending ? (runMutation.variables?.id ?? null) : null
@@ -456,53 +467,21 @@ export default function OperationsPage() {
                         {paramsOpen[card.id] ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                       </button>
 
-                      {confirming === card.id ? (
-                        <div className="flex items-center gap-1">
-                          <Button
-                            variant="danger"
-                            size="sm"
-                            data-action="run-operation"
-                            className="h-7 px-2.5 text-xs font-semibold"
-                            onClick={() => {
-                              setConfirming(null)
-                              const p = buildParams(card.id)
-                              if (p !== null) doRun(card.id, p)
-                            }}
-                            disabled={runMutation.isPending && runningId === card.id}
-                          >
-                            {runMutation.isPending && runningId === card.id ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              '确认运行'
-                            )}
-                          </Button>
-                          <Button
-                            variant="default"
-                            size="sm"
-                            className="h-7 px-2 text-xs"
-                            onClick={() => setConfirming(null)}
-                            disabled={runMutation.isPending && runningId === card.id}
-                          >
-                            取消
-                          </Button>
-                        </div>
-                      ) : (
-                        <Button
-                          variant={card.button_style}
-                          size="sm"
-                          data-action="run-operation"
-                          className="h-7 px-3 text-xs"
-                          onClick={() => handleRun(card)}
-                          disabled={runMutation.isPending && runningId === card.id}
-                        >
-                          {runMutation.isPending && runningId === card.id ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <PlaySquare className="h-3.5 w-3.5 mr-1" />
-                          )}
-                          {t.operations.run}
-                        </Button>
-                      )}
+                      <Button
+                        variant={card.button_style}
+                        size="sm"
+                        data-action="run-operation"
+                        className="h-7 px-3 text-xs"
+                        onClick={() => handleRun(card)}
+                        disabled={runMutation.isPending && runningId === card.id}
+                      >
+                        {runMutation.isPending && runningId === card.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <PlaySquare className="h-3.5 w-3.5 mr-1" />
+                        )}
+                        {t.operations.run}
+                      </Button>
                     </div>
                   </CardContent>
                 </Card>
@@ -603,49 +582,66 @@ export default function OperationsPage() {
       </section>
 
       {/* 删除单条执行记录确认 */}
-      {confirmDeleteExec && (
-        <div className="fixed left-1/2 top-16 z-50 w-96 -translate-x-1/2 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-primary)] shadow-xl">
-          <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-3 py-2">
-            <div className="flex items-center gap-2">
+      <Dialog
+        open={!!confirmDeleteExec}
+        onOpenChange={(open) => {
+          if (!open && !deletingExec) setConfirmDeleteExec(null)
+        }}
+      >
+        <DialogContent showClose={!deletingExec}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
-              <span className="text-sm font-medium text-[var(--color-text-primary)]">{t.operations.confirmDeleteExecution}</span>
-            </div>
-          </div>
-          <div className="p-3">
-            <p className="text-xs text-[var(--color-text-secondary)]">{confirmDeleteExec.operation_label} · {fmtTime(confirmDeleteExec.created_at)}</p>
-            <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">{t.operations.confirmDeleteExecDesc}</p>
-          </div>
-          <div className="flex justify-end gap-2 border-t border-[var(--color-border-primary)] px-3 py-2">
-            <Button variant="default" size="sm" onClick={() => setConfirmDeleteExec(null)}>{t.common.cancel}</Button>
-            <Button variant="danger" size="sm" onClick={() => handleDeleteExec(confirmDeleteExec)}>
-              <Trash2 className="h-3 w-3" />
+              {t.operations.confirmDeleteExecution}
+            </DialogTitle>
+            <DialogDescription>
+              {confirmDeleteExec && `${confirmDeleteExec.operation_label} · ${fmtTime(confirmDeleteExec.created_at)}`}
+            </DialogDescription>
+          </DialogHeader>
+          <p className="text-xs text-[var(--color-text-tertiary)]">{t.operations.confirmDeleteExecDesc}</p>
+          <DialogFooter>
+            <Button variant="default" size="sm" onClick={() => setConfirmDeleteExec(null)} disabled={deletingExec}>
+              {t.common.cancel}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deletingExec}
+              onClick={() => { if (confirmDeleteExec) void handleDeleteExec(confirmDeleteExec) }}
+            >
+              {deletingExec ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
               {t.operations.deleteExecution}
             </Button>
-          </div>
-        </div>
-      )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 清空执行历史确认 */}
-      {confirmClearExecs && (
-        <div className="fixed left-1/2 top-16 z-50 w-96 -translate-x-1/2 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-primary)] shadow-xl">
-          <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-3 py-2">
-            <div className="flex items-center gap-2">
+      <Dialog
+        open={confirmClearExecs}
+        onOpenChange={(open) => {
+          if (!open && !clearingExecs) setConfirmClearExecs(false)
+        }}
+      >
+        <DialogContent showClose={!clearingExecs}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
-              <span className="text-sm font-medium text-[var(--color-text-primary)]">{t.operations.confirmClearExecutions}</span>
-            </div>
-          </div>
-          <div className="p-3">
-            <p className="text-xs text-[var(--color-text-tertiary)]">{t.operations.confirmClearExecDesc}</p>
-          </div>
-          <div className="flex justify-end gap-2 border-t border-[var(--color-border-primary)] px-3 py-2">
-            <Button variant="default" size="sm" onClick={() => setConfirmClearExecs(false)}>{t.common.cancel}</Button>
-            <Button variant="danger" size="sm" onClick={handleClearExecs}>
-              <Trash2 className="h-3 w-3" />
+              {t.operations.confirmClearExecutions}
+            </DialogTitle>
+            <DialogDescription>{t.operations.confirmClearExecDesc}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="default" size="sm" onClick={() => setConfirmClearExecs(false)} disabled={clearingExecs}>
+              {t.common.cancel}
+            </Button>
+            <Button variant="danger" size="sm" disabled={clearingExecs} onClick={() => void handleClearExecs()}>
+              {clearingExecs ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
               {t.operations.clearExecutions}
             </Button>
-          </div>
-        </div>
-      )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 执行详情抽屉（右侧，不遮挡主列表） */}
       <Drawer
@@ -672,42 +668,55 @@ export default function OperationsPage() {
         )}
       </Drawer>
 
-      {/* danger 二次确认（内联浮动 Dialog，复用项目现有模式） */}
-      {confirming && (() => {
-        const card = cards.find((c) => c.id === confirming)
-        return (
-          <div className="fixed left-1/2 top-16 z-50 w-96 -translate-x-1/2 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-primary)] shadow-xl">
-            <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-3 py-2">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
-                <span className="text-sm font-medium text-[var(--color-text-primary)]">{t.operations.confirmRun}</span>
-              </div>
-            </div>
-            <div className="p-3">
-              <p className="text-xs text-[var(--color-text-secondary)]">
-                {card?.label} · {t.operations.confirmRunDesc}
-              </p>
-            </div>
-            <div className="flex justify-end gap-2 border-t border-[var(--color-border-primary)] px-3 py-2">
-              <Button variant="default" size="sm" onClick={() => setConfirming(null)}>{t.common.cancel}</Button>
-              <Button variant="danger" size="sm" onClick={() => {
-                if (!card) return
-                setConfirming(null)
+      {/* danger 二次确认（单一标准 <Dialog>） */}
+      <Dialog
+        open={!!confirmingOp}
+        onOpenChange={(open) => {
+          if (!open && !runMutation.isPending) setConfirmingOp(null)
+        }}
+      >
+        <DialogContent showClose={!runMutation.isPending}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
+              {t.operations.confirmRun}
+            </DialogTitle>
+            <DialogDescription>
+              {confirmingOp?.label} · {t.operations.confirmRunDesc}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => setConfirmingOp(null)}
+              disabled={runMutation.isPending}
+            >
+              {t.common.cancel}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={runMutation.isPending}
+              onClick={() => {
+                if (!confirmingOp) return
+                const target = confirmingOp
+                setConfirmingOp(null)
                 // 确认时重新组装参数（用户可能在确认前修改）：与普通路径共用 buildParams，
-                // 避免 KV 模式参数被丢弃、JSON 模式绕过对象校验。
-                const params = buildParams(card.id)
+                // 避免 KV 模式参数被丢弃、JSON 模式绕过对象校验；非法时先关弹窗以便修正参数。
+                const params = buildParams(target.id)
                 if (params === null) {
                   toast.error(t.operations.paramInvalid)
                   return
                 }
-                doRun(card.id, params)
-              }}>
-                {t.operations.run}
-              </Button>
-            </div>
-          </div>
-        )
-      })()}
+                doRun(target.id, params)
+              }}
+            >
+              {t.operations.run}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 响应者列表弹窗（REQ-4：弹出绑定的响应者列表，点击能够跳到对应服务扩展页面） */}
       <Dialog

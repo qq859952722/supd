@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"slices"
 	"sort"
 	"sync"
 
@@ -212,12 +213,12 @@ func (r *OperationRegistry) Rebuild(discovery *watch.DiscoveryResult) {
 	r.warnings = warnings
 }
 
-// cloneOperationInfo 深拷贝 OperationInfo 避免调用方并发读取内部切片（A-09-001 修复）。
+// cloneOperationInfo 深拷贝 OperationInfo 避免调用方并发读取/修改内部切片（A-09-001 / A-EX-01）。
 func cloneOperationInfo(info *OperationInfo) OperationInfo {
 	cp := *info
-	if info.Responders != nil {
-		cp.Responders = append([]ResponderRef(nil), info.Responders...)
-	}
+	cp.Registrants = slices.Clone(info.Registrants)
+	cp.GlobalRefs = slices.Clone(info.GlobalRefs)
+	cp.Responders = slices.Clone(info.Responders)
 	return cp
 }
 

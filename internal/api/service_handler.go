@@ -1,11 +1,8 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
-	stderrors "errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -478,12 +475,9 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 // handleCreateService POST /api/services
 // REQ-I-006: 创建服务，body为JSON等价格式，后端生成service.yaml文件
 func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
-	// D-EX-01 修复：限制创建服务请求体大小，与 handleUpdateService 对齐
-	r.Body = http.MaxBytesReader(w, r.Body, MaxConfigSize)
 	var req CreateServiceRequest
-	// N-01-001 修复：空 body 时返回友好错误消息（避免向用户暴露 "EOF"）
-	if err := decodeJSONBody(r, &req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	// N-01-001 / D-06-01：统一限流 1MB 并映射 413，空 body 返回友好错误消息
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 
@@ -605,9 +599,6 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 // handleUpdateService PUT /api/services/{name}
 // REQ-I-006: 更新服务配置
 func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
-	// N-01-001: 限制请求体大小，防止超大请求 DoS
-	r.Body = http.MaxBytesReader(w, r.Body, MaxConfigSize)
-
 	name := chi.URLParam(r, "name")
 	if name == "" {
 		respondError(w, errors.ErrInvalidRequest, "service name is required")
@@ -627,27 +618,9 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, MaxConfigSize+1))
-	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if stderrors.As(err, &maxBytesErr) {
-			respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", MaxConfigSize))
-			return
-		}
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
-		return
-	}
-	if len(rawBody) > MaxConfigSize {
-		respondError(w, errors.ErrFileTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", MaxConfigSize))
-		return
-	}
-	if len(bytes.TrimSpace(rawBody)) == 0 {
-		respondError(w, errors.ErrInvalidRequest, "请求体不能为空")
-		return
-	}
 	var req CreateServiceRequest
-	if err := json.Unmarshal(rawBody, &req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	rawBody, ok := decodeJSONBodyWithRawLimit(w, r, &req, MaxConfigSize)
+	if !ok {
 		return
 	}
 	rawFields := map[string]json.RawMessage{}

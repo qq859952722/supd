@@ -3,7 +3,6 @@ package api
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -159,8 +158,6 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 // REQ-P-001: 写操作需ValidateWritePath
 // REQ-2.12.6: 上传大小限制100MB
 func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, s.maxUploadBytes()) // D-06-1: 统一读取配置上传上限
-
 	if s.fileProvider == nil || s.pathValidator == nil {
 		respondError(w, errors.ErrInternal, "file provider or path validator not configured")
 		return
@@ -182,8 +179,7 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Content string `json:"content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	if !decodeJSONBodyLimit(w, r, &req, s.maxUploadBytes(), false) {
 		return
 	}
 
@@ -253,8 +249,6 @@ func (s *Server) isReloadableConfigFilePath(path string) bool {
 // REQ-2.12.6: 上传大小限制100MB
 // 支持 is_dir=true 创建目录
 func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, s.maxUploadBytes()) // D-06-1: 统一读取配置上传上限
-
 	if s.fileProvider == nil || s.pathValidator == nil {
 		respondError(w, errors.ErrInternal, "file provider or path validator not configured")
 		return
@@ -277,8 +271,7 @@ func (s *Server) handleCreateFile(w http.ResponseWriter, r *http.Request) {
 		Content string `json:"content"`
 		IsDir   bool   `json:"is_dir"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	if !decodeJSONBodyLimit(w, r, &req, s.maxUploadBytes(), false) {
 		return
 	}
 
@@ -393,8 +386,7 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req MoveFileRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 	if req.Destination == "" {
@@ -510,8 +502,7 @@ func (s *Server) handleRollbackFile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Version int `json:"version"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 
@@ -553,9 +544,6 @@ func (s *Server) handleValidateFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// D-04-002 / D-06-1 修复：按配置上限限制请求体大小，防止超大 content 导致 OOM
-	r.Body = http.MaxBytesReader(w, r.Body, s.maxUploadBytes())
-
 	path := r.URL.Query().Get("path")
 
 	// D-04-003 修复：非空 path 需通过 PathValidator 校验，防止路径穿越
@@ -571,8 +559,7 @@ func (s *Server) handleValidateFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req ValidateFileRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	if !decodeJSONBodyLimit(w, r, &req, s.maxUploadBytes(), false) {
 		return
 	}
 

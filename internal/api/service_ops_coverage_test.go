@@ -18,16 +18,20 @@ import (
 // fakeServiceOperator 嵌入接口以满足契约，覆盖 service_ops 测试所需方法。
 type fakeServiceOperator struct {
 	ServiceOperator
-	startErr  error
-	stopErr   error
-	restartErr error
-	signalErr error
-	forceErr  error
-	clearErr  error
+	startErr     error
+	stopErr      error
+	restartErr   error
+	signalErr    error
+	forceErr     error
+	clearErr     error
+	stoppedNames []string
 }
 
-func (f *fakeServiceOperator) StartService(name string) error             { return f.startErr }
-func (f *fakeServiceOperator) StopService(name string) error              { return f.stopErr }
+func (f *fakeServiceOperator) StartService(name string) error { return f.startErr }
+func (f *fakeServiceOperator) StopService(name string) error {
+	f.stoppedNames = append(f.stoppedNames, name)
+	return f.stopErr
+}
 func (f *fakeServiceOperator) RestartService(name string) error           { return f.restartErr }
 func (f *fakeServiceOperator) SendSignal(name string, sig syscall.Signal) error { return f.signalErr }
 func (f *fakeServiceOperator) ForceStopService(name string) error         { return f.forceErr }
@@ -253,12 +257,74 @@ func TestStartStopAllServices(t *testing.T) {
 	if resp.Code != http.StatusAccepted {
 		t.Errorf("stop all: expected 202, got %d", resp.Code)
 	}
+	out = map[string]int{}
+	json.Unmarshal(resp.Body.Bytes(), &out)
+	if out["stopped"] != 0 || out["skipped"] != 3 || out["failed"] != 0 {
+		t.Errorf("stop all (all pending/down) = %v, want stopped=0 skipped=3 failed=0", out)
+	}
 
 	// nil operator → 500
 	server.serviceOperator = nil
 	resp = doAPICall(t, server, http.MethodPost, "/api/services/start", nil)
 	if resp.Code != http.StatusInternalServerError {
 		t.Errorf("start all nil op: expected 500, got %d", resp.Code)
+	}
+}
+
+// TestHandleStopAllServices_SkipsStoppedStates_F07EX01 覆盖全 7 态：
+// 仅对 up/ready/starting/stopping 调用 StopService；跳过 down/failed/pending 并计入 skipped。
+func TestHandleStopAllServices_SkipsStoppedStates_F07EX01(t *testing.T) {
+	states := map[string]ServiceStateInfo{
+		"s-up":       {Name: "s-up", State: core.StateUp, Enabled: true},
+		"s-ready":    {Name: "s-ready", State: core.StateReady, Enabled: true},
+		"s-starting": {Name: "s-starting", State: core.StateStarting, Enabled: true},
+		"s-stopping": {Name: "s-stopping", State: core.StateStopping, Enabled: true},
+		"s-down":     {Name: "s-down", State: core.StateDown, Enabled: true},
+		"s-failed":   {Name: "s-failed", State: core.StateFailed, Enabled: true},
+		"s-pending":  {Name: "s-pending", State: core.StatePending, Enabled: true},
+	}
+	op := &fakeServiceOperator{}
+	server := newServiceOpsServer(t, states, op)
+
+	resp := doAPICall(t, server, http.MethodPost, "/api/services/stop", nil)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("stop all: expected 202, got %d (body: %s)", resp.Code, resp.Body.String())
+	}
+	var out map[string]int
+	if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode stop all response: %v", err)
+	}
+	if out["stopped"] != 4 || out["skipped"] != 3 || out["failed"] != 0 {
+		t.Errorf("stop all counts = %v, want stopped=4 skipped=3 failed=0", out)
+	}
+	stoppedSet := make(map[string]bool, len(op.stoppedNames))
+	for _, n := range op.stoppedNames {
+		stoppedSet[n] = true
+	}
+	for _, want := range []string{"s-up", "s-ready", "s-starting", "s-stopping"} {
+		if !stoppedSet[want] {
+			t.Errorf("expected StopService called for %s, got %v", want, op.stoppedNames)
+		}
+	}
+	for _, skip := range []string{"s-down", "s-failed", "s-pending"} {
+		if stoppedSet[skip] {
+			t.Errorf("expected StopService NOT called for %s, got %v", skip, op.stoppedNames)
+		}
+	}
+
+	// 注入 stopErr → skipped 仍为 3，failed 为 4，stopped 为 0
+	failOp := &fakeServiceOperator{stopErr: fmt.Errorf("stop failed")}
+	server.serviceOperator = failOp
+	resp = doAPICall(t, server, http.MethodPost, "/api/services/stop", nil)
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("stop all err: expected 202, got %d", resp.Code)
+	}
+	out = map[string]int{}
+	if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode stop all err response: %v", err)
+	}
+	if out["stopped"] != 0 || out["skipped"] != 3 || out["failed"] != 4 {
+		t.Errorf("stop all err counts = %v, want stopped=0 skipped=3 failed=4", out)
 	}
 }
 

@@ -493,3 +493,58 @@ func TestSanitizeBaseDir_RelativeAndSymlink_H0601(t *testing.T) {
 		}
 	})
 }
+
+// TestValidateSystem_NameLengthAndEnvKeys_K0501 验证 K-05-01：
+// 1) ValidateSystem 强限 Name <= 64 字符，并拒绝空白键、含 '=' 或 NUL 的 env 键值；
+// 2) ValidateService / ValidateExtension 同步强限 System 引用 <= 64 字符。
+func TestValidateSystem_NameLengthAndEnvKeys_K0501(t *testing.T) {
+	name64 := "a" + strings.Repeat("b", 63)
+	name65 := "a" + strings.Repeat("b", 64)
+
+	if err := ValidateSystem(&SystemConfig{Name: name64}, name64); err != nil {
+		t.Fatalf("ValidateSystem(64 chars) unexpected error: %v", err)
+	}
+	if err := ValidateSystem(&SystemConfig{Name: name65}, name65); err == nil {
+		t.Fatal("ValidateSystem(65 chars) expected error, got nil")
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"blank_spaces", map[string]string{"   ": "1"}},
+		{"contains_equals", map[string]string{"A=B": "1"}},
+		{"empty_key", map[string]string{"": "1"}},
+		{"nul_in_key", map[string]string{"A\x00B": "1"}},
+		{"nul_in_val", map[string]string{"A": "v\x00"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateSystem(&SystemConfig{Name: "deb", Env: tc.env}, "deb"); err == nil {
+				t.Fatalf("ValidateSystem with invalid env %s expected error, got nil", tc.name)
+			}
+		})
+	}
+
+	// ValidateService.System 64 字符边界
+	svcOK := &ServiceConfig{Name: "app", Version: "1.0.0", Command: CommandArgs{"/bin/true"}, System: name64}
+	if err := ValidateService(svcOK); err != nil {
+		t.Fatalf("ValidateService(system 64 chars) unexpected error: %v", err)
+	}
+	svcTooLong := &ServiceConfig{Name: "app", Version: "1.0.0", Command: CommandArgs{"/bin/true"}, System: name65}
+	if err := ValidateService(svcTooLong); err == nil {
+		t.Fatal("ValidateService(system 65 chars) expected error, got nil")
+	}
+
+	// ValidateExtension.System 64 字符边界
+	fl := false
+	extOK := &ExtensionMeta{Name: "ext", Version: "1.0.0", Entry: "run.sh", System: name64, InheritServiceEnv: &fl}
+	SetExtensionDefaults(extOK)
+	if err := ValidateExtension(extOK); err != nil {
+		t.Fatalf("ValidateExtension(system 64 chars) unexpected error: %v", err)
+	}
+	extTooLong := &ExtensionMeta{Name: "ext", Version: "1.0.0", Entry: "run.sh", System: name65, InheritServiceEnv: &fl}
+	SetExtensionDefaults(extTooLong)
+	if err := ValidateExtension(extTooLong); err == nil {
+		t.Fatal("ValidateExtension(system 65 chars) expected error, got nil")
+	}
+}

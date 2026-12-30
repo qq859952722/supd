@@ -5,6 +5,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPut } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { toast } from '@/components/ui/Toast'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -52,7 +53,7 @@ export function EnvEditorDialog() {
   const [showSecrets, setShowSecrets] = useState(false)
 
   const { data, isError, isLoading } = useQuery({
-    queryKey: ['global-env'],
+    queryKey: QUERY_KEYS.GLOBAL_ENV,
     queryFn: () => apiGet<EnvFileResponse>('/api/settings/env', undefined, true),
   })
 
@@ -75,7 +76,7 @@ export function EnvEditorDialog() {
       return apiPut('/api/settings/env', entriesToEnvFileJson(env), true)
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['global-env'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.GLOBAL_ENV })
       toast.success('环境变量已保存')
       setOpen(false)
     },

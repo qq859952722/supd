@@ -134,7 +134,6 @@ export const t = {
     successCount: '成功次数',
     failCount: '失败次数',
     actions: '快捷操作',
-    run: '运行',
     dryRun: '试运行',
     disable: '禁用',
     enable: '启用',

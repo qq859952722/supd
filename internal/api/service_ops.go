@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"log/slog"
@@ -228,8 +227,7 @@ func (s *Server) handleSignalService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req SignalRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid request body: %v", err))
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 
@@ -359,8 +357,15 @@ func (s *Server) handleStopAllServices(w http.ResponseWriter, r *http.Request) {
 	}
 
 	states := s.stateProvider.ListServiceStates()
-	stopped, failed := 0, 0
-	for name := range states {
+	stopped, failed, skipped := 0, 0, 0
+	for name, info := range states {
+		// F-07-EX-01：与 handleStartAllServices 的 skipped 语义及单服务 stop 边界对称，
+		// 跳过已停止/未运行状态（down/failed/pending），避免无效加锁与虚增 stopped 计数
+		switch info.State {
+		case core.StateDown, core.StateFailed, core.StatePending:
+			skipped++
+			continue
+		}
 		if err := s.serviceOperator.StopService(name); err != nil {
 			failed++
 		} else {
@@ -371,6 +376,7 @@ func (s *Server) handleStopAllServices(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusAccepted, map[string]int{
 		"stopped": stopped,
 		"failed":  failed,
+		"skipped": skipped,
 	})
 }
 
@@ -470,14 +476,10 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// N-01-001: 限制请求体大小，防止超大请求 DoS
-	r.Body = http.MaxBytesReader(w, r.Body, MaxConfigSize)
-
 	var req struct {
 		Content string `json:"content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid request body: %v", err))
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 
@@ -555,15 +557,7 @@ func (s *Server) handleSaveServiceEnv(w http.ResponseWriter, r *http.Request) {
 	// 前端发送 config.EnvFile JSON 格式（{env:{KEY:{value,enabled?,hint?}}}）
 	// 与 handleSaveExtensionEnv / handleUpdateEnv 保持一致
 	var envFile config.EnvFile
-	// N-01-001: 限制请求体大小，防止超大请求 DoS
-	r.Body = http.MaxBytesReader(w, r.Body, MaxConfigSize)
-	if err := json.NewDecoder(r.Body).Decode(&envFile); err != nil {
-		var maxErr *http.MaxBytesError
-		if stderrors.As(err, &maxErr) {
-			respondError(w, errors.ErrFileTooLarge, "request body too large")
-			return
-		}
-		respondError(w, errors.ErrInvalidRequest, fmt.Sprintf("invalid request body: %v", err))
+	if !decodeJSONBodyLimit(w, r, &envFile, MaxConfigSize, false) {
 		return
 	}
 	if envFile.Env == nil {

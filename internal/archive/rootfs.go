@@ -283,17 +283,25 @@ func DetectRootFSOS(rootfsDir string) (osID, osPrettyName string) {
 		if !ok {
 			continue
 		}
-		f, err = os.Open(resolved)
-		if err == nil {
-			break
+		opened, oerr := os.Open(resolved)
+		if oerr != nil {
+			continue
 		}
+		// H-03-01 纵深防护：打开后复验常规文件，避免 Lstat→Open 窗口内被替换为目录或 FIFO 阻塞扫描
+		if info, serr := opened.Stat(); serr != nil || !info.Mode().IsRegular() {
+			_ = opened.Close()
+			continue
+		}
+		f = opened
+		break
 	}
 	if f == nil {
 		return "", ""
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	// H-03-01: 限制读取字节上限（64KB），防止恶意超大 os-release 消耗 CPU/内存
+	scanner := bufio.NewScanner(io.LimitReader(f, 64*1024))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -314,31 +322,94 @@ func DetectRootFSOS(rootfsDir string) (osID, osPrettyName string) {
 	return osID, osPrettyName
 }
 
-// resolvePathInRootFS 在指定 rootfs 目录内安全解析符号链接，防止跳出 rootfs 访问宿主机文件。
-func resolvePathInRootFS(absRoot, relPath string, maxDepth int) (string, bool) {
-	curRel := strings.TrimPrefix(filepath.Clean(relPath), string(filepath.Separator))
-	for depth := 0; depth <= maxDepth; depth++ {
-		full := filepath.Join(absRoot, curRel)
-		r, err := filepath.Rel(absRoot, full)
-		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-			return "", false
+func splitPathComponents(p string) []string {
+	raw := strings.Split(filepath.ToSlash(p), "/")
+	parts := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." {
+			continue
 		}
-		fi, err := os.Lstat(full)
-		if err != nil {
-			return "", false
-		}
-		if fi.Mode()&os.ModeSymlink == 0 {
-			return full, true
-		}
-		linkTarget, err := os.Readlink(full)
-		if err != nil {
-			return "", false
-		}
-		if filepath.IsAbs(linkTarget) {
-			curRel = strings.TrimPrefix(filepath.Clean(linkTarget), string(filepath.Separator))
-		} else {
-			curRel = filepath.Clean(filepath.Join(filepath.Dir(curRel), linkTarget))
-		}
+		parts = append(parts, seg)
 	}
-	return "", false
+	return parts
+}
+
+// resolvePathInRootFS 在指定 rootfs 目录内逐分量 Lstat 沙箱解析路径与符号链接（H-03-01），
+// 阻断中间目录软链穿透宿主机、相对路径越界、循环软链及非常规目标文件（目录/FIFO/设备）。
+func resolvePathInRootFS(absRoot, relPath string, maxDepth int) (string, bool) {
+	remaining := splitPathComponents(relPath)
+	if len(remaining) == 0 {
+		return "", false
+	}
+	resolvedParts := make([]string, 0, len(remaining))
+	linksFollowed := 0
+
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+
+		if seg == ".." {
+			if len(resolvedParts) == 0 {
+				return "", false
+			}
+			resolvedParts = resolvedParts[:len(resolvedParts)-1]
+			continue
+		}
+
+		// 独立构造路径切片，避免 append 复用 resolvedParts 底层数组造成切片别名污染
+		parts := make([]string, 0, len(resolvedParts)+2)
+		parts = append(parts, absRoot)
+		parts = append(parts, resolvedParts...)
+		parts = append(parts, seg)
+		candidate := filepath.Join(parts...)
+
+		fi, err := os.Lstat(candidate)
+		if err != nil {
+			return "", false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			linksFollowed++
+			if linksFollowed > maxDepth {
+				return "", false
+			}
+			linkTarget, err := os.Readlink(candidate)
+			if err != nil || linkTarget == "" {
+				return "", false
+			}
+			if filepath.IsAbs(linkTarget) {
+				// 虚拟根内绝对软链锚定在 absRoot 下，绝不逃逸至宿主机 /
+				resolvedParts = resolvedParts[:0]
+			}
+			targetParts := splitPathComponents(linkTarget)
+			next := make([]string, 0, len(targetParts)+len(remaining))
+			next = append(next, targetParts...)
+			next = append(next, remaining...)
+			remaining = next
+			continue
+		}
+
+		if len(remaining) > 0 {
+			if !fi.IsDir() {
+				return "", false
+			}
+		} else {
+			if !fi.Mode().IsRegular() {
+				return "", false
+			}
+		}
+		resolvedParts = append(resolvedParts, seg)
+	}
+
+	if len(resolvedParts) == 0 {
+		return "", false
+	}
+	fullParts := make([]string, 0, len(resolvedParts)+1)
+	fullParts = append(fullParts, absRoot)
+	fullParts = append(fullParts, resolvedParts...)
+	full := filepath.Join(fullParts...)
+	r, err := filepath.Rel(absRoot, full)
+	if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return full, true
 }

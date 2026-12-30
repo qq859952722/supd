@@ -30,8 +30,8 @@
 | `supd run --workdir <path>` | 指定工作目录 |
 | `supd validate [path] [-o json]` | 校验 `config.yaml` 以及工作区下的服务、扩展（支持 `meta.yaml`/`meta.yml` 与软链扩展目录，校验 `name` 与目录名一致）、虚拟系统（`systems/`，拒绝危险 `rootfs` 软链逃逸）与挂载冲突/单文件 `rw` 警告 |
 | `supd sys list/import/clone/rm/shell` | 管理虚拟系统 RootFS：列举、导入 tar 归档（支持 `--description`）、克隆、删除（`-f`）或进入交互维护 Shell |
-| `supd orphans [list\|kill <pid>\|clean]` | 容器进程治理：查看环境与脱管进程树（`--refresh`）、终止指定进程树（`-f`）、批量清理（默认 `scope=residual` 仅清理已停服务残留，`--all` 即 `scope=all` 清理全部未豁免进程树，`-f` 强制 SIGKILL） |
-| `supd token generate/show/verify` | Token 管理；`token show` 默认掩码，`--reveal` 显示明文 |
+| `supd orphans [list\|kill <pid>\|clean]` | 容器进程治理：查看环境与脱管进程树（`--refresh`）、终止指定进程树（`-f`，目标 PID 不在当前孤儿列表或单目标查杀失败时返回非 0 退出码）、批量清理（默认 `scope=residual` 仅清理已停服务残留，`--all` 即 `scope=all` 清理全部未豁免进程树，`-f` 强制 SIGKILL，无孤儿时幂等返回 0） |
+| `supd token generate/show/verify` | Token 管理；`token show` 默认掩码，`--reveal` 显示明文；`token verify` 本地拒空 token 并先检连通性 |
 | `supd runtimes list` | 列出已注册运行时（含 source/available） |
 | `supd runtimes install <name> <path>` | 注册运行时别名（写入 `config.yaml` 的 `runtimes` 映射；支持绝对路径或相对 `<baseDir>` 的路径，不下载二进制） |
 | `supd runtimes remove <name>` | 移除运行时别名（从 `config.yaml` 删除映射，不删除二进制文件） |
@@ -269,7 +269,7 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 | POST | `/api/services/import` | 导入服务包（上传 tar.gz） |
 | POST | `/api/services/import/confirm` | 确认导入（处理冲突） |
 | POST | `/api/services/start` | 批量启动所有服务 |
-| POST | `/api/services/stop` | 批量停止所有服务 |
+| POST | `/api/services/stop` | 批量停止所有运行中服务（跳过 `down`/`failed`/`pending`，返回 `{stopped, failed, skipped}`） |
 | GET | `/api/services/{name}` | 获取服务详情 |
 | PUT | `/api/services/{name}` | 更新服务 |
 | DELETE | `/api/services/{name}` | 删除服务 |
@@ -304,7 +304,7 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 > - `POST /api/services/{name}/start` 在服务处于 `stopping` 或生命周期锁忙时立即返回 `503 SERVICE_BUSY`。
 > - `GET /api/services/{name}/export` 与 `GET /api/extensions/{name}/export` 的 `Content-Disposition` 文件名附带 `-v<version>`（缺失版本时回退 `<name>.tar.gz`）。
 > - `POST /api/systems/import` 拒绝重复 `file` multipart 字段（返回 `400` 并清理临时文件）。
-> - `supd export` 未指定 `-o/--output` 时在错误提示中给出示例命令；`supd status` 表格模式同步输出版本与服务地址。
+> - `supd export` 未指定 `-o/--output` 时在错误提示中给出示例命令；导出服务级扩展支持 `--extension -s/--service <svc>`（非 `--extension` 传 `-s` 报错拦截）；`supd import --extension -s/--service <svc>` 预览与确认双阶段均透传目标服务作用域；`supd stop --all` 直连 `POST /api/services/stop` 批量停止并跳过 `down`/`failed`/`pending`；`supd status` 表格模式同步输出版本与服务地址。
 
 ### 4.4 服务级扩展 API（`/api/services/{name}/extensions`）
 
@@ -324,7 +324,7 @@ smartdns `domain-set -type list` 文件**每行一个裸域名即可，裸域名
 |---|---|---|
 | GET | `/api/extensions` | 列出全局扩展 |
 | POST | `/api/extensions` | 创建全局扩展 |
-| POST | `/api/extensions/import` | 导入扩展包（上传 tar.gz） |
+| POST | `/api/extensions/import` | 导入扩展包预览（上传 tar.gz，可选 `service` 表单字段按目标服务作用域查重，未传仅查全局扩展） |
 | POST | `/api/extensions/import/confirm` | 确认导入 |
 | GET | `/api/extensions/{name}` | 获取扩展详情 |
 | PUT | `/api/extensions/{name}` | 更新扩展 |

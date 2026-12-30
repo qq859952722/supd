@@ -26,7 +26,7 @@ type RuntimeEntry struct {
 	Path              string        // 可执行文件路径（绝对路径或 PATH 查找示例名）
 	Source            RuntimeSource // 来源
 	Available         bool          // 是否可用（路径存在 + 可执行）
-	UnavailableReason string        // not_found / not_executable / ""
+	UnavailableReason string        // not_found / not_executable / alias_cycle / ""
 	AbsPath           string        // 解析后的绝对路径（PATH 查找后为完整路径）
 }
 

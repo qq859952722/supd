@@ -13,11 +13,17 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"        # 正式版：v0.0.1
       - "v[0-9]+.[0-9]+.[0-9]+-*"       # 预发布：v0.0.1-beta, v1.0.0-rc.1
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
   # txiki.js 版本，升级时同步修改此处
   TJS_VERSION: "v26.6.0"
+  # Alpine 编译与运行时基础镜像版本（与 Dockerfile FROM alpine:3.21 保持一致）
+  ALPINE_VERSION: "3.21"
+  ALPINE_CACHE_TAG: "alpine321"
   # tjs 编译流程、补丁或基础镜像变化时递增
   TJS_CACHE_SCHEMA: "v3"
   TJS_CACHE_RELEASE: "tjs-cache"
@@ -165,7 +171,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: /tmp/tjs-binary
-          key: tjs-alpine-${{ env.TJS_CACHE_SCHEMA }}-alpine320-${{ matrix.arch }}-${{ env.TJS_VERSION }}
+          key: tjs-alpine-${{ env.TJS_CACHE_SCHEMA }}-${{ env.ALPINE_CACHE_TAG }}-${{ matrix.arch }}-${{ env.TJS_VERSION }}
 
       - name: 从固定 Release 获取 tjs
         id: release-cache
@@ -195,7 +201,7 @@ jobs:
           docker run --rm \
             -e TJS_VERSION \
             -v /tmp/tjs-binary:/output \
-            alpine:3.21 sh -c '
+            alpine:${{ env.ALPINE_VERSION }} sh -c '
               set -e
               echo "=== 安装编译依赖（Alpine）==="
               apk add --no-cache \
@@ -724,15 +730,14 @@ jobs:
             echo "# 或拉取 Debian 版"
             echo "docker pull ${IMAGE}:${CURRENT_TAG}-debian"
             echo ""
-            echo "# 启动（镜像默认以非 root 系统用户 supd 运行；bind mount 宿主机目录通常为 root:root，故示例附加 --user 0:0；使用 named volume 时可省略）"
+            echo "# 启动（镜像默认以 root 运行，兼容宿主机 bind mount、dropbear-ssh 与服务 run_as 降权；如需非 root 最小权限运行可附加 --user supd）"
             echo "docker run -d --name supd \\"
-            echo "  --user 0:0 \\"
             echo "  -p 7979:7979 \\"
             echo "  -v /your/supd/config:/etc/supd \\"
             echo "  ${IMAGE}:${CURRENT_TAG}"
             echo ""
-            echo "# 如需启用虚拟系统隔离（Mount Namespace）或服务 run_as/user 降权，需 root + CAP_SYS_ADMIN："
-            echo "# docker run -d --name supd --user 0:0 --cap-add SYS_ADMIN --cap-add SYS_PTRACE -p 7979:7979 -v /your/supd/config:/etc/supd ${IMAGE}:${CURRENT_TAG}"
+            echo "# 如需启用虚拟系统隔离（Mount Namespace）或高精度进程/端口诊断，追加 CAP_SYS_ADMIN 与 CAP_SYS_PTRACE："
+            echo "# docker run -d --name supd --cap-add SYS_ADMIN --cap-add SYS_PTRACE -p 7979:7979 -v /your/supd/config:/etc/supd ${IMAGE}:${CURRENT_TAG}"
             echo '```'
             echo ""
             echo "## 二进制下载"

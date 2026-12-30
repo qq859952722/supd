@@ -3,11 +3,15 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { t } from '@/lib/i18n'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Badge } from '@/components/ui/Badge'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
 import { Button } from '@/components/ui/Button'
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from '@/components/ui/Dialog'
 import { toast } from '@/components/ui/Toast'
 import { RefreshCw, Cpu, MemoryStick, Clock, User, ShieldAlert, Trash2 } from 'lucide-react'
 import type { OrphanProcessTree } from '@/types/guard'
@@ -98,10 +102,11 @@ function formatUserGroup(proc: ProcessInfo): string {
 
 export function ProcessTree({ serviceName }: { serviceName: string }) {
   const [isAutoRefresh, setIsAutoRefresh] = useState(true)
+  const [pendingKillOrphan, setPendingKillOrphan] = useState<OrphanProcessTree | null>(null)
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
-  const { data, refetch, isLoading } = useQuery({
+  const { data, refetch, isLoading, isFetching, isError } = useQuery({
     queryKey: ['service-processes', serviceName],
     queryFn: () => apiGet<ProcessesResponse>(`/api/services/${encodeURIComponent(serviceName)}/processes`, undefined, true),
     refetchInterval: isAutoRefresh ? 10_000 : false,
@@ -114,7 +119,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
     onSuccess: () => {
       toast.success('已发送终止信号清理关联脱管进程')
       queryClient.invalidateQueries({ queryKey: ['service-processes', serviceName] })
-      queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.ORPHANS_OVERVIEW })
     },
     onError: () => toast.error('终止脱管进程失败'),
   })
@@ -147,7 +152,12 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
         </div>
       </CardHeader>
       <CardContent>
-        {processes.length === 0 ? (
+        {isError ? (
+          <div className="flex items-center justify-between rounded border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-3 py-2 text-sm text-[var(--color-text-error)]">
+            <span>加载进程树失败</span>
+            <Button size="sm" variant="default" disabled={isFetching} onClick={() => refetch()}>重试</Button>
+          </div>
+        ) : processes.length === 0 ? (
           <p className="text-center text-[var(--color-text-tertiary)] py-8">{t.common.noData}</p>
         ) : (
           <Table>
@@ -209,7 +219,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
     </Card>
 
     {escapedOrphans.length > 0 && (
-      <Card className="border-amber-500/40">
+      <Card className="border-[var(--color-border-warning)]/40">
         <CardHeader>
           <div className="flex items-center justify-between">
             <CardTitle className="flex items-center gap-2 text-sm text-[var(--color-text-warning)]">
@@ -235,11 +245,7 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
                   <Button
                     variant="danger"
                     size="sm"
-                    onClick={() => {
-                      if (window.confirm(`确认终止关联脱管进程 PID ${o.pid} (${o.command})？`)) {
-                        killOrphanMutation.mutate(o)
-                      }
-                    }}
+                    onClick={() => setPendingKillOrphan(o)}
                     disabled={killOrphanMutation.isPending}
                   >
                     <Trash2 className="h-3 w-3" />
@@ -252,6 +258,51 @@ export function ProcessTree({ serviceName }: { serviceName: string }) {
         </CardContent>
       </Card>
     )}
+
+    <Dialog
+      open={!!pendingKillOrphan}
+      onOpenChange={(open) => {
+        if (!open && !killOrphanMutation.isPending) setPendingKillOrphan(null)
+      }}
+    >
+      <DialogContent showClose={!killOrphanMutation.isPending}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
+            确认终止脱管进程
+          </DialogTitle>
+          <DialogDescription>
+            {pendingKillOrphan
+              ? `确认终止关联脱管进程 PID ${pendingKillOrphan.pid} (${pendingKillOrphan.command})？`
+              : ''}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            variant="default"
+            size="sm"
+            onClick={() => setPendingKillOrphan(null)}
+            disabled={killOrphanMutation.isPending}
+          >
+            {t.common.cancel}
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={killOrphanMutation.isPending}
+            onClick={() => {
+              if (!pendingKillOrphan) return
+              const target = pendingKillOrphan
+              setPendingKillOrphan(null)
+              killOrphanMutation.mutate(target)
+            }}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            确认终止
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
     </div>
   )
 }

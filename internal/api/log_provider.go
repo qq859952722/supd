@@ -84,18 +84,24 @@ func (p *FileLogProvider) GetServiceLogsLimited(serviceName string, sincePos int
 }
 
 func (p *FileLogProvider) SearchServiceLogs(serviceName string, pattern string, maxLines int) ([]string, error) {
+	return p.SearchServiceLogsFiltered(serviceName, pattern, maxLines, nil)
+}
+
+// SearchServiceLogsFiltered 在流式扫描阶段前置执行 filter 后再按 maxLines 截断（G-01-01）。
+func (p *FileLogProvider) SearchServiceLogsFiltered(serviceName string, pattern string, maxLines int, filter func(line string) bool) ([]string, error) {
 	logDir := filepath.Join(p.LogDir, "services")
 	result, err := logging.SearchLogs(logging.SearchParams{
 		Pattern:     pattern,
 		ServiceName: serviceName,
 		LogDir:      logDir,
 		MaxLines:    maxLines,
+		LineFilter:  filter,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	var lines []string
+	lines := make([]string, 0, len(result.Lines))
 	for _, sl := range result.Lines {
 		lines = append(lines, sl.Content)
 	}

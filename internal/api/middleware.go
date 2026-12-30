@@ -42,8 +42,8 @@ func AuthMiddleware(authMode string, authToken string, localNetworks []string) f
 func DynamicAuthMiddleware(getConfig func() (authMode, authToken string, localNetworks []string)) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// 非 /api/ 路径属于 Web UI 静态资源与 SPA 路由，必须放行以加载登录页
-			if !strings.HasPrefix(r.URL.Path, "/api/") {
+			// 非 /api 路径属于 Web UI 静态资源与 SPA 路由，必须放行以加载登录页（与 SetupStaticFiles 共用 isAPIRoutePath SSOT）
+			if !isAPIRoutePath(r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
 			}

@@ -156,7 +156,11 @@ export function TokenManager({ tokenConfigured, authMode }: TokenManagerProps) {
         <div className="rounded-md border border-[var(--color-border-secondary)] bg-[var(--color-bg-tertiary)] px-3 py-2 text-xs text-[var(--color-text-secondary)]">
           通过 Web UI 重新生成的 Token 立即热生效（无需重启 supd）；也可通过 CLI 命令{' '}
           <code className="rounded bg-[var(--color-bg-secondary)] px-1 py-0.5 font-mono text-xs">supd token generate</code>{' '}
-          离线生成后重启生效。
+          生成后写入 config.yaml 的{' '}
+          <code className="rounded bg-[var(--color-bg-secondary)] px-1 py-0.5 font-mono text-xs">settings.auth_token</code>
+          （热重载自动生效，或执行{' '}
+          <code className="rounded bg-[var(--color-bg-secondary)] px-1 py-0.5 font-mono text-xs">supd reload</code>
+          ，无需重启 supd）。
         </div>
 
         {/* 验证Token */}

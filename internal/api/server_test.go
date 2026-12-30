@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/supdorg/supd/internal/config"
@@ -364,4 +366,95 @@ func TestServer_Start_ListenError(t *testing.T) {
 	if err == nil {
 		t.Error("端口被占用时 Start 应返回错误，实际 nil")
 	}
+}
+
+// TestSetupStaticFiles_UnknownAPIReturns404JSON_DEX01 验证 D-EX-01：
+// 挂载前端静态资源与 SPA fallback 后，未知 /api 路径必须返回 404 结构化 JSON（禁止返回 index.html），
+// 非 API 前端 SPA 路由（含 /api-docs）与静态文件仍正常返回，且 always_token 下未认证访问 /api 变体仍先返 401。
+func TestSetupStaticFiles_UnknownAPIReturns404JSON_DEX01(t *testing.T) {
+	webFS := http.FS(fstest.MapFS{
+		"index.html":    &fstest.MapFile{Data: []byte("<!doctype html><html>SPA</html>")},
+		"assets/app.js": &fstest.MapFile{Data: []byte("console.log('ok');")},
+	})
+
+	t.Run("none_mode_unknown_api_returns_404_json_and_spa_works", func(t *testing.T) {
+		s := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
+		s.SetupStaticFiles(webFS)
+
+		for _, apiPath := range []string{"/api/nonexistent", "/api/runs", "/api", "/api/", "//api/nonexistent"} {
+			req := httptest.NewRequest(http.MethodGet, apiPath, nil)
+			rec := httptest.NewRecorder()
+			s.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("GET %s status = %d, want 404; body=%s", apiPath, rec.Code, rec.Body.String())
+				continue
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Errorf("GET %s Content-Type = %q, want application/json", apiPath, ct)
+			}
+			var payload struct {
+				Error struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Errorf("GET %s invalid JSON body %q: %v", apiPath, rec.Body.String(), err)
+				continue
+			}
+			if payload.Error.Code != string(errors.ErrInvalidRequest) {
+				t.Errorf("GET %s error.code = %q, want %q", apiPath, payload.Error.Code, errors.ErrInvalidRequest)
+			}
+		}
+
+		for _, spaPath := range []string{"/services/foo", "/api-docs", "/"} {
+			req := httptest.NewRequest(http.MethodGet, spaPath, nil)
+			rec := httptest.NewRecorder()
+			s.Router().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<html>SPA</html>") {
+				t.Errorf("GET %s expected 200 SPA index.html, got status=%d body=%q", spaPath, rec.Code, rec.Body.String())
+			}
+		}
+
+		assetReq := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+		assetRec := httptest.NewRecorder()
+		s.Router().ServeHTTP(assetRec, assetReq)
+		if assetRec.Code != http.StatusOK || !strings.Contains(assetRec.Body.String(), "console.log('ok')") {
+			t.Errorf("GET /assets/app.js expected 200 static js, got status=%d body=%q", assetRec.Code, assetRec.Body.String())
+		}
+	})
+
+	t.Run("always_token_enforces_401_before_404_on_api_paths", func(t *testing.T) {
+		s := NewServer(&config.Config{Settings: config.Settings{
+			AuthMode:  "always_token",
+			AuthToken: "secret-tok",
+		}})
+		s.SetupStaticFiles(webFS)
+
+		for _, apiPath := range []string{"/api/nonexistent", "/api", "//api/nonexistent"} {
+			req := httptest.NewRequest(http.MethodGet, apiPath, nil)
+			rec := httptest.NewRecorder()
+			s.Router().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("unauth GET %s status = %d, want 401; body=%s", apiPath, rec.Code, rec.Body.String())
+			}
+
+			authReq := httptest.NewRequest(http.MethodGet, apiPath, nil)
+			authReq.Header.Set("Authorization", "Bearer secret-tok")
+			authRec := httptest.NewRecorder()
+			s.Router().ServeHTTP(authRec, authReq)
+			if authRec.Code != http.StatusNotFound {
+				t.Errorf("auth GET %s status = %d, want 404; body=%s", apiPath, authRec.Code, authRec.Body.String())
+			}
+		}
+
+		// 非 API SPA 路径（含 /api-docs）在 always_token 下仍免认证加载前端登录页
+		spaReq := httptest.NewRequest(http.MethodGet, "/api-docs", nil)
+		spaRec := httptest.NewRecorder()
+		s.Router().ServeHTTP(spaRec, spaReq)
+		if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Body.String(), "<html>SPA</html>") {
+			t.Errorf("always_token GET /api-docs status=%d body=%q, want 200 SPA", spaRec.Code, spaRec.Body.String())
+		}
+	})
 }

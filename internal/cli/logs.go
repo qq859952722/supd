@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -98,11 +100,7 @@ func fetchLogTailPages(client *APIClient, name string, cutoff time.Time, maxLine
 // runLogs 执行 logs 命令
 // REQ-F-039 / WP7-003 修复：统一解码 LongPollResponse 逐行输出，-f 使用 API 原生 since=<next_since>&wait=true 长轮询。
 func runLogs(cmd *cobra.Command, args []string) error {
-	client := getAPIClient()
-	if err := client.CheckSupdRunning(); err != nil {
-		return err
-	}
-
+	// P-02-02：本地参数校验前置于连通性检查
 	name := args[0]
 	if logsLines <= 0 {
 		return fmt.Errorf("无效的 -n/--lines 值 %d：必须为正整数", logsLines)
@@ -114,6 +112,11 @@ func runLogs(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("无效的 --since 值 %q: %w", logsSince, err)
 		}
 		cutoff = time.Now().Add(-duration)
+	}
+
+	client := getAPIClient()
+	if err := client.CheckSupdRunning(); err != nil {
+		return err
 	}
 
 	if logsFollow {
@@ -248,17 +251,35 @@ func followLogs(client *APIClient, name string, cutoff time.Time, initialLines i
 	}
 }
 
-// parseDuration 解析人类友好的时间字符串
+const maxDurationDays = int(math.MaxInt64 / (24 * time.Hour))
+
+// parseDuration 解析人类友好的正时长字符串（支持 Nd 及 Go time.ParseDuration 格式）。
+// P-02-02：严格拒绝 <= 0 的时长、畸形天数字面量与溢出值。
 func parseDuration(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if len(s) == 0 {
 		return 0, fmt.Errorf("empty duration")
 	}
 	if strings.HasSuffix(s, "d") {
-		var days int
-		if _, err := fmt.Sscanf(s, "%dd", &days); err == nil && days > 0 {
-			return time.Duration(days) * 24 * time.Hour, nil
+		numStr := strings.TrimSuffix(s, "d")
+		days, err := strconv.Atoi(numStr)
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %q", s)
 		}
+		if days <= 0 {
+			return 0, fmt.Errorf("duration must be positive: %q", s)
+		}
+		if days > maxDurationDays {
+			return 0, fmt.Errorf("duration overflow: %q", s)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
 	}
-	return time.ParseDuration(s)
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("duration must be positive: %q", s)
+	}
+	return d, nil
 }

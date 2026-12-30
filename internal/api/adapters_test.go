@@ -1,12 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +19,8 @@ import (
 	"github.com/supdorg/supd/internal/core"
 	"github.com/supdorg/supd/internal/errors"
 	"github.com/supdorg/supd/internal/extension"
+	"github.com/supdorg/supd/internal/guard"
+	"github.com/supdorg/supd/internal/logging"
 	"github.com/supdorg/supd/internal/watch"
 )
 
@@ -625,6 +632,226 @@ func TestConfigSettingsProvider_Defaults(t *testing.T) {
 	if p.Config.Defaults.Restart.Policy != "never" {
 		t.Errorf("after update: Policy = %q, want 'never'", p.Config.Defaults.Restart.Policy)
 	}
+}
+
+// TestConfigSettingsProvider_MutateOrphanIgnoreCommands_Concurrent 验证 H-07-EX-01：
+// 10 个并发白名单写入与并发 ApplySettingsJSON 同时落盘并经真实 Server.onSettingsCommitted 通知 OrphanGuard，
+// 断言内存、磁盘 config.yaml 及 OrphanGuard 均零丢失且不发生旧通知回写倒退。
+func TestConfigSettingsProvider_MutateOrphanIgnoreCommands_Concurrent(t *testing.T) {
+	t.Cleanup(func() { logging.SetSupdLogLevel("info") })
+	baseDir := t.TempDir()
+	cfg := &config.Config{}
+	config.SetDefaults(cfg)
+	cfg.Settings.AuthMode = "none"
+	cfg.Settings.LogLevel = "info"
+	cfg.Settings.OrphanGuard.Mode = "disabled"
+
+	p := &ConfigSettingsProvider{Config: cfg, BaseDir: baseDir}
+	srv := NewServer(cfg)
+	og := guard.NewOrphanGuard(baseDir, cfg.Settings.OrphanGuard, guard.NewProcessSnapshotEngine(), guard.OrphanGuardHooks{NoPID1: true})
+	srv.orphanGuard = og
+	srv.SetProviders(nil, nil, nil, nil, nil, p, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	const n = 10
+	start := make(chan struct{})
+	errCh := make(chan error, n+1)
+	var wg sync.WaitGroup
+
+	for i := 0; i < n; i++ {
+		cmd := fmt.Sprintf("worker-%d", i)
+		wg.Add(1)
+		go func(c string) {
+			defer wg.Done()
+			<-start
+			if err := p.MutateOrphanIgnoreCommands(c, true); err != nil {
+				errCh <- fmt.Errorf("mutate %s: %w", c, err)
+			}
+		}(cmd)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		if err := p.ApplySettingsJSON([]byte(`{"log_level":"debug"}`)); err != nil {
+			errCh <- fmt.Errorf("ApplySettingsJSON: %w", err)
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	assertHasAll := func(where string, list []string) {
+		t.Helper()
+		got := make(map[string]bool, len(list))
+		for _, item := range list {
+			got[item] = true
+		}
+		for i := 0; i < n; i++ {
+			want := fmt.Sprintf("worker-%d", i)
+			if !got[want] {
+				t.Fatalf("%s missing %q; got=%v", where, want, list)
+			}
+		}
+	}
+
+	memSettings := p.GetSettings()
+	assertHasAll("memory GetSettings", memSettings.OrphanGuard.IgnoreCommands)
+	if memSettings.LogLevel != "debug" {
+		t.Fatalf("memory LogLevel = %q, want debug", memSettings.LogLevel)
+	}
+
+	diskCfg, err := config.LoadConfig(filepath.Join(baseDir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	assertHasAll("disk config.yaml", diskCfg.Settings.OrphanGuard.IgnoreCommands)
+	if diskCfg.Settings.LogLevel != "debug" {
+		t.Fatalf("disk LogLevel = %q, want debug", diskCfg.Settings.LogLevel)
+	}
+
+	ogOverview := og.GetOverview(false)
+	assertHasAll("OrphanGuard overview", ogOverview.Config.IgnoreCommands)
+}
+
+// TestConfigSettingsProvider_MutateOrphanIgnoreCommands_RemoveAndValidation 验证 H-07-EX-01：
+// 删除命令、幂等重复增删及非法通配符/路径/空串拦截。
+func TestConfigSettingsProvider_MutateOrphanIgnoreCommands_RemoveAndValidation(t *testing.T) {
+	baseDir := t.TempDir()
+	cfg := &config.Config{}
+	config.SetDefaults(cfg)
+	cfg.Settings.AuthMode = "none"
+	p := &ConfigSettingsProvider{Config: cfg, BaseDir: baseDir}
+
+	// 非法输入返回 ErrInvalidRequest
+	for _, bad := range []string{"", "   ", "*", "/bin/sh"} {
+		err := p.MutateOrphanIgnoreCommands(bad, true)
+		var svcErr *errors.ServiceError
+		if !stderrors.As(err, &svcErr) || svcErr.Code != errors.ErrInvalidRequest {
+			t.Fatalf("MutateOrphanIgnoreCommands(%q, true) err = %v, want ErrInvalidRequest", bad, err)
+		}
+	}
+
+	// 添加 + 幂等重复添加
+	if err := p.MutateOrphanIgnoreCommands("redis-server", true); err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	if err := p.MutateOrphanIgnoreCommands("redis-server", true); err != nil {
+		t.Fatalf("duplicate add failed: %v", err)
+	}
+	if got := p.GetSettings().OrphanGuard.IgnoreCommands; len(got) != 1 || got[0] != "redis-server" {
+		t.Fatalf("after duplicate add got %v, want [redis-server]", got)
+	}
+
+	// 删除 + 幂等重复删除
+	if err := p.MutateOrphanIgnoreCommands("redis-server", false); err != nil {
+		t.Fatalf("remove failed: %v", err)
+	}
+	if err := p.MutateOrphanIgnoreCommands("redis-server", false); err != nil {
+		t.Fatalf("duplicate remove failed: %v", err)
+	}
+	if got := p.GetSettings().OrphanGuard.IgnoreCommands; len(got) != 0 {
+		t.Fatalf("after remove got %v, want empty", got)
+	}
+}
+
+// TestConfigSettingsProvider_PointerDeepCopyAndNoRace_Y12AUD01 验证 Y12-AUD-01：
+// 1) ApplySettingsJSON 校验失败返 400 时，不得原地改写已提交 p.Config 的 *bool 指针字段；
+// 2) GetSettings / GetDefaults 返回的 *bool / *int 指针与内部 p.Config 隔离；
+// 3) ApplySettingsJSON 与 StorageGuard.GetOverview 并发执行零 DATA RACE。
+func TestConfigSettingsProvider_PointerDeepCopyAndNoRace_Y12AUD01(t *testing.T) {
+	t.Run("failed_validation_does_not_pollute_committed_bool_ptrs", func(t *testing.T) {
+		baseDir := t.TempDir()
+		cfg := &config.Config{}
+		config.SetDefaults(cfg)
+		cfg.Settings.AuthMode = "none"
+		p := &ConfigSettingsProvider{Config: cfg, BaseDir: baseDir}
+
+		if !p.GetSettings().StorageGuard.EffectiveEnabled() || !p.GetSettings().OrphanGuard.EffectiveCleanupOnServiceStop() {
+			t.Fatal("precondition: expected default true for StorageGuard.Enabled and OrphanGuard.CleanupOnServiceStop")
+		}
+
+		// disk_warn_percent=10 违反校验规则（须在 50..99），必须返回 400 且不得污染已提交的 *bool 字段
+		err := p.ApplySettingsJSON([]byte(`{"storage_guard":{"enabled":false,"disk_warn_percent":10},"orphan_guard":{"cleanup_on_service_stop":false,"notify_on_action":false}}`))
+		var svcErr *errors.ServiceError
+		if !stderrors.As(err, &svcErr) || svcErr.Code != errors.ErrInvalidRequest {
+			t.Fatalf("err = %v, want ErrInvalidRequest", err)
+		}
+
+		got := p.GetSettings()
+		if !got.StorageGuard.EffectiveEnabled() {
+			t.Fatal("StorageGuard.Enabled was polluted to false by rejected ApplySettingsJSON")
+		}
+		if !got.OrphanGuard.EffectiveCleanupOnServiceStop() {
+			t.Fatal("OrphanGuard.CleanupOnServiceStop was polluted to false by rejected ApplySettingsJSON")
+		}
+		if !got.OrphanGuard.EffectiveNotifyOnAction() {
+			t.Fatal("OrphanGuard.NotifyOnAction was polluted to false by rejected ApplySettingsJSON")
+		}
+
+		// 修改 GetSettings / GetDefaults 返回值中的指针不得影响内部 p.Config
+		*got.StorageGuard.Enabled = false
+		if !p.GetSettings().StorageGuard.EffectiveEnabled() {
+			t.Fatal("mutating GetSettings().StorageGuard.Enabled polluted internal p.Config")
+		}
+		defs := p.GetDefaults()
+		if defs.Restart.MaxRetries != nil {
+			*defs.Restart.MaxRetries = 999
+			if gotDefs := p.GetDefaults(); gotDefs.Restart.MaxRetries != nil && *gotDefs.Restart.MaxRetries == 999 {
+				t.Fatal("mutating GetDefaults().Restart.MaxRetries polluted internal p.Config")
+			}
+		}
+	})
+
+	t.Run("concurrent_apply_and_storage_guard_no_race", func(t *testing.T) {
+		baseDir := t.TempDir()
+		cfg := &config.Config{}
+		config.SetDefaults(cfg)
+		cfg.Settings.AuthMode = "none"
+		cfg.Settings.OrphanGuard.Mode = "disabled"
+
+		p := &ConfigSettingsProvider{Config: cfg, BaseDir: baseDir}
+		srv := NewServer(cfg)
+		sg := guard.NewStorageGuard(baseDir, t.TempDir(), cfg.Settings.StorageGuard, guard.NewProcessSnapshotEngine(), guard.StorageGuardHooks{})
+		srv.storageGuard = sg
+		srv.SetProviders(nil, nil, nil, nil, nil, p, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if i%2 == 0 {
+					_ = p.ApplySettingsJSON([]byte(`{"storage_guard":{"enabled":false}}`))
+				} else {
+					_ = p.ApplySettingsJSON([]byte(`{"storage_guard":{"enabled":true}}`))
+				}
+			}
+			close(stop)
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = sg.GetOverview()
+					_ = p.GetSettings().StorageGuard.EffectiveEnabled()
+				}
+			}
+		}()
+
+		wg.Wait()
+	})
 }
 
 // --- FileLogProvider 测试 ---
@@ -1309,6 +1536,83 @@ func TestConfigRuntimeProvider_UploadRuntime_Invalid(t *testing.T) {
 	}
 }
 
+// TestUploadRuntime_RejectsSharedObjectAndInvalidAlias_A1202 验证 A-12-02：
+// 1) Provider Sink 拒绝非法别名（点前缀/-前缀/含空格/超64字符）且不空建 runtimes/ 目录；
+// 2) Provider Sink 拒绝 ELF 共享库命名（libc.so.6 / libfoo.so），但放行名为 legit.so 的 shebang 脚本；
+// 3) HTTP Handler 在读完大请求体前即快速拒绝非法别名，并返回 400 INVALID_REQUEST。
+func TestUploadRuntime_RejectsSharedObjectAndInvalidAlias_A1202(t *testing.T) {
+	baseDir := t.TempDir()
+	p := &ConfigRuntimeProvider{Config: &config.Config{}, BaseDir: baseDir}
+	shebang := []byte("#!/bin/sh\necho ok\n")
+
+	// 1) 非法别名：Provider Sink 拒绝且不空建 runtimes/
+	invalidNames := []string{".hidden", "-bad", "bad name", strings.Repeat("a", 65)}
+	for _, name := range invalidNames {
+		err := p.UploadRuntime(name, shebang)
+		if err == nil {
+			t.Fatalf("UploadRuntime(%q) expected error, got nil", name)
+		}
+		var svcErr *errors.ServiceError
+		if !stderrors.As(err, &svcErr) || svcErr.Code != errors.ErrInvalidRequest {
+			t.Fatalf("UploadRuntime(%q) err = %v, want ServiceError INVALID_REQUEST", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "runtimes")); !os.IsNotExist(err) {
+		t.Fatalf("runtimes/ directory should not be created after failed uploads, stat err=%v", err)
+	}
+
+	// 2) 读取真实可执行 ELF 验证 .so/.so.* 命名拦截与正常别名放行
+	shBin, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh binary not found in PATH")
+	}
+	elfData, err := os.ReadFile(shBin)
+	if err != nil || !bytes.HasPrefix(elfData, []byte("\x7fELF")) {
+		t.Skip("sh binary is not an ELF executable")
+	}
+	for _, soName := range []string{"libc.so.6", "libfoo.so"} {
+		err := p.UploadRuntime(soName, elfData)
+		if err == nil {
+			t.Fatalf("UploadRuntime(%q, ELF) expected error, got nil", soName)
+		}
+		var svcErr *errors.ServiceError
+		if !stderrors.As(err, &svcErr) || svcErr.Code != errors.ErrInvalidRequest {
+			t.Fatalf("UploadRuntime(%q, ELF) err = %v, want INVALID_REQUEST", soName, err)
+		}
+		if _, serr := os.Stat(filepath.Join(baseDir, "runtimes", soName)); !os.IsNotExist(serr) {
+			t.Fatalf("rejected %q must not be written to disk", soName)
+		}
+	}
+	// 同名 legit.so 的 shebang 脚本必须允许（守住 v033 契约）
+	if err := p.UploadRuntime("legit.so", shebang); err != nil {
+		t.Fatalf("UploadRuntime(legit.so, shebang) unexpected error: %v", err)
+	}
+
+	// 3) HTTP Handler 层校验
+	srv := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
+	srv.runtimeProvider = &ConfigRuntimeProvider{Config: &config.Config{}, BaseDir: t.TempDir()}
+	for _, q := range []struct {
+		query string
+		body  []byte
+	}{
+		{"name=.hidden", shebang},
+		{"name=-bad", shebang},
+		{"name=bad%20name", shebang},
+		{"name=" + strings.Repeat("a", 65), shebang},
+		{"name=libc.so.6", elfData},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/runtimes/upload?"+q.query, bytes.NewReader(q.body))
+		rr := httptest.NewRecorder()
+		srv.router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/runtimes/upload?%s status = %d, want 400 (body=%s)", q.query, rr.Code, rr.Body.String())
+		}
+		if !strings.Contains(rr.Body.String(), "INVALID_REQUEST") {
+			t.Fatalf("POST /api/runtimes/upload?%s body = %s, want INVALID_REQUEST", q.query, rr.Body.String())
+		}
+	}
+}
+
 // TestConfigRuntimeProvider_UploadRuntime_AtomicReplace 验证原子替换：非法版本不破坏旧版本。
 func TestConfigRuntimeProvider_UploadRuntime_AtomicReplace(t *testing.T) {
 	baseDir := t.TempDir()
@@ -1474,6 +1778,49 @@ func TestCoreExtensionProvider_extEntryToInfo_NilEntry(t *testing.T) {
 	}
 	if info.Enabled {
 		t.Errorf("Enabled = true, want false (default for nil entry)")
+	}
+}
+
+// TestCoreExtensionProvider_extEntryToInfo_PreservedMetaWithParseError_Y21AUD01 验证 Y21-AUD-01：
+// 1) 热重载 PreserveOldConfigOnError 保留旧 Meta（Meta != nil）同时填充 ParseError 时，
+//    extEntryToInfo 必须将脱敏后的 ParseError 暴露到 ConfigErrors，并保留原 Meta 与 DisplayState；
+// 2) Meta == nil && ParseError != "" 分支同样脱敏 BaseDir 前缀。
+func TestCoreExtensionProvider_extEntryToInfo_PreservedMetaWithParseError_Y21AUD01(t *testing.T) {
+	baseDir := t.TempDir()
+	p := &CoreExtensionProvider{BaseDir: baseDir}
+
+	rawErr := fmt.Sprintf("parse extension config %s/extensions/ext1/meta.yaml: invalid yaml", baseDir)
+	entry := &watch.ExtensionEntry{
+		Name:       "ext1",
+		ConfigPath: filepath.Join(baseDir, "extensions", "ext1", "meta.yaml"),
+		Meta:       testBuildMeta("ext1", true),
+		ParseError: rawErr,
+	}
+	info := p.extEntryToInfo("ext1", entry, "")
+	if info.Meta == nil || !info.Enabled {
+		t.Fatalf("expected preserved Meta and Enabled=true, got Meta=%v Enabled=%v", info.Meta, info.Enabled)
+	}
+	if len(info.ConfigErrors) == 0 {
+		t.Fatalf("expected preserved extension with ParseError to expose ConfigErrors, got empty")
+	}
+	joined := strings.Join(info.ConfigErrors, "\n")
+	if !strings.Contains(joined, "extensions/ext1/meta.yaml: invalid yaml") {
+		t.Fatalf("ConfigErrors = %v, want sanitized parse error", info.ConfigErrors)
+	}
+	if strings.Contains(joined, baseDir) {
+		t.Fatalf("ConfigErrors leaked host BaseDir %q: %v", baseDir, info.ConfigErrors)
+	}
+
+	// Meta == nil 分支同样须脱敏 BaseDir
+	nilMetaEntry := &watch.ExtensionEntry{
+		Name:       "ext2",
+		ConfigPath: filepath.Join(baseDir, "extensions", "ext2", "meta.yaml"),
+		Meta:       nil,
+		ParseError: fmt.Sprintf("parse extension config %s/extensions/ext2/meta.yaml: bad", baseDir),
+	}
+	infoNil := p.extEntryToInfo("ext2", nilMetaEntry, "")
+	if len(infoNil.ConfigErrors) != 1 || strings.Contains(infoNil.ConfigErrors[0], baseDir) {
+		t.Fatalf("nil-Meta ConfigErrors = %v, want 1 sanitized error without BaseDir", infoNil.ConfigErrors)
 	}
 }
 

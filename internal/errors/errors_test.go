@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -415,6 +416,18 @@ func TestWriteErrorResponseEmptyMessageFallback(t *testing.T) {
 	// 应回退到含操作建议的 MsgServiceNotFound
 	if errObj["message"] != MsgServiceNotFound {
 		t.Errorf("expected fallback message %q, got %v", MsgServiceNotFound, errObj["message"])
+	}
+}
+
+// TestMsgRunNotFound_PointsToValidRoute_C0201 验证 C-02-01：
+// RUN_NOT_FOUND 默认恢复建议指向真实注册端点 GET /api/extensions/runs，而非无效的 GET /api/runs。
+func TestMsgRunNotFound_PointsToValidRoute_C0201(t *testing.T) {
+	msg := DefaultMessage(ErrRunNotFound)
+	if !strings.Contains(msg, "GET /api/extensions/runs") {
+		t.Fatalf("DefaultMessage(ErrRunNotFound) = %q, want to contain 'GET /api/extensions/runs'", msg)
+	}
+	if strings.Contains(msg, "GET /api/runs") {
+		t.Fatalf("DefaultMessage(ErrRunNotFound) = %q, must not contain invalid route 'GET /api/runs'", msg)
 	}
 }
 

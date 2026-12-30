@@ -194,3 +194,75 @@ func TestRegistryStableSortOrder(t *testing.T) {
 		t.Errorf("registrants = %v, want [a-ext z-ext] (extension_name asc)", op.Registrants)
 	}
 }
+
+// TestRegistry_GetAndListDeepCopyAllSlices 验证 A-EX-01：
+// Get() 与 List() 返回的 Registrants / GlobalRefs / Responders 均须深拷贝，
+// 调用方原地篡改不得污染注册表内部状态及 Snapshot().GlobalRuns。
+func TestRegistry_GetAndListDeepCopyAllSlices(t *testing.T) {
+	d := &watch.DiscoveryResult{
+		Services: map[string]*watch.ServiceEntry{},
+		GlobalExts: map[string]*watch.ExtensionEntry{
+			"g-a": {Name: "g-a", Meta: regMeta("g-a", []string{"op1"}, true, "desc")},
+			"g-b": {Name: "g-b", Meta: regMeta("g-b", []string{"op1"}, true, "desc")},
+		},
+	}
+	d = withService(d, "s1", svcExt("s-ext", "s1", regMeta("s-ext", []string{"op1"}, true, "")))
+
+	reg := NewOperationRegistry()
+	reg.Rebuild(d)
+
+	// 1. 通过 Get() 篡改全部三个切片
+	got, ok := reg.Get("op1")
+	if !ok {
+		t.Fatal("op1 not found")
+	}
+	got.Registrants[0] = "MUTATED-REG"
+	got.GlobalRefs[0].ExtensionName = "MUTATED-GLOBAL"
+	got.Responders[0].ServiceName = "MUTATED-SVC"
+
+	// 重新查询 Get() / Snapshot() 必须保持原始值
+	fresh, ok := reg.Get("op1")
+	if !ok {
+		t.Fatal("op1 missing after Get mutation")
+	}
+	if !reflect.DeepEqual(fresh.Registrants, []string{"g-a", "g-b"}) {
+		t.Fatalf("Get() Registrants polluted: got %v", fresh.Registrants)
+	}
+	if len(fresh.GlobalRefs) != 2 || fresh.GlobalRefs[0].ExtensionName != "g-a" {
+		t.Fatalf("Get() GlobalRefs polluted: got %+v", fresh.GlobalRefs)
+	}
+	if len(fresh.Responders) != 1 || fresh.Responders[0].ServiceName != "s1" {
+		t.Fatalf("Get() Responders polluted: got %+v", fresh.Responders)
+	}
+	snap, ok := reg.Snapshot("op1")
+	if !ok {
+		t.Fatal("Snapshot missing")
+	}
+	if len(snap.GlobalRuns) != 2 || snap.GlobalRuns[0].ExtensionName != "g-a" {
+		t.Fatalf("Snapshot().GlobalRuns polluted by Get() mutation: got %+v", snap.GlobalRuns)
+	}
+
+	// 2. 通过 List() 篡改全部三个切片
+	listed := reg.List()
+	if len(listed) != 1 {
+		t.Fatalf("List() len = %d, want 1", len(listed))
+	}
+	listed[0].Registrants[0] = "LIST-MUTATED-REG"
+	listed[0].GlobalRefs[0].ExtensionName = "LIST-MUTATED-GLOBAL"
+	listed[0].Responders[0].ServiceName = "LIST-MUTATED-SVC"
+
+	listedAgain := reg.List()
+	if !reflect.DeepEqual(listedAgain[0].Registrants, []string{"g-a", "g-b"}) {
+		t.Fatalf("List() Registrants polluted: got %v", listedAgain[0].Registrants)
+	}
+	if listedAgain[0].GlobalRefs[0].ExtensionName != "g-a" {
+		t.Fatalf("List() GlobalRefs polluted: got %+v", listedAgain[0].GlobalRefs)
+	}
+	if listedAgain[0].Responders[0].ServiceName != "s1" {
+		t.Fatalf("List() Responders polluted: got %+v", listedAgain[0].Responders)
+	}
+	snap2, _ := reg.Snapshot("op1")
+	if snap2.GlobalRuns[0].ExtensionName != "g-a" {
+		t.Fatalf("Snapshot().GlobalRuns polluted by List() mutation: got %+v", snap2.GlobalRuns)
+	}
+}

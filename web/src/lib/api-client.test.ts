@@ -5,7 +5,21 @@ vi.mock('@/components/ui/Toast', () => ({
   toast: { error: vi.fn(), success: vi.fn() },
 }))
 
-import { ApiException, apiLongPoll, apiGet, apiPost, apiPut, apiDelete } from '@/lib/api-client'
+import {
+  ApiException,
+  apiLongPoll,
+  apiGet,
+  apiPost,
+  apiPut,
+  apiDelete,
+  deleteOperationExecution,
+  deleteAllOperationExecutions,
+  markTopicRead,
+  markAllRead,
+  deleteTopic,
+  clearAllTopics,
+} from '@/lib/api-client'
+import { useAuthStore } from '@/stores/auth'
 import { toast } from '@/components/ui/Toast'
 
 beforeEach(() => {
@@ -239,5 +253,47 @@ describe('handleResponse 错误分支', () => {
     await expect(apiPost('/api/extensions/x/run', { action: 'start' })).rejects.toMatchObject({
       name: 'AbortError',
     })
+  })
+})
+
+describe('具名写接口 silent=true 避免双 toast（E-02-01）', () => {
+  const cases: Array<{ name: string; invoke: () => Promise<unknown> }> = [
+    { name: 'deleteOperationExecution', invoke: () => deleteOperationExecution('exec-1') },
+    { name: 'deleteAllOperationExecutions', invoke: () => deleteAllOperationExecutions() },
+    { name: 'markTopicRead', invoke: () => markTopicRead('topic-1') },
+    { name: 'markAllRead', invoke: () => markAllRead() },
+    { name: 'deleteTopic', invoke: () => deleteTopic('topic-1') },
+    { name: 'clearAllTopics', invoke: () => clearAllTopics() },
+  ]
+
+  for (const tc of cases) {
+    it(`${tc.name}：500 响应抛出 ApiException 且不触发内置 toast.error`, async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: 'boom' } }), {
+          status: 500,
+        }),
+      )
+      await expect(tc.invoke()).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+      })
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+  }
+
+  it('401 响应仍触发 logout 且不弹 toast.error', async () => {
+    useAuthStore.setState({ token: 'tok-abc', isAuthenticated: true })
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: 'AUTH_INVALID', message: 'expired' } }), {
+        status: 401,
+      }),
+    )
+    await expect(deleteTopic('topic-1')).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTH_INVALID',
+    })
+    expect(useAuthStore.getState().isAuthenticated).toBe(false)
+    expect(useAuthStore.getState().token).toBeNull()
+    expect(toast.error).not.toHaveBeenCalled()
   })
 })

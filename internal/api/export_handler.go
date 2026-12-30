@@ -263,6 +263,42 @@ func copyImportDir(src, dst string) error {
 	})
 }
 
+// validateOptionalEnvFile 校验可选的 env.yaml 文件（D-07-02）。
+// 文件不存在时返回 nil；存在时校验其为普通文件，并执行 StrictUnmarshal + config.ValidateEnv。
+// 错误信息一律使用相对文件名且解包 PathError，避免导入失败响应泄露 staging 绝对路径。
+func validateOptionalEnvFile(envPath string) error {
+	info, err := os.Stat(envPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		var pe *os.PathError
+		if stderrors.As(err, &pe) {
+			return fmt.Errorf("stat env.yaml: %w", pe.Err)
+		}
+		return fmt.Errorf("stat env.yaml: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("env.yaml is not a regular file")
+	}
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		var pe *os.PathError
+		if stderrors.As(err, &pe) {
+			return fmt.Errorf("read env.yaml: %w", pe.Err)
+		}
+		return fmt.Errorf("read env.yaml: %w", err)
+	}
+	var env config.EnvFile
+	if err := config.StrictUnmarshal(data, &env, config.DefaultSafeYAMLOptions); err != nil {
+		return fmt.Errorf("parse env.yaml: %w", err)
+	}
+	if err := config.ValidateEnv(&env); err != nil {
+		return fmt.Errorf("validate env.yaml: %w", err)
+	}
+	return nil
+}
+
 func validateServiceImport(stagingDir, expectedName string) error {
 	svcPath := filepath.Join(stagingDir, "service.yaml")
 	// D-07-3 修复：导入校验路径使用 StrictUnmarshal 拒绝未知字段落盘
@@ -277,6 +313,10 @@ func validateServiceImport(stagingDir, expectedName string) error {
 		return err
 	}
 	if err := config.ValidateServiceInDir(svc, expectedName); err != nil {
+		return err
+	}
+	// D-07-02：对称校验服务根 env.yaml
+	if err := validateOptionalEnvFile(filepath.Join(stagingDir, "env.yaml")); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(filepath.Join(stagingDir, "extensions"))
@@ -306,7 +346,8 @@ func validateServiceImport(stagingDir, expectedName string) error {
 			return fmt.Errorf("extension directory/name mismatch: %s/%s", entry.Name(), meta.Name)
 		}
 		if err := validateExtensionForExport(extDir, metaPath, extDir, ""); err != nil {
-			return err
+			msg := strings.ReplaceAll(err.Error(), stagingDir, "<archive>")
+			return fmt.Errorf("extension %s: %s", entry.Name(), msg)
 		}
 	}
 	return nil
@@ -638,9 +679,9 @@ func (s *Server) handleImportService(w http.ResponseWriter, r *http.Request) {
 					Name:       meta.Name,
 					ArchiveVer: meta.Version,
 				}
-				// 检查本地扩展是否存在
-				if s.extProvider != nil {
-					if localExt, ok := s.extProvider.GetExtension(meta.Name); ok {
+				// 检查本地扩展是否存在（F-07-01 同模式对齐：按目标服务作用域查重，避免被全局或其他服务同名扩展污染）
+				if s.extProvider != nil && resp.ServiceName != "" {
+					if localExt, ok := s.extProvider.GetExtensionForService(resp.ServiceName, meta.Name); ok {
 						extInfo.ExistsLocal = true
 						extInfo.LocalVer = localExt.Version
 					}

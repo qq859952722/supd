@@ -107,7 +107,7 @@ func (s *Server) SetProviders(
 	s.cronProvider = cronProvider
 	s.settingsProvider = settingsProvider
 	if csp, ok := settingsProvider.(*ConfigSettingsProvider); ok && csp.OnConfigUpdated == nil {
-		csp.OnConfigUpdated = s.UpdateConfig
+		csp.OnConfigUpdated = s.onSettingsCommitted
 	}
 	s.runtimeProvider = runtimeProvider
 	s.systemProvider = systemProvider
@@ -245,6 +245,16 @@ func (s *Server) SetConfigUpdatedHook(fn func(cfg *config.Config)) {
 
 // UpdateConfig 热重载后并发安全地更新所有支持刷新 Config 引用的 providers（B-06-002 / D-EX-001 / J-01-001 修复）。
 func (s *Server) UpdateConfig(cfg *config.Config) {
+	s.applyConfigUpdate(cfg, true)
+}
+
+// onSettingsCommitted 由 ConfigSettingsProvider 提交落盘后触发：同步下游组件但跳过回写 settingsProvider 自身，
+// 防止并发写设置场景下旧通知反向调用 csp.SetConfig 导致已提交配置倒退（H-07-EX-01）。
+func (s *Server) onSettingsCommitted(cfg *config.Config) {
+	s.applyConfigUpdate(cfg, false)
+}
+
+func (s *Server) applyConfigUpdate(cfg *config.Config, updateSettingsProvider bool) {
 	if cfg == nil {
 		return
 	}
@@ -253,6 +263,9 @@ func (s *Server) UpdateConfig(cfg *config.Config) {
 	hook := s.configUpdatedHook
 	s.httpServerMu.Unlock()
 	for _, p := range s.registeredProviders() {
+		if !updateSettingsProvider && p == s.settingsProvider {
+			continue
+		}
 		if u, ok := p.(configUpdater); ok {
 			u.SetConfig(cfg)
 		}
@@ -591,15 +604,8 @@ func (s *Server) setupRoutes() {
 		})
 	})
 
-	// N-01-001 / WP7-004 修复：未知路由与方法不允许返回结构化 JSON，且严格遵守 26 错误码红线（复用 INVALID_REQUEST）
-	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		respondJSON(w, http.StatusNotFound, map[string]any{
-			"error": map[string]any{
-				"code":    string(errors.ErrInvalidRequest),
-				"message": "endpoint not found: " + r.URL.Path,
-			},
-		})
-	})
+	// N-01-001 / WP7-004 / D-EX-01 修复：未知路由与方法不允许返回结构化 JSON，且严格遵守 26 错误码红线（复用 INVALID_REQUEST）
+	r.NotFound(writeNotFoundJSON)
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{
 			"error": map[string]any{
@@ -607,6 +613,16 @@ func (s *Server) setupRoutes() {
 				"message": fmt.Sprintf("method %s not allowed for %s", r.Method, r.URL.Path),
 			},
 		})
+	})
+}
+
+// writeNotFoundJSON 返回统一的结构化 404 JSON 响应，严守 26 错误码红线（复用 INVALID_REQUEST）。
+func writeNotFoundJSON(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusNotFound, map[string]any{
+		"error": map[string]any{
+			"code":    string(errors.ErrInvalidRequest),
+			"message": "endpoint not found: " + r.URL.Path,
+		},
 	})
 }
 

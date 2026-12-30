@@ -598,19 +598,35 @@ func PreserveOldConfigOnError(oldResult, newResult *DiscoveryResult) []string {
 			preserved = append(preserved, name)
 		}
 	}
-	// 2. INV-6-1 修复：全局扩展 meta.yaml 损坏时回填旧 Meta（保留 ParseError 以便前端告警）
+	// 2. INV-6-1 / A-06-04：全局扩展 meta.yaml 损坏或仅删 meta.yaml/meta.yml（目录仍在）时回填旧 Meta（保留 ParseError 以便前端告警）
 	for name, oldExt := range oldResult.GlobalExts {
 		if oldExt == nil || oldExt.Meta == nil {
 			continue
 		}
 		newExt, exists := newResult.GlobalExts[name]
-		if exists && newExt.Meta == nil && newExt.ParseError != "" {
+		if exists && newExt != nil && newExt.Meta != nil {
+			continue
+		}
+		if exists && newExt != nil && newExt.ParseError != "" {
 			newExt.Meta = oldExt.Meta
 			// A-06-1 修复：将保留的扩展纳入返回值，触发日志与 config_reload_failed 事件
 			preserved = append(preserved, "extension:"+name)
+			continue
+		}
+		if !exists && oldExt.ConfigPath != "" {
+			extDir := filepath.Dir(oldExt.ConfigPath)
+			if hasDiscoveryError(newResult.Errors, extDir) {
+				cp := *oldExt
+				cp.ParseError = findDiscoveryError(newResult.Errors, extDir)
+				if newResult.GlobalExts == nil {
+					newResult.GlobalExts = make(map[string]*ExtensionEntry)
+				}
+				newResult.GlobalExts[name] = &cp
+				preserved = append(preserved, "extension:"+name)
+			}
 		}
 	}
-	// 3. INV-6-1 修复：服务级扩展 meta.yaml 损坏时回填旧 Meta
+	// 3. INV-6-1 / A-06-04：服务级扩展 meta.yaml 损坏或仅删 meta.yaml/meta.yml（目录仍在）时回填旧 Meta
 	for svcName, oldSvc := range oldResult.Services {
 		newSvc, ok := newResult.Services[svcName]
 		if !ok || newSvc == nil || oldSvc == nil {
@@ -620,9 +636,26 @@ func PreserveOldConfigOnError(oldResult, newResult *DiscoveryResult) []string {
 			if oldExt == nil || oldExt.Meta == nil {
 				continue
 			}
-			if newExt, exists := newSvc.Extensions[extName]; exists && newExt.Meta == nil && newExt.ParseError != "" {
+			newExt, exists := newSvc.Extensions[extName]
+			if exists && newExt != nil && newExt.Meta != nil {
+				continue
+			}
+			if exists && newExt != nil && newExt.ParseError != "" {
 				newExt.Meta = oldExt.Meta
 				preserved = append(preserved, "extension:"+svcName+"/"+extName)
+				continue
+			}
+			if !exists && oldExt.ConfigPath != "" {
+				extDir := filepath.Dir(oldExt.ConfigPath)
+				if hasDiscoveryError(newResult.Errors, extDir) {
+					cp := *oldExt
+					cp.ParseError = findDiscoveryError(newResult.Errors, extDir)
+					if newSvc.Extensions == nil {
+						newSvc.Extensions = make(map[string]*ExtensionEntry)
+					}
+					newSvc.Extensions[extName] = &cp
+					preserved = append(preserved, "extension:"+svcName+"/"+extName)
+				}
 			}
 		}
 	}

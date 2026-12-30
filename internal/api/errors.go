@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,24 +51,78 @@ func respondJSON(w http.ResponseWriter, status int, data any) {
 	}
 }
 
-// decodeJSONBody 解析请求体 JSON（X-11 修复：默认限制单次解码上限 1MB 防大包 DoS）。
-// N-01-001 修复：空 body 时返回友好错误消息（避免向用户暴露 "EOF"）。
-func decodeJSONBody(r *http.Request, dst any) error {
-	_, err := decodeJSONBodyWithRaw(r, dst)
-	return err
+// decodeJSONBodyLimit 流式限流并解码 JSON 请求体（D-06-01 单一事实源）。
+// 先判断 *http.MaxBytesError 返回 413 FILE_TOO_LARGE，再判断 io.EOF（避免超限纯空白被误判为合法空请求）；
+// allowEmpty=true 时允许 nil/空/纯空白体，allowEmpty=false 时返回 400 "请求体不能为空"。
+func decodeJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, allowEmpty bool) bool {
+	if r.Body == nil {
+		if allowEmpty {
+			return true
+		}
+		respondError(w, svcerr.ErrInvalidRequest, "请求体不能为空")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondError(w, svcerr.ErrFileTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", maxBytes))
+			return false
+		}
+		if errors.Is(err, io.EOF) {
+			if allowEmpty {
+				return true
+			}
+			respondError(w, svcerr.ErrInvalidRequest, "请求体不能为空")
+			return false
+		}
+		respondError(w, svcerr.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return false
+	}
+	return true
 }
 
-// decodeJSONBodyWithRaw 读取受限请求体并解码为 JSON，同时返回原始字节供字段显式存在性检查。
-func decodeJSONBodyWithRaw(r *http.Request, dst any) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxConfigSize+1))
-	if err != nil {
-		return nil, fmt.Errorf("invalid request body: %w", err)
+// readLimitedBody 限流读取原始请求体字节（D-06-01 单一事实源），供需保留原始 JSON 字节的端点使用。
+// 超限统一返回 413 FILE_TOO_LARGE；allowEmpty=false 时对 nil/空/纯空白体返回 400 "请求体不能为空"。
+func readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int64, allowEmpty bool) ([]byte, bool) {
+	if r.Body == nil {
+		if allowEmpty {
+			return nil, true
+		}
+		respondError(w, svcerr.ErrInvalidRequest, "请求体不能为空")
+		return nil, false
 	}
-	if len(raw) == 0 {
-		return nil, errors.New("请求体不能为空")
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondError(w, svcerr.ErrFileTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", maxBytes))
+			return nil, false
+		}
+		respondError(w, svcerr.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return nil, false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		if allowEmpty {
+			return raw, true
+		}
+		respondError(w, svcerr.ErrInvalidRequest, "请求体不能为空")
+		return nil, false
+	}
+	return raw, true
+}
+
+// decodeJSONBodyWithRawLimit 限流读取原始 JSON 字节并反序列化到 dst（D-06-01 单一事实源），
+// 供需基于原始字节做字段存在性检查（如 ApplyTimeoutPresenceJSON / AST 局部合并）的配置端点复用。
+func decodeJSONBodyWithRawLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) ([]byte, bool) {
+	raw, ok := readLimitedBody(w, r, maxBytes, false)
+	if !ok {
+		return nil, false
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
-		return nil, fmt.Errorf("invalid request body: %w", err)
+		respondError(w, svcerr.ErrInvalidRequest, "invalid request body: "+err.Error())
+		return nil, false
 	}
-	return raw, nil
+	return raw, true
 }

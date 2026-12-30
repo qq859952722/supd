@@ -13,12 +13,13 @@ const DefaultMaxLines = 1000
 // SearchParams 日志搜索参数
 // REQ-F-010: 后端grep实现，返回匹配行+上下文，单次搜索最多返回1000行匹配
 type SearchParams struct {
-	Pattern         string // 搜索关键字（简单子串匹配）
-	ServiceName     string // 服务名（空=搜索所有服务）
-	LogDir          string // 日志根目录（如 /var/log/supd/services/）
-	MaxLines        int    // 最大返回行数（默认1000，REQ-F-010锁定）
-	ContextLines    int    // 上下文行数（默认0）
-	IncludeArchives bool   // 是否搜索归档文件
+	Pattern         string                 // 搜索关键字（简单子串匹配）
+	ServiceName     string                 // 服务名（空=搜索所有服务）
+	LogDir          string                 // 日志根目录（如 /var/log/supd/services/）
+	MaxLines        int                    // 最大返回行数（默认1000，REQ-F-010锁定）
+	ContextLines    int                    // 上下文行数（默认0）
+	IncludeArchives bool                   // 是否搜索归档文件
+	LineFilter      func(line string) bool // 可选前置行过滤（在计入 TotalMatches/MaxLines 前执行，G-01-01）
 }
 
 // SearchResult 日志搜索结果
@@ -195,8 +196,8 @@ func searchFile(filePath string, params *SearchParams, result *SearchResult) err
 			pending = kept
 		}
 
-		// 2. 关键字子串匹配
-		if !strings.Contains(line, params.Pattern) {
+		// 2. 关键字子串匹配 + 可选前置行过滤（仅对命中关键字的行调用 LineFilter，避免无关行解析开销）
+		if !strings.Contains(line, params.Pattern) || (params.LineFilter != nil && !params.LineFilter(line)) {
 			// 3. 更新 before-context 环形缓冲后继续
 			if ctxLines > 0 {
 				beforeBuf[bufStart] = line

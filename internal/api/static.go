@@ -6,10 +6,18 @@ package api
 import (
 	"io/fs"
 	"net/http"
+	stdpath "path"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 )
+
+// isAPIRoutePath 判断请求路径是否落在 /api 命名空间内（含 /api、/api/、/api/* 及重复斜杠 //api/*），
+// 同时避免误伤 /api-docs 等前端 SPA 路径（D-EX-01）。
+func isAPIRoutePath(urlPath string) bool {
+	cleaned := stdpath.Clean(urlPath)
+	return cleaned == "/api" || strings.HasPrefix(cleaned, "/api/")
+}
 
 // SetupStaticFiles 配置前端静态文件服务和 SPA fallback。
 func SetupStaticFiles(r chi.Router, webFS http.FileSystem) {
@@ -18,6 +26,12 @@ func SetupStaticFiles(r chi.Router, webFS http.FileSystem) {
 
 	// 处理静态资源请求
 	r.Get("/*", func(w http.ResponseWriter, r *http.Request) {
+		// D-EX-01: 未知 /api 路径一律返回结构化 404 JSON，严禁落入 SPA fallback 返回 200 index.html
+		if isAPIRoutePath(r.URL.Path) {
+			writeNotFoundJSON(w, r)
+			return
+		}
+
 		path := r.URL.Path
 
 		// 尝试打开文件，如果存在则直接返回

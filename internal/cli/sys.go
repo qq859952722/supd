@@ -35,6 +35,10 @@ var (
 	sysNameRegexCLI = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 )
 
+func isValidSystemNameCLI(name string) bool {
+	return len(name) <= 64 && sysNameRegexCLI.MatchString(name)
+}
+
 var sysCmd = &cobra.Command{
 	Use:   "sys",
 	Short: "管理虚拟系统（systems/）",
@@ -137,8 +141,8 @@ func runSysImport(cmd *cobra.Command, args []string) error {
 	name := args[0]
 	archivePath := args[1]
 
-	if !sysNameRegexCLI.MatchString(name) {
-		return fmt.Errorf("无效的虚拟系统名称 %q，需匹配 ^[a-z][a-z0-9-]*$", name)
+	if !isValidSystemNameCLI(name) {
+		return fmt.Errorf("无效的虚拟系统名称 %q，需匹配 ^[a-z][a-z0-9-]*$ 且长度不超过 64 字符", name)
 	}
 	if _, err := os.Stat(archivePath); err != nil {
 		return fmt.Errorf("无法读取归档文件 %q: %w", archivePath, err)
@@ -196,8 +200,8 @@ func runSysImport(cmd *cobra.Command, args []string) error {
 
 func runSysClone(cmd *cobra.Command, args []string) error {
 	srcName, dstName := args[0], args[1]
-	if !sysNameRegexCLI.MatchString(srcName) || !sysNameRegexCLI.MatchString(dstName) {
-		return fmt.Errorf("无效的虚拟系统名称，需匹配 ^[a-z][a-z0-9-]*$")
+	if !isValidSystemNameCLI(srcName) || !isValidSystemNameCLI(dstName) {
+		return fmt.Errorf("无效的虚拟系统名称，需匹配 ^[a-z][a-z0-9-]*$ 且长度不超过 64 字符")
 	}
 	if srcName == dstName {
 		return fmt.Errorf("目标名称不能与源名称相同")
@@ -442,8 +446,8 @@ func buildSysShellSpec(baseDir, name string) (nsenter.IsolationSpec, error) {
 
 func runSysShell(cmd *cobra.Command, args []string) error {
 	name := args[0]
-	if !sysNameRegexCLI.MatchString(name) {
-		return fmt.Errorf("无效的虚拟系统名称 %q", name)
+	if !isValidSystemNameCLI(name) {
+		return fmt.Errorf("无效的虚拟系统名称 %q，需匹配 ^[a-z][a-z0-9-]*$ 且长度不超过 64 字符", name)
 	}
 	if !nsenter.CheckCapSysAdmin() {
 		return fmt.Errorf("进入虚拟系统需要 CAP_SYS_ADMIN 权限（请在 docker-compose.yml 中添加 cap_add: [SYS_ADMIN]）")

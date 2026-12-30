@@ -212,7 +212,7 @@ function AppLayout() {
 
   // S-07 / E-EX-1 修复：全局搜索数据源仅在搜索面板打开时拉取，避免非相关页面后台无谓轮询
   const { data: servicesData } = useQuery({
-    queryKey: ['services-list'],
+    queryKey: QUERY_KEYS.SERVICES_LIST,
     queryFn: () => apiGet<{ services: Array<{ name: string; status: string }> }>('/api/services', undefined, true),
     refetchInterval: 10_000,
     enabled: searchOpen,
@@ -220,7 +220,7 @@ function AppLayout() {
 
   // S-07 / E-EX-1 修复：扩展列表仅在全局搜索打开时拉取
   const { data: extensionsData } = useQuery({
-    queryKey: ['extensions-list'],
+    queryKey: QUERY_KEYS.EXTENSIONS_LIST,
     queryFn: () => apiGet<Array<{ name: string; description?: string; service?: string }>>('/api/extensions', undefined, true),
     refetchInterval: 10_000,
     enabled: searchOpen,
@@ -273,7 +273,7 @@ function AppLayout() {
 
   // P-03-01 / E-EX-05: 全局网络状态检测 — 5s 超时防挂起
   const { isError: isNetworkDown } = useQuery({
-    queryKey: ['network-health'],
+    queryKey: QUERY_KEYS.NETWORK_HEALTH,
     queryFn: async () => {
       const ctrl = new AbortController()
       const timer = window.setTimeout(() => ctrl.abort(), 5_000)
@@ -291,7 +291,7 @@ function AppLayout() {
 
   // v0.3.0: 复用 supd-status 获取孤儿计数，用于顶栏「进程治理」实时角标
   const { data: navSystemStatus } = useQuery({
-    queryKey: ['supd-status'],
+    queryKey: QUERY_KEYS.SUPD_STATUS,
     queryFn: () => apiGet<{ orphan_count?: number }>('/api/system/status', undefined, true),
     refetchInterval: 10_000,
   })

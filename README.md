@@ -32,17 +32,15 @@ supd 使用 SQLite（纯 Go 驱动）持久化**通知中心**与**操作中心*
 # 拉取镜像（自动选择当前平台架构：amd64 / arm64）
 docker pull ghcr.io/qq859952722/supd:latest
 
-# 初始化配置目录（bind mount 目录在宿主机默认由 Docker 以 root:root 创建，需 --user 0:0；named volume 可省略）
+# 初始化配置目录（镜像默认以 root 运行，兼容宿主机 bind mount；如需非 root 最小权限运行可附加 --user supd）
 docker run --rm \
-  --user 0:0 \
   -v /opt/supd/etc:/etc/supd \
   ghcr.io/qq859952722/supd:latest init --workdir /etc/supd
 
-# 启动（需 --user 0:0 以支持多用户降权/虚拟系统，--cap-add SYS_PTRACE 以支持端口精确探测）
+# 启动（镜像默认以 root 运行，支持多用户降权/虚拟系统；--cap-add SYS_PTRACE 用于端口精确探测）
 docker run -d \
   --name supd \
   --restart unless-stopped \
-  --user 0:0 \
   --cap-add SYS_PTRACE \
   -p 7979:7979 \
   -v /opt/supd/etc:/etc/supd \
@@ -70,7 +68,7 @@ supd run --workdir /etc/supd
 
 ### 方式三：源码编译
 
-需要预先安装 `Go >= 1.26` 和 `Node.js 20+ + pnpm`。
+需要预先安装 `Go >= 1.26` 和 `Node.js 24+ + pnpm`。
 
 ```bash
 # 获取源码
@@ -278,8 +276,8 @@ docker pull ghcr.io/qq859952722/supd:latest
 docker pull ghcr.io/qq859952722/supd:debian
 
 # 或指定具体版本
-docker pull ghcr.io/qq859952722/supd:v0.4.1
-docker pull ghcr.io/qq859952722/supd:v0.4.1-debian
+docker pull ghcr.io/qq859952722/supd:v0.4.2
+docker pull ghcr.io/qq859952722/supd:v0.4.2-debian
 ```
 
 **镜像标签对照表**：
@@ -308,10 +306,9 @@ docker compose logs -f supd
 # 准备宿主机持久化目录
 mkdir -p /opt/supd/etc /opt/supd/logs
 
-# 启动监督器（首次启动若缺少 config.yaml 会自动初始化；启用 SYS_ADMIN/虚拟系统或挂载 root 属主目录时需 --user 0:0）
+# 启动监督器（镜像默认以 root 运行，首次启动若缺少 config.yaml 会自动初始化；如需非 root 最小权限运行可附加 --user supd）
 docker run -d \
   --name supd \
-  --user 0:0 \
   --restart unless-stopped \
   --network host \
   --cap-add SYS_PTRACE \
@@ -346,9 +343,9 @@ docker run -d --stop-grace-period 30s ...
 - **扩展脚本依赖**：基础镜像含 `sh`、`bash`、`curl` 与 `tjs`。若扩展脚本额外需要 `python3`/`node` 等，请在自定义镜像中追加：
   ```dockerfile
   FROM ghcr.io/qq859952722/supd:latest
-  USER root
   RUN apk add --no-cache python3 nodejs
-  USER supd
+  # 镜像默认以 root 运行；如需非 root 最小权限模式，可取消下一行注释：
+  # USER supd
   ```
 - **日志持久化**：`/var/log/supd` 必须通过 volume 挂载，否则容器重启后日志丢失。
 
@@ -358,7 +355,7 @@ docker run -d --stop-grace-period 30s ...
 
 | 项目 | 说明 |
 |------|------|
-| 当前版本 | `v0.4.1` |
+| 当前版本 | `v0.4.2` |
 | 平台支持 | Linux amd64 / Linux arm64 |
 | 后端语言 | Go 1.26+ |
 | 前端技术栈 | React 19 + TypeScript + Vite + Tailwind CSS 4 |

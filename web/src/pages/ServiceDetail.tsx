@@ -4,10 +4,11 @@
 
 import { useState, useMemo, useEffect } from 'react'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
-import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
+import { ExtensionLogDialog } from '@/components/extension/ExtensionLogDialog'
 import { useParams, Link, useSearchParams, useNavigate } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiPutFile, apiDelete, apiFetchRaw } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { t } from '@/lib/i18n'
 import type { ServiceState } from '@/components/dashboard/ServiceOverview'
 import { Badge } from '@/components/ui/Badge'
@@ -59,7 +60,6 @@ import {
   ExternalLink,
   Loader2,
   X,
-  Eraser,
   Plus,
   Pencil,
   ToggleRight,
@@ -205,22 +205,6 @@ interface ExtFormData {
   triggers_on_demand: boolean
 }
 
-// 扩展运行历史条目（与后端 RunRecord 对应）
-interface ExtRunHistory {
-  run_id: string
-  extension_name: string
-  action_id?: string
-  service_name?: string
-  state: string
-  exit_code?: number
-  progress?: number
-  result_msg?: string
-  result_level?: string
-  started_at: string
-  finished_at?: string
-  trigger_type?: string
-}
-
 function formatMB(mb: number): string {
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`
   return `${mb.toFixed(1)} MB`
@@ -261,9 +245,8 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   const [showExportDialog, setShowExportDialog] = useState(false)
   const [exportProfiles, setExportProfiles] = useState<{ name: string; has_file: boolean }[]>([])
   const [exportProfilesLoading, setExportProfilesLoading] = useState(false)
-  // 扩展日志对话框状态 — 统一对话框（左侧运行列表 + 右侧日志内容）
+  // 扩展日志对话框状态 — 复用共享 ExtensionLogDialog
   const [extLogExt, setExtLogExt] = useState<string | null>(null)
-  const [extLogSelectedRunId, setExtLogSelectedRunId] = useState<string | null>(null)
   // E-09-001: 服务级扩展 CRUD — 创建/编辑表单对话框状态
   const [showExtFormDialog, setShowExtFormDialog] = useState(false)
   const [editingExtName, setEditingExtName] = useState<string | null>(null)
@@ -280,11 +263,10 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   useEscapeKey(showDeleteDialog, () => setShowDeleteDialog(false))
   useEscapeKey(showExtFormDialog, () => setShowExtFormDialog(false))
   useEscapeKey(!!showExtDeleteDialog, () => setShowExtDeleteDialog(null))
-  useEscapeKey(!!extLogExt, () => { setExtLogExt(null); setExtLogSelectedRunId(null) })
 
   // REQ-I-006 / G-03-2 修复：服务详情与资源轮询对齐规格 10s（操作后由 invalidateQueries 即时刷新）
   const { data: service, isLoading, isError } = useQuery({
-    queryKey: ['service-detail', serviceName],
+    queryKey: [...QUERY_KEYS.SERVICE_DETAIL, serviceName],
     queryFn: () => apiGet<ServiceDetailData>(`/api/services/${encodeURIComponent(serviceName)}`, undefined, true),
     refetchInterval: 10_000,
   })
@@ -308,27 +290,32 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   })
 
   // 获取原始 YAML 配置文件内容
-  const { data: yamlContent } = useQuery({
+  const {
+    data: yamlContent,
+    isFetching: yamlFetching,
+    isError: yamlError,
+    refetch: refetchYaml,
+  } = useQuery({
     queryKey: ['service-config-yaml', serviceName, service?.config_path],
     queryFn: async () => {
       if (!service?.config_path) return null
-      const res = await apiGet<{ path: string; content: string }>(`/api/files`, { path: service.config_path })
+      const res = await apiGet<{ path: string; content: string }>(`/api/files`, { path: service.config_path }, true)
       return res.content
     },
     enabled: !!service?.config_path,
   })
 
   // REQ-I-006: 获取服务启动历史
-  const { data: historyData } = useQuery({
+  const { data: historyData, isError: historyError, isFetching: historyFetching, refetch: refetchHistory } = useQuery({
     queryKey: ['service-history', serviceName],
-    queryFn: () => apiGet<HistoryResponse>(`/api/services/${encodeURIComponent(serviceName)}/history`),
+    queryFn: () => apiGet<HistoryResponse>(`/api/services/${encodeURIComponent(serviceName)}/history`, undefined, true),
     enabled: !!serviceName,
   })
 
   // REQ-I-006: 获取服务死亡历史
-  const { data: deathsData } = useQuery({
+  const { data: deathsData, isError: deathsError, isFetching: deathsFetching, refetch: refetchDeaths } = useQuery({
     queryKey: ['service-deaths', serviceName],
-    queryFn: () => apiGet<HistoryResponse>(`/api/services/${encodeURIComponent(serviceName)}/deaths`),
+    queryFn: () => apiGet<HistoryResponse>(`/api/services/${encodeURIComponent(serviceName)}/deaths`, undefined, true),
     enabled: !!serviceName,
   })
 
@@ -356,7 +343,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
 
   // 获取全局环境变量（作为继承来源，silent 避免未配置时弹 toast）
   const { data: globalEnv } = useQuery({
-    queryKey: ['global-env'],
+    queryKey: QUERY_KEYS.GLOBAL_ENV,
     queryFn: async () => {
       try {
         return await apiGet<{ env: Record<string, { value: string; enabled?: boolean; hint?: string }> }>('/api/settings/env', undefined, true)
@@ -370,7 +357,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
 
   // 获取服务级扩展列表（E-EX-06：仅 404 降级为空，其余错误上抛 isError）
   const { data: serviceExtensions, isLoading: serviceExtensionsLoading, isError: serviceExtensionsError, error: serviceExtensionsErr } = useQuery({
-    queryKey: ['service-extensions', serviceName],
+    queryKey: [...QUERY_KEYS.SERVICE_EXTENSIONS, serviceName],
     queryFn: async () => {
       try {
         return await apiGet<ServiceExtensionSummary[]>(
@@ -394,7 +381,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   // 同步配置内容：优先使用原始 YAML，否则 fallback 到 JSON（避免 render 期 setState）
   useEffect(() => {
     if (configInitialized) return
-    if (yamlContent) {
+    if (typeof yamlContent === 'string') {
       setConfigContent(yamlContent)
       setConfigInitialized(true)
     } else if (service?.config && !service?.config_path) {
@@ -658,6 +645,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
 
   // 可视化表单提交：无损合并原始 YAML 后保存
   const handleVisualSave = (config: ServiceConfig) => {
+    if (service?.config_path && !configInitialized) return
     const yaml = serializeServiceConfig(config, configContent)
     setConfigContent(yaml)
     saveConfigMutation.mutate(yaml)
@@ -682,40 +670,6 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
   const runExtensionWithLog = (extName: string, action?: string) => {
     runExtensionToast({ extensionName: extName, action, serviceName })
   }
-
-  // 获取指定扩展的运行历史 — 统一日志对话框使用
-  // 打开对话框时加载，运行中时2秒轮询刷新进度
-  const { data: extRunsData, isLoading: extRunsLoading } = useQuery({
-    queryKey: ['service-ext-runs', serviceName, extLogExt],
-    queryFn: () =>
-      apiGet<ExtRunHistory[]>(
-        '/api/extensions/runs',
-        { service_name: serviceName, extension_name: extLogExt ?? undefined, limit: 50 },
-        true,
-      ),
-    enabled: !!extLogExt,
-    refetchInterval: (query) => {
-      const runs = query.state.data
-      if (Array.isArray(runs) && runs.some((r) => r.state === 'running' || r.state === 'pending')) {
-        return 2000
-      }
-      return false
-    },
-  })
-
-  // 统一日志对话框：运行列表
-  const extRuns = Array.isArray(extRunsData) ? extRunsData : []
-  // 当前选中的 run（默认选中最新一条）
-  const extSelectedRun = extLogSelectedRunId
-    ? extRuns.find((r) => r.run_id === extLogSelectedRunId) ?? null
-    : extRuns[0] ?? null
-  const extSelectedRunId = extSelectedRun?.run_id ?? null
-
-  // 获取选中 run 的日志内容（E-05-01：增量游标 + apiLongPoll）
-  const { data: extRunLogsData, isLoading: extRunLogsLoading, reset: resetExtRunLogs } = useExtensionRunLog(
-    extSelectedRunId,
-    !!(extSelectedRun && (extSelectedRun.state === 'running' || extSelectedRun.state === 'pending')),
-  )
 
   const handleExport = async (profile?: string) => {
     if (!service) return
@@ -818,6 +772,8 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
 
   const historyEntries = historyData?.entries ?? []
   const deathEntries = deathsData?.entries ?? []
+  const yamlLoadFailed = Boolean(service.config_path && yamlError && !configInitialized)
+  const yamlLoadPending = Boolean(service.config_path && !yamlError && !configInitialized)
   const extensions = Array.isArray(serviceExtensions) ? serviceExtensions : []
 
   return (
@@ -1233,7 +1189,9 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                       <Button
                         variant="default"
                         size="sm"
+                        disabled={yamlLoadFailed || yamlLoadPending}
                         onClick={async () => {
+                          if (yamlLoadFailed || yamlLoadPending) return
                           const targetPath = service.config_path || `services/${serviceName}/service.yaml`
                           try {
                             const res = await apiPost<{ valid: boolean; errors?: Array<{ line?: number; message: string }> }>(
@@ -1264,8 +1222,11 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                       <Button
                         variant="default"
                         size="sm"
-                        onClick={() => saveConfigMutation.mutate(configContent)}
-                        disabled={saveConfigMutation.isPending}
+                        onClick={() => {
+                          if (yamlLoadFailed || yamlLoadPending) return
+                          saveConfigMutation.mutate(configContent)
+                        }}
+                        disabled={saveConfigMutation.isPending || yamlLoadFailed || yamlLoadPending}
                       >
                         {t.service.save}
                       </Button>
@@ -1275,10 +1236,24 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
               </div>
             </CardHeader>
             <CardContent>
-              {configEditMode === 'visual' ? (
+              {yamlLoadPending ? (
+                <div className="py-12 text-center text-sm text-[var(--color-text-tertiary)]">
+                  正在加载配置文件…
+                </div>
+              ) : yamlLoadFailed ? (
+                <div className="py-12 text-center space-y-3">
+                  <div className="flex items-center justify-center gap-2 text-sm text-[var(--color-text-error)]">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>配置文件加载失败，为防止覆盖原配置已禁用编辑与保存。</span>
+                  </div>
+                  <Button size="sm" variant="default" disabled={yamlFetching} onClick={() => refetchYaml()}>
+                    重试
+                  </Button>
+                </div>
+              ) : configEditMode === 'visual' ? (
                 <div className="max-h-[600px] overflow-y-auto pr-1">
                   <ServiceForm
-                    key="visual-edit"
+                    key={configInitialized ? 'visual-edit-ready' : 'visual-edit'}
                     initial={parsedConfig}
                     onSubmit={handleVisualSave}
                     onCancel={() => setConfigEditMode('yaml')}
@@ -1291,7 +1266,10 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                   <MonacoEditor
                     value={configContent}
                     onChange={setConfigContent}
-                    onSave={(val) => saveConfigMutation.mutate(val)}
+                    onSave={(val) => {
+                      if (yamlLoadFailed || yamlLoadPending) return
+                      saveConfigMutation.mutate(val)
+                    }}
                     filename={`${serviceName}-service.yaml`}
                     height="500px"
                   />
@@ -1526,18 +1504,14 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                         </TableCell>
                         <TableCell className="text-xs text-[var(--color-text-tertiary)]">
                           {ext.last_run_at || '-'}
-                          {ext.last_status && (
-                            <Badge
-                              variant={
-                                ext.last_status === 'success' ? 'success'
-                                  : ext.last_status === 'failed' ? 'danger'
-                                  : 'secondary'
-                              }
-                              className="ml-1 text-[10px]"
-                            >
-                              {ext.last_status}
-                            </Badge>
-                          )}
+                          {ext.last_status && (() => {
+                            const meta = getTaskStatusMeta(ext.last_status)
+                            return (
+                              <Badge variant={meta.variant} className="ml-1 text-[10px]">
+                                {meta.label}
+                              </Badge>
+                            )
+                          })()}
                         </TableCell>
                         <TableCell className="text-right">
                           <div className="flex items-center justify-end gap-1">
@@ -1562,7 +1536,7 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                             <Button
                               variant="default"
                               size="sm"
-                              onClick={() => { setExtLogExt(ext.name); setExtLogSelectedRunId(null) }}
+                              onClick={() => setExtLogExt(ext.name)}
                               title="查看运行历史与日志"
                             >
                               <FileText className="h-3.5 w-3.5" />
@@ -1591,7 +1565,12 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                 </div>
               </CardHeader>
               <CardContent>
-                {historyEntries.length === 0 ? (
+                {historyError ? (
+                  <div className="flex items-center justify-between rounded border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-3 py-2 text-sm text-[var(--color-text-error)]">
+                    <span>加载启动历史失败</span>
+                    <Button size="sm" variant="default" disabled={historyFetching} onClick={() => refetchHistory()}>重试</Button>
+                  </div>
+                ) : historyEntries.length === 0 ? (
                   <p className="text-center text-[var(--color-text-tertiary)] py-8">{t.common.noData}</p>
                 ) : (
                   <Table>
@@ -1628,7 +1607,12 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
                 <CardTitle>{t.service.deathHistory}</CardTitle>
               </CardHeader>
               <CardContent>
-                {deathEntries.length === 0 ? (
+                {deathsError ? (
+                  <div className="flex items-center justify-between rounded border border-[var(--color-border-error)] bg-[var(--color-surface-error)] px-3 py-2 text-sm text-[var(--color-text-error)]">
+                    <span>加载死亡历史失败</span>
+                    <Button size="sm" variant="default" disabled={deathsFetching} onClick={() => refetchDeaths()}>重试</Button>
+                  </div>
+                ) : deathEntries.length === 0 ? (
                   <p className="text-center text-[var(--color-text-tertiary)] py-8">{t.common.noData}</p>
                 ) : (
                   <Table>
@@ -2106,187 +2090,14 @@ function ServiceDetailInner({ serviceName }: { serviceName: string }) {
         </div>
       )}
 
-      {/* 扩展运行日志对话框 — 统一左右分栏：左侧运行列表 + 右侧日志内容 */}
+      {/* 扩展运行日志对话框 — 复用共享 ExtensionLogDialog */}
       {extLogExt && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`扩展运行日志 ${extLogExt}`}
-        >
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => { setExtLogExt(null); setExtLogSelectedRunId(null) }} />
-          <div className="relative z-10 w-full max-w-5xl max-h-[85vh] flex flex-col rounded-lg border border-[var(--color-border-primary)] bg-[var(--color-surface-secondary)] shadow-md">
-            {/* 头部 */}
-            <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-5 py-3 shrink-0">
-              <div className="flex items-center gap-2">
-                <FileText className="h-4 w-4 text-[var(--color-text-tertiary)]" />
-                <h3 className="text-sm font-semibold text-[var(--color-text-primary)]">扩展运行日志</h3>
-                <Badge variant="secondary" className="font-mono text-xs">{extLogExt}</Badge>
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  onClick={() => {
-                    if (!extSelectedRunId) return
-                    apiDelete(`/api/extensions/runs/${encodeURIComponent(extSelectedRunId)}/logs`)
-                      .then(() => {
-                        resetExtRunLogs()
-                      })
-                      .catch((err) => {
-                        toast.error(getErrorMessage(err, '清空日志失败'))
-                      })
-                  }}
-                  disabled={!extSelectedRunId}
-                  className="text-xs text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] rounded px-2 py-1 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
-                  title="清空当前运行的日志"
-                >
-                  <Eraser className="h-3.5 w-3.5" /> 清空日志
-                </button>
-                <button
-                  onClick={() => {
-                    apiDelete(`/api/extensions/runs?service_name=${encodeURIComponent(serviceName)}&extension_name=${encodeURIComponent(extLogExt!)}`)
-                      .then(() => {
-                        queryClient.invalidateQueries({ queryKey: ['service-ext-runs', serviceName, extLogExt] })
-                        setExtLogSelectedRunId(null)
-                      })
-                      .catch((err) => {
-                        toast.error(getErrorMessage(err, '清空运行记录失败'))
-                      })
-                  }}
-                  disabled={extRuns.length === 0}
-                  className="text-xs text-[var(--color-text-tertiary)] hover:text-[var(--color-text-error)] hover:bg-[var(--color-surface-hover)] rounded px-2 py-1 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
-                  title="清空所有运行记录（仅终态）"
-                >
-                  <Trash2 className="h-3.5 w-3.5" /> 清空记录
-                </button>
-                <button
-                  onClick={() => { setExtLogExt(null); setExtLogSelectedRunId(null) }}
-                  className="rounded-sm p-1 text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-            {/* 左右分栏内容 */}
-            <div className="flex flex-1 overflow-hidden">
-              {/* 左侧：运行记录列表 */}
-              <div className="w-64 shrink-0 border-r border-[var(--color-border-secondary)] overflow-auto bg-[var(--color-bg-tertiary)]">
-                {extRunsLoading ? (
-                  <div className="flex items-center justify-center py-8 text-sm text-[var(--color-text-tertiary)]">
-                    <Loader2 className="h-4 w-4 animate-spin mr-2" />加载中...
-                  </div>
-                ) : extRuns.length === 0 ? (
-                  <div className="flex items-center justify-center py-8 text-sm text-[var(--color-text-tertiary)]">
-                    暂无运行记录
-                  </div>
-                ) : (
-                  <div className="py-1">
-                    {extRuns.slice(0, 50).map((run) => {
-                      const isActive = run.run_id === extSelectedRunId
-                      return (
-                        <button
-                          key={run.run_id}
-                          onClick={() => setExtLogSelectedRunId(run.run_id)}
-                          className={`w-full text-left px-3 py-2 border-b border-[var(--color-border-secondary)] transition-colors ${
-                            isActive
-                              ? 'bg-[var(--color-surface-hover)] border-l-2 border-l-[var(--color-brand-primary)]'
-                              : 'hover:bg-[var(--color-surface-hover)]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-mono text-[var(--color-text-tertiary)]">
-                              {run.run_id.slice(0, 8)}
-                            </span>
-                            {run.state === 'running' || run.state === 'pending' ? (
-                              <span className="flex items-center gap-1 text-[10px] text-[var(--color-brand-primary)]">
-                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                                {run.progress ?? 0}%
-                              </span>
-                            ) : (() => {
-                              const meta = getTaskStatusMeta(run.state)
-                              return (
-                                <span className={`text-[10px] font-medium ${meta.textClass}`}>
-                                  {meta.label}
-                                </span>
-                              )
-                            })()}
-                          </div>
-                          <div className="text-[10px] text-[var(--color-text-tertiary)] mt-0.5 truncate" title={`${run.action_id ? run.action_id + ' · ' : ''}${run.started_at ? new Date(run.started_at).toLocaleString('zh-CN') : '-'}`}>
-                            {run.action_id ? `${run.action_id} · ` : ''}
-                            {run.started_at ? new Date(run.started_at).toLocaleString('zh-CN') : '-'}
-                          </div>
-                          {run.result_msg && (
-                            <div className="text-[10px] text-[var(--color-text-secondary)] mt-0.5 truncate" title={run.result_msg}>
-                              {run.result_msg}
-                            </div>
-                          )}
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-              {/* 右侧：日志内容 */}
-              <div className="flex-1 flex flex-col overflow-hidden">
-                {/* 选中 run 的状态栏 */}
-                {extSelectedRun && (
-                  <div className="flex items-center gap-2 px-4 py-2 border-b border-[var(--color-border-secondary)] bg-[var(--color-surface-primary)] shrink-0">
-                    {(() => {
-                      const meta = getTaskStatusMeta(extSelectedRun.state)
-                      return (
-                        <Badge variant={meta.variant}>
-                          {extSelectedRun.state === 'running' || extSelectedRun.state === 'pending' ? (
-                            <span className="flex items-center gap-1">
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                              {meta.label} {extSelectedRun.progress ?? 0}%
-                            </span>
-                          ) : meta.label}
-                        </Badge>
-                      )
-                    })()}
-                    <span className="text-xs text-[var(--color-text-tertiary)] font-mono">
-                      {extSelectedRun.action_id || 'default'}
-                    </span>
-                    <span className="text-xs text-[var(--color-text-tertiary)]">
-                      {extSelectedRun.started_at}
-                    </span>
-                    {extSelectedRun.result_msg && (
-                      <span className="text-xs text-[var(--color-text-secondary)] truncate flex-1" title={extSelectedRun.result_msg}>
-                        {extSelectedRun.result_msg}
-                      </span>
-                    )}
-                    <Link
-                      to={`/extensions/${encodeURIComponent(extLogExt)}?service=${encodeURIComponent(serviceName)}`}
-                      className="text-xs text-[var(--color-brand-primary)] hover:underline shrink-0"
-                      onClick={() => { setExtLogExt(null); setExtLogSelectedRunId(null) }}
-                    >
-                      扩展详情 →
-                    </Link>
-                  </div>
-                )}
-                {/* 日志文本 */}
-                <div className="flex-1 overflow-auto p-4">
-                  {extRunLogsLoading ? (
-                    <div className="flex items-center justify-center py-8 text-sm text-[var(--color-text-tertiary)]">
-                      <Loader2 className="h-4 w-4 animate-spin mr-2" />加载中...
-                    </div>
-                  ) : !extSelectedRunId ? (
-                    <div className="flex items-center justify-center py-8 text-sm text-[var(--color-text-tertiary)]">
-                      该扩展暂无运行记录
-                    </div>
-                  ) : (extRunLogsData?.lines?.length ?? 0) > 0 ? (
-                    <pre className="whitespace-pre-wrap break-all text-xs font-mono text-[var(--color-text-secondary)] leading-relaxed">
-                      {extRunLogsData!.lines.join('\n')}
-                    </pre>
-                  ) : (
-                    <div className="flex items-center justify-center py-8 text-sm text-[var(--color-text-tertiary)]">
-                      此次运行无日志输出
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <ExtensionLogDialog
+          extName={extLogExt}
+          serviceName={serviceName}
+          showDetailLink
+          onClose={() => setExtLogExt(null)}
+        />
       )}
 
       {/* 运行时参数编辑抽屉 — 服务级扩展 */}

@@ -94,8 +94,16 @@ func maskToken(token string) string {
 // REQ-F-039: supd token verify <token>
 // P-02-02: 改为 return error，由 cobra 统一处理（不再使用 os.Exit）
 func runTokenVerify(cmd *cobra.Command, args []string) error {
-	client := getAPIClient()
 	token := args[0]
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("token 不能为空")
+	}
+
+	client := getAPIClient()
+	// P-01-01：与其他 HTTP API 子命令对齐，先检连通性输出友好中文提示，避免暴露底层 dial tcp 堆栈
+	if err := client.CheckSupdRunning(); err != nil {
+		return err
+	}
 
 	body := map[string]string{"token": token}
 	var result map[string]any

@@ -1,6 +1,7 @@
 // REQ-U-004: 系统资源 — 使用 /api/system/status 端点 + 服务资源汇总
 import { useQuery } from '@tanstack/react-query'
 import { apiGet } from '@/lib/api-client'
+import { QUERY_KEYS, REFETCH_INTERVAL } from '@/lib/query-keys'
 import { t } from '@/lib/i18n'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card'
 import { Skeleton } from '@/components/ui/Skeleton'
@@ -64,21 +65,21 @@ function ProgressBar({ value, color }: { value: number; color: string }) {
 export function SystemResourcesPanel() {
   // E-01-001: silent=true 避免轮询错误时弹出 toast，由内联错误横幅提示；复用 supd-status 缓存
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
-    queryKey: ['supd-status'],
+    queryKey: QUERY_KEYS.SUPD_STATUS,
     queryFn: () => apiGet<SystemStatus>('/api/system/status', undefined, true),
-    refetchInterval: 10_000, // REQ-2.9.11: 资源采集 10s
+    refetchInterval: REFETCH_INTERVAL.SUPD_STATUS, // REQ-2.9.11: 资源采集 10s
   })
 
   // 服务资源汇总：复用 ServiceOverview 的 queryKey（G-03-01：对齐规格 10s）
   const { data: servicesData } = useQuery({
-    queryKey: ['services-list'],
+    queryKey: QUERY_KEYS.SERVICES_LIST,
     queryFn: () => apiGet<ServicesResponse>('/api/services', undefined, true),
-    refetchInterval: 10_000,
+    refetchInterval: REFETCH_INTERVAL.SERVICES_LIST,
   })
 
   // 定时任务：复用 CronTasks 的 queryKey（G-03-01：统一为 cron-extensions 避免缓存分裂）
   const { data: cronData } = useQuery({
-    queryKey: ['cron-extensions'],
+    queryKey: QUERY_KEYS.CRON_EXTENSIONS,
     queryFn: () => apiGet<CronEntry[] | null>('/api/cron', undefined, true),
     refetchInterval: 10_000,
   })

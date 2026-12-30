@@ -1,6 +1,7 @@
 // REQ-U-004: 快捷操作 — 启动全部/停止全部（需确认）/重扫配置
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiPost } from '@/lib/api-client'
+import { QUERY_KEYS, invalidateAfterReload } from '@/lib/query-keys'
 import { toast } from '@/components/ui/Toast'
 import { getErrorMessage } from '@/lib/error-utils'
 import { t } from '@/lib/i18n'
@@ -19,7 +20,7 @@ export function QuickActions() {
     mutationFn: () => apiPost('/api/services/start', undefined, true),
     onSuccess: () => {
       toast.success('已发送启动全部指令')
-      queryClient.invalidateQueries({ queryKey: ['services-list'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SERVICES_LIST })
     },
     onError: (err: unknown) => {
       toast.error(getErrorMessage(err, '启动全部失败'))
@@ -30,7 +31,7 @@ export function QuickActions() {
     mutationFn: () => apiPost('/api/services/stop', undefined, true),
     onSuccess: () => {
       toast.success('已发送停止全部指令')
-      queryClient.invalidateQueries({ queryKey: ['services-list'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SERVICES_LIST })
       setShowStopConfirm(false)
     },
     onError: (err: unknown) => {
@@ -43,7 +44,7 @@ export function QuickActions() {
     mutationFn: () => apiPost('/api/reload', undefined, true),
     onSuccess: () => {
       toast.success('配置已重扫')
-      queryClient.invalidateQueries({ queryKey: ['services-list'] })
+      void invalidateAfterReload(queryClient)
     },
     onError: (err: unknown) => {
       toast.error(getErrorMessage(err, '重扫配置失败'))

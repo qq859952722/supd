@@ -6,6 +6,7 @@ import YAML from 'yaml'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useExtensionRunLog } from '@/hooks/useExtensionRunLog'
 import { apiGet, apiPut, apiPutFile, apiDelete, apiFetchRaw } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -141,11 +142,11 @@ export function OverviewTab({ ext, name, service }: { ext: Record<string, unknow
     onSuccess: () => {
       toast.success('扩展已删除')
       setShowDeleteDialog(false)
-      queryClient.invalidateQueries({ queryKey: ['extensions'] })
-      queryClient.invalidateQueries({ queryKey: ['extensions-list'] })
-      queryClient.invalidateQueries({ queryKey: ['extension-runs'] })
-      queryClient.invalidateQueries({ queryKey: ['cron-extensions'] })
-      queryClient.invalidateQueries({ queryKey: ['extensions-for-cron'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.EXTENSIONS })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.EXTENSIONS_LIST })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.EXTENSION_RUNS })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.CRON_EXTENSIONS })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.EXTENSIONS_FOR_CRON })
       if (service) {
         queryClient.invalidateQueries({ queryKey: ['service-extensions', service] })
       }
@@ -1781,7 +1782,7 @@ function HistoryTab({ tasks }: { tasks: TaskHistory[] }) {
                 {selectedRunId && (
                   <button
                     onClick={() => {
-                      apiDelete(`/api/extensions/runs/${encodeURIComponent(selectedRunId)}/logs`)
+                      apiDelete(`/api/extensions/runs/${encodeURIComponent(selectedRunId)}/logs`, true)
                         .then(() => {
                           resetRunLogs()
                         })
@@ -1857,7 +1858,7 @@ function ExtensionDetailPageContent({ name, serviceParam }: { name: string; serv
   }, [name, serviceParam])
 
   const { data: ext, isLoading: loadingExt, isError: errorExt } = useQuery({
-    queryKey: ['extension', name, serviceParam],
+    queryKey: [...QUERY_KEYS.EXTENSION_DETAIL, name, serviceParam],
     queryFn: () =>
       apiGet<Record<string, unknown>>(
         serviceParam
@@ -1870,7 +1871,7 @@ function ExtensionDetailPageContent({ name, serviceParam }: { name: string; serv
   })
 
   const { data: historyData, isLoading: loadingHistory, isError: errorHistory, refetch: refetchHistory } = useQuery({
-    queryKey: ['extension-runs', name, serviceParam],
+    queryKey: [...QUERY_KEYS.EXTENSION_RUNS, name, serviceParam],
     queryFn: () =>
       apiGet<TaskHistory[]>(
         '/api/extensions/runs',

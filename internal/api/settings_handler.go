@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 
 	"github.com/supdorg/supd/internal/config"
@@ -111,11 +110,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// F-01-006 修复：限制请求体大小，避免异常大请求消耗资源
-	r.Body = http.MaxBytesReader(w, r.Body, settingsMaxBodyBytes)
-	bodyBytes, err := io.ReadAll(r.Body)
-	if err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	// F-01-006 / D-06-01：限制请求体大小并映射 413，保留原始字节以供单锁基线合并
+	bodyBytes, ok := readLimitedBody(w, r, settingsMaxBodyBytes, false)
+	if !ok {
 		return
 	}
 
@@ -208,13 +205,9 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// F-01-006 修复：限制请求体大小
-	r.Body = http.MaxBytesReader(w, r.Body, settingsMaxBodyBytes)
-
 	// 直接解码到 config.EnvFile 结构体
 	var envFile config.EnvFile
-	if err := json.NewDecoder(r.Body).Decode(&envFile); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body: "+err.Error())
+	if !decodeJSONBodyLimit(w, r, &envFile, settingsMaxBodyBytes, false) {
 		return
 	}
 
@@ -244,12 +237,8 @@ func (s *Server) handleUpdateRuntimesConfig(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// F-01-006 修复：限制请求体大小
-	r.Body = http.MaxBytesReader(w, r.Body, settingsMaxBodyBytes)
-
 	var runtimes map[string]string
-	if err := json.NewDecoder(r.Body).Decode(&runtimes); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	if !decodeJSONBodyLimit(w, r, &runtimes, settingsMaxBodyBytes, false) {
 		return
 	}
 

@@ -22,8 +22,7 @@ type AuthVerifyResponse struct {
 // handleAuthVerify POST /api/auth/verify
 func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 	var req AuthVerifyRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, false) {
 		return
 	}
 

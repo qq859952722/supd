@@ -95,9 +95,10 @@ type pendingRunInfo struct {
 
 // debouncePendingInfo debounce 待执行任务信息
 type debouncePendingInfo struct {
-	runID    string
-	execute  func(ctx context.Context) (*RunResult, error)
-	resultCh chan applyResult
+	runID     string
+	parentCtx context.Context // 绑定本次 Apply 的父 context，避免旧定时器误用过期 ctx
+	execute   func(ctx context.Context) (*RunResult, error)
+	resultCh  chan applyResult
 }
 
 // applyResult 执行结果
@@ -362,52 +363,61 @@ func (t *ActionTracker) applyDebounce(parentCtx context.Context, runID string, e
 	}
 
 	// 设置新的 debounce 待执行任务
-	t.debouncePending = &debouncePendingInfo{
-		runID:    runID,
-		execute:  execute,
-		resultCh: resultCh,
+	pending := &debouncePendingInfo{
+		runID:     runID,
+		parentCtx: parentCtx,
+		execute:   execute,
+		resultCh:  resultCh,
 	}
+	t.debouncePending = pending
 
-	// 重置 debounce 定时器
+	// 重置 debounce 定时器（绑定 pending 实例指针，防止旧定时器跨代误吞新任务）
 	t.debouncer.Reset(func() {
-		t.executeDebouncePending(parentCtx)
+		t.executeDebouncePending(pending)
 	})
 
 	t.mu.Unlock()
 
-	// 等待结果或响应父 context 取消（B-04-001 修复：防止停机或请求取消时 goroutine 永久悬挂）
+	// 等待结果或响应父 context 取消（B-05-01）：
+	// - 若仍在防抖等待期（t.debouncePending == pending），原子摘除并停表后立即返回 TaskCanceled；
+	// - 否则说明已被替换/外部取消/已出队启动执行，阻塞等待 <-resultCh 获取真实终态（对齐 applySerialize）。
 	select {
 	case ar := <-resultCh:
 		return ar.result, ar.err
 	case <-parentCtx.Done():
 		t.mu.Lock()
-		if t.debouncePending != nil && t.debouncePending.runID == runID {
+		removed := false
+		if t.debouncePending == pending {
 			t.debouncePending = nil
 			if t.debouncer != nil {
 				t.debouncer.Stop()
 			}
+			removed = true
 		}
 		t.mu.Unlock()
-		return &RunResult{
-			RunID: runID,
-			State: TaskCanceled,
-		}, parentCtx.Err()
+		if removed {
+			return &RunResult{
+				RunID: runID,
+				State: TaskCanceled,
+			}, parentCtx.Err()
+		}
+		ar := <-resultCh
+		return ar.result, ar.err
 	}
 }
 
 // executeDebouncePending 执行 debounce 待执行任务
 // REQ-F-018, 2.2.7: debounce 计时到期触发执行时，
 // 如有运行中的同 action 任务，按该扩展的 concurrency 策略处理（默认 replace）
-func (t *ActionTracker) executeDebouncePending(parentCtx context.Context) {
+func (t *ActionTracker) executeDebouncePending(target *debouncePendingInfo) {
 	t.mu.Lock()
-
-	pending := t.debouncePending
-	t.debouncePending = nil
-
-	if pending == nil {
+	if target == nil || t.debouncePending != target {
 		t.mu.Unlock()
 		return
 	}
+
+	pending := t.debouncePending
+	t.debouncePending = nil
 
 	// 如有运行中的任务，按 replace 策略取消
 	// REQ-F-018, 2.2.7: debounce 到期时如有运行中任务按 concurrency 策略处理（默认 replace）
@@ -418,8 +428,8 @@ func (t *ActionTracker) executeDebouncePending(parentCtx context.Context) {
 		delete(t.runningRuns, rid)
 	}
 
-	// 创建新任务的 context（派生自 parentCtx）
-	ctx, cancel := context.WithCancel(parentCtx)
+	// 创建新任务的 context（派生自 pending.parentCtx）
+	ctx, cancel := context.WithCancel(pending.parentCtx)
 	info := &runningTaskInfo{
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -427,6 +437,7 @@ func (t *ActionTracker) executeDebouncePending(parentCtx context.Context) {
 	t.runningRuns[pending.runID] = info
 
 	t.mu.Unlock()
+	defer cancel()
 
 	// 等待被取消的任务退出，最多 5 秒
 	// A-04-001 修复：使用单一 deadline 确保总等待时间不超过 5 秒（规格 §2.2.7: SIGTERM → 5s → SIGKILL）

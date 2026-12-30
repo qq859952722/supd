@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/supdorg/supd/internal/config"
 	"github.com/supdorg/supd/internal/errors"
 )
 
@@ -55,6 +56,23 @@ func (s *Server) handleUploadRuntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A-12-02：在读取请求体前先快速校验 name 参数、路径安全与运行时别名格式，避免非法名称白读大请求体
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		respondError(w, errors.ErrInvalidRequest, "name parameter required")
+		return
+	}
+	// S-03: 校验 name 防止路径穿越（绝对路径/含 / 或 ..）
+	safeName := SanitizeFilename(name)
+	if safeName == "" || safeName == "." || safeName == ".." || safeName != name {
+		respondError(w, errors.ErrInvalidRequest, "invalid runtime name: must be a simple filename without path separators")
+		return
+	}
+	if err := config.ValidateRuntimeAlias("name", safeName); err != nil {
+		respondError(w, errors.ErrInvalidRequest, err.Error())
+		return
+	}
+
 	// D-06-002 / D-06-1 修复：统一通过 maxUploadBytes() 动态读取配置上限（默认 100MB）
 	maxBytes := s.maxUploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
@@ -68,19 +86,6 @@ func (s *Server) handleUploadRuntime(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respondError(w, errors.ErrInvalidRequest, "failed to read request body")
-		return
-	}
-
-	// 从查询参数获取名称
-	name := r.URL.Query().Get("name")
-	if name == "" {
-		respondError(w, errors.ErrInvalidRequest, "name parameter required")
-		return
-	}
-	// S-03: 校验 name 防止路径穿越（绝对路径/含 / 或 ..）
-	safeName := SanitizeFilename(name)
-	if safeName == "" || safeName == "." || safeName == ".." || safeName != name {
-		respondError(w, errors.ErrInvalidRequest, "invalid runtime name: must be a simple filename without path separators")
 		return
 	}
 

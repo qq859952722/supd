@@ -76,6 +76,12 @@ func extServiceQuery() string {
 
 // REQ-F-039: supd ext list
 func runExtList(cmd *cobra.Command, args []string) error {
+	// P-02-02：本地输出格式校验前置于连通性检查
+	format, err := parseOutputFormat(extOutputFormat)
+	if err != nil {
+		return err
+	}
+
 	client := getAPIClient()
 	if err := client.CheckSupdRunning(); err != nil {
 		return err
@@ -86,10 +92,6 @@ func runExtList(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("列出扩展失败: %w", err)
 	}
 
-	format, err := parseOutputFormat(extOutputFormat)
-	if err != nil {
-		return err
-	}
 	if len(result) == 0 {
 		if format == OutputJSON {
 			fmt.Println("[]")
@@ -131,6 +133,12 @@ func runExtList(cmd *cobra.Command, args []string) error {
 
 // REQ-F-039: supd ext show <name>
 func runExtShow(cmd *cobra.Command, args []string) error {
+	// P-02-02：本地输出格式校验前置于连通性检查
+	format, err := parseOutputFormat(extOutputFormat)
+	if err != nil {
+		return err
+	}
+
 	client := getAPIClient()
 	if err := client.CheckSupdRunning(); err != nil {
 		return err
@@ -142,10 +150,6 @@ func runExtShow(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("查看扩展 %s 失败: %w", name, err)
 	}
 
-	format, err := parseOutputFormat(extOutputFormat)
-	if err != nil {
-		return err
-	}
 	if format == OutputJSON {
 		data, _ := json.MarshalIndent(result, "", "  ")
 		fmt.Println(string(data))
@@ -170,12 +174,8 @@ func runExtShow(cmd *cobra.Command, args []string) error {
 
 // REQ-F-039: supd ext run <name> --action <id> [--env KEY=value]
 func runExtRun(cmd *cobra.Command, args []string) error {
-	client := getAPIClient()
-	if err := client.CheckSupdRunning(); err != nil {
-		return err
-	}
-
-	if extAction == "" {
+	// P-02-02：本地必填参数与 --env 格式校验前置于连通性检查
+	if strings.TrimSpace(extAction) == "" {
 		return fmt.Errorf("必须指定 --action 参数")
 	}
 
@@ -193,6 +193,11 @@ func runExtRun(cmd *cobra.Command, args []string) error {
 			envMap[parts[0]] = parts[1]
 		}
 		body["env"] = envMap
+	}
+
+	client := getAPIClient()
+	if err := client.CheckSupdRunning(); err != nil {
+		return err
 	}
 
 	var result map[string]any

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"go.yaml.in/yaml/v4"
@@ -20,6 +21,7 @@ import (
 
 type ConfigSettingsProvider struct {
 	mu              sync.RWMutex
+	notifyMu        sync.Mutex // 串行化对外广播，锁序恒为 notifyMu -> mu
 	Config          *config.Config
 	BaseDir         string
 	OnConfigUpdated func(*config.Config)
@@ -34,13 +36,49 @@ func cloneStringSlice(src []string) []string {
 	return cp
 }
 
+func cloneBoolPtr(src *bool) *bool {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
+}
+
+func cloneIntPtr(src *int) *int {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
+}
+
+func cloneSettings(src config.Settings) config.Settings {
+	cp := src
+	cp.LocalNetworks = cloneStringSlice(src.LocalNetworks)
+	cp.OrphanGuard.IgnoreCommands = cloneStringSlice(src.OrphanGuard.IgnoreCommands)
+	cp.OrphanGuard.CleanupOnServiceStop = cloneBoolPtr(src.OrphanGuard.CleanupOnServiceStop)
+	cp.OrphanGuard.NotifyOnAction = cloneBoolPtr(src.OrphanGuard.NotifyOnAction)
+	cp.StorageGuard.Enabled = cloneBoolPtr(src.StorageGuard.Enabled)
+	return cp
+}
+
+func cloneDefaultRestart(src config.DefaultRestart) config.DefaultRestart {
+	cp := src
+	cp.Restart.BackoffMs = cloneIntPtr(src.Restart.BackoffMs)
+	cp.Restart.MaxBackoffMs = cloneIntPtr(src.Restart.MaxBackoffMs)
+	cp.Restart.Multiplier = cloneIntPtr(src.Restart.Multiplier)
+	cp.Restart.MaxRetries = cloneIntPtr(src.Restart.MaxRetries)
+	cp.Restart.ResetAfterSeconds = cloneIntPtr(src.Restart.ResetAfterSeconds)
+	return cp
+}
+
 func cloneConfig(src *config.Config) *config.Config {
 	if src == nil {
 		return &config.Config{}
 	}
 	cp := *src
-	cp.Settings.LocalNetworks = cloneStringSlice(src.Settings.LocalNetworks)
-	cp.Settings.OrphanGuard.IgnoreCommands = cloneStringSlice(src.Settings.OrphanGuard.IgnoreCommands)
+	cp.Settings = cloneSettings(src.Settings)
+	cp.Defaults = cloneDefaultRestart(src.Defaults)
 	if src.Runtimes != nil {
 		cp.Runtimes = make(map[string]string, len(src.Runtimes))
 		for k, v := range src.Runtimes {
@@ -74,10 +112,74 @@ func (p *ConfigSettingsProvider) commitCandidateLocked(candidate *config.Config,
 	return candidate, nil
 }
 
+// notifyUpdated 串行化对外广播最新已提交配置快照，避免并发写操作在锁外乱序通知
+// 导致下游 Server/OrphanGuard/StorageGuard 被旧快照倒退覆盖（H-07-EX-01）。
 func (p *ConfigSettingsProvider) notifyUpdated(cfg *config.Config) {
-	if cfg != nil && p.OnConfigUpdated != nil {
-		p.OnConfigUpdated(cfg)
+	if cfg == nil || p.OnConfigUpdated == nil {
+		return
 	}
+	p.notifyMu.Lock()
+	defer p.notifyMu.Unlock()
+	p.mu.RLock()
+	latest := p.Config
+	p.mu.RUnlock()
+	if latest == nil {
+		latest = cfg
+	}
+	p.OnConfigUpdated(cloneConfig(latest))
+}
+
+// MutateOrphanIgnoreCommands 在单一临界区内原子增删 orphan_guard.ignore_commands 并落盘（H-07-EX-01），
+// 消除 OnPersistIgnoreCommand 回调锁外 GetSettings→mutate→UpdateSettings 的 TOCTOU 丢失更新。
+func (p *ConfigSettingsProvider) MutateOrphanIgnoreCommands(cmd string, add bool) error {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return svcerr.NewServiceError(svcerr.ErrInvalidRequest, "command is required")
+	}
+	if add {
+		if err := config.ValidateOrphanIgnoreCommands(&config.OrphanGuardConfig{IgnoreCommands: []string{cmd}}); err != nil {
+			return svcerr.NewServiceError(svcerr.ErrInvalidRequest, fmt.Sprintf("invalid settings: %v", err))
+		}
+	}
+	p.mu.Lock()
+	candidate := cloneConfig(p.Config)
+	list := candidate.Settings.OrphanGuard.IgnoreCommands
+	changed := false
+	if add {
+		exists := false
+		for _, item := range list {
+			if item == cmd {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			list = append(list, cmd)
+			changed = true
+		}
+	} else {
+		filtered := make([]string, 0, len(list))
+		for _, item := range list {
+			if item == cmd {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		list = filtered
+	}
+	if !changed {
+		p.mu.Unlock()
+		return nil
+	}
+	candidate.Settings.OrphanGuard.IgnoreCommands = list
+	committed, err := p.commitCandidateLocked(candidate, true)
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	p.notifyUpdated(committed)
+	return nil
 }
 
 func (p *ConfigSettingsProvider) GetSettings() *config.Settings {
@@ -86,9 +188,7 @@ func (p *ConfigSettingsProvider) GetSettings() *config.Settings {
 	if p.Config == nil {
 		return &config.Settings{}
 	}
-	cp := p.Config.Settings
-	cp.LocalNetworks = cloneStringSlice(p.Config.Settings.LocalNetworks)
-	cp.OrphanGuard.IgnoreCommands = cloneStringSlice(p.Config.Settings.OrphanGuard.IgnoreCommands)
+	cp := cloneSettings(p.Config.Settings)
 	return &cp
 }
 
@@ -99,7 +199,7 @@ func (p *ConfigSettingsProvider) UpdateSettings(settings *config.Settings) error
 	p.mu.Lock()
 	candidate := cloneConfig(p.Config)
 	// F-06-001 修复：保留原 auth_token，防止前端未传该字段时被清空
-	next := *settings
+	next := cloneSettings(*settings)
 	if next.AuthToken == "" {
 		next.AuthToken = candidate.Settings.AuthToken
 	}
@@ -194,7 +294,7 @@ func (p *ConfigSettingsProvider) SetConfig(cfg *config.Config) {
 		return
 	}
 	p.mu.Lock()
-	p.Config = cfg
+	p.Config = cloneConfig(cfg)
 	p.mu.Unlock()
 }
 
@@ -290,7 +390,7 @@ func (p *ConfigSettingsProvider) GetDefaults() config.DefaultRestart {
 	if p.Config == nil {
 		return config.DefaultRestart{}
 	}
-	return p.Config.Defaults
+	return cloneDefaultRestart(p.Config.Defaults)
 }
 
 // UpdateDefaults 更新全局默认重启策略
@@ -301,7 +401,7 @@ func (p *ConfigSettingsProvider) UpdateDefaults(defaults config.DefaultRestart) 
 	}
 	p.mu.Lock()
 	candidate := cloneConfig(p.Config)
-	candidate.Defaults = defaults
+	candidate.Defaults = cloneDefaultRestart(defaults)
 	committed, err := p.commitCandidateLocked(candidate, false)
 	p.mu.Unlock()
 	if err != nil {
@@ -368,8 +468,8 @@ func mergeConfigYAMLAST(existingYAML []byte, cfg *config.Config) ([]byte, error)
 	if len(bytes.TrimSpace(existingYAML)) == 0 {
 		return yaml.Marshal(cfg)
 	}
-	var dstDoc yaml.Node
-	if err := yaml.Unmarshal(existingYAML, &dstDoc); err != nil || dstDoc.Kind != yaml.DocumentNode || len(dstDoc.Content) == 0 || dstDoc.Content[0].Kind != yaml.MappingNode {
+	dstDoc, err := config.SafeParseNode(existingYAML, config.DefaultSafeYAMLOptions)
+	if err != nil || dstDoc == nil || dstDoc.Kind != yaml.DocumentNode || len(dstDoc.Content) == 0 || dstDoc.Content[0].Kind != yaml.MappingNode {
 		return yaml.Marshal(cfg)
 	}
 	mergeYAMLMappingPreserveComments(dstDoc.Content[0], srcRoot)
@@ -377,7 +477,7 @@ func mergeConfigYAMLAST(existingYAML []byte, cfg *config.Config) ([]byte, error)
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
-	if err := enc.Encode(&dstDoc); err != nil {
+	if err := enc.Encode(dstDoc); err != nil {
 		_ = enc.Close()
 		return nil, fmt.Errorf("encode merged config yaml: %w", err)
 	}

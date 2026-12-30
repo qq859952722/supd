@@ -336,3 +336,163 @@ describe('审计守卫 M1：扩展 env.yaml 路径构造必须收口至 lib/exte
     expect(offenders, offenders.join('\n')).toEqual([])
   })
 })
+
+/**
+ * 剥离 JS/TS 注释（`//`、`/* *\/`）与静态字符串字面量正文（保留模板字符串 `${...}` 内的真实代码），
+ * 用于精准扫描原生弹窗调用而不被注释或提示文案误报。
+ */
+function stripJsCommentsAndStaticStrings(content: string): string {
+  const out: string[] = []
+  let i = 0
+  let inLineComment = false
+  let inBlockComment = false
+  let inQuote: '"' | "'" | null = null
+  // 栈记录当前处于模板字符串内的 `${...}` 嵌套花括号层级；栈非空且顶层为 -1 表示正在模板静态段内
+  const templateBraceStack: number[] = []
+
+  while (i < content.length) {
+    const ch = content[i]!
+    const next = content[i + 1]
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false
+        out.push('\n')
+      }
+      i++
+      continue
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false
+        i += 2
+      } else {
+        if (ch === '\n') out.push('\n')
+        i++
+      }
+      continue
+    }
+
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 2
+        continue
+      }
+      if (ch === inQuote) {
+        inQuote = null
+        out.push('""')
+      } else if (ch === '\n') {
+        out.push('\n')
+      }
+      i++
+      continue
+    }
+
+    const inTemplateStatic = templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === -1
+    if (inTemplateStatic) {
+      if (ch === '\\') {
+        i += 2
+        continue
+      }
+      if (ch === '`') {
+        templateBraceStack.pop()
+        out.push('``')
+        i++
+        continue
+      }
+      if (ch === '$' && next === '{') {
+        templateBraceStack[templateBraceStack.length - 1] = 0
+        out.push(' ')
+        i += 2
+        continue
+      }
+      if (ch === '\n') out.push('\n')
+      i++
+      continue
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true
+      i += 2
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true
+      i += 2
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch
+      i++
+      continue
+    }
+    if (ch === '`') {
+      templateBraceStack.push(-1)
+      i++
+      continue
+    }
+
+    if (templateBraceStack.length > 0) {
+      const top = templateBraceStack[templateBraceStack.length - 1]!
+      if (top >= 0) {
+        if (ch === '{') {
+          templateBraceStack[templateBraceStack.length - 1] = top + 1
+        } else if (ch === '}') {
+          if (top === 0) {
+            templateBraceStack[templateBraceStack.length - 1] = -1
+            out.push(' ')
+            i++
+            continue
+          }
+          templateBraceStack[templateBraceStack.length - 1] = top - 1
+        }
+      }
+    }
+
+    out.push(ch)
+    i++
+  }
+
+  return out.join('')
+}
+
+function findNativeDialogCalls(content: string): string[] {
+  const cleaned = stripJsCommentsAndStaticStrings(content)
+  const re = /(?:\b(?:window|globalThis|self)\s*(?:\?\.|\.)\s*(?:confirm|alert|prompt)\b|\b(?<![.\w$])(?:confirm|alert|prompt)\s*\()/g
+  const hits: string[] = []
+  for (const m of cleaned.matchAll(re)) {
+    const idx = m.index ?? 0
+    const before = cleaned.slice(Math.max(0, idx - 16), idx)
+    if (/\bfunction\s+$/.test(before)) continue
+    hits.push(m[0].trim())
+  }
+  return hits
+}
+
+describe('审计守卫 M2：禁止业务源码调用原生 window.confirm / alert / prompt（E-09-04）', () => {
+  it('全仓业务源码不得调用原生 confirm / alert / prompt（零豁免棘轮）', () => {
+    const offenders: string[] = []
+    for (const f of walkSources()) {
+      const hits = findNativeDialogCalls(f.content)
+      if (hits.length > 0) {
+        offenders.push(`${relOf(f.path)}: 检测到原生浏览器弹窗调用 ${hits.join(', ')} —— 请改用 @/components/ui/Dialog`)
+      }
+    }
+    expect(offenders, offenders.join('\n')).toEqual([])
+  })
+
+  it('原生弹窗守卫解析器能准确拦截各类调用且不误报注释、字符串与对象方法', () => {
+    expect(findNativeDialogCalls(`if (window.confirm('ok?')) run()`)).toEqual(['window.confirm'])
+    expect(findNativeDialogCalls(`window.alert('hi')`)).toEqual(['window.alert'])
+    expect(findNativeDialogCalls(`window.prompt('name')`)).toEqual(['window.prompt'])
+    expect(findNativeDialogCalls(`globalThis.confirm('x')`)).toEqual(['globalThis.confirm'])
+    expect(findNativeDialogCalls(`if (confirm('bare')) run()`)).toEqual(['confirm('])
+    expect(findNativeDialogCalls('const x = `${window.confirm("nested")}`')).toEqual(['window.confirm'])
+
+    expect(findNativeDialogCalls(`// 替代原生 window.confirm('x')`)).toEqual([])
+    expect(findNativeDialogCalls(`/* window.alert('x') confirm('y') */`)).toEqual([])
+    expect(findNativeDialogCalls(`const tip = "请勿使用 window.confirm() 或 confirm()";`)).toEqual([])
+    expect(findNativeDialogCalls(`modal.confirm('ok'); dialog.alert('x'); cli.prompt('y')`)).toEqual([])
+  })
+})

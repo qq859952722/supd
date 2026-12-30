@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -150,8 +151,6 @@ type Discovery struct {
 	baseDir       string   // /etc/supd/
 	logDir        string   // /var/log/supd/
 	extensionDirs []string // 全局扩展目录；相对路径基于 baseDir
-	warnMu        sync.Mutex
-	warnSeen      map[string]struct{} // E-05 / WP4-EX-4: 实例级发现期 WARN 去重表
 }
 
 // NewDiscovery 创建文件发现器。
@@ -164,8 +163,27 @@ func NewDiscovery(baseDir, logDir string, extensionDirs ...string) *Discovery {
 		baseDir:       baseDir,
 		logDir:        logDir,
 		extensionDirs: extensionDirs,
-		warnSeen:      make(map[string]struct{}),
 	}
+}
+
+// depWarnDedup 按工作目录（filepath.Clean(baseDir)）隔离发现期缺失依赖 WARN 去重状态（A-06-03），
+// 解决热重载与运行时列表轮询每次新建 Discovery 实例导致实例级去重失效的问题。
+var depWarnDedup = struct {
+	mu   sync.Mutex
+	seen map[string]map[string]struct{} // scope -> key -> struct{}
+}{seen: make(map[string]map[string]struct{})}
+
+func resetDepWarnDedup() {
+	depWarnDedup.mu.Lock()
+	depWarnDedup.seen = make(map[string]map[string]struct{})
+	depWarnDedup.mu.Unlock()
+}
+
+type missingDepWarn struct {
+	key        string
+	svcName    string
+	dep        string
+	configPath string
 }
 
 // IsBackupDir 判断目录名是否为删除扩展/服务时生成的备份目录。
@@ -222,13 +240,18 @@ func (d *Discovery) Scan() *DiscoveryResult {
 }
 
 // warnMissingDependencies 对 depends_on 引用不存在的服务输出 WARN（K-01-2，不记 DiscoveryError 以保持 reload 契约）。
-// E-05 / WP4-EX-4：按实例去重，避免任意无关文件变更触发热重载时重复刷屏；依赖恢复后自动摘除记录。
+// A-06-03：按 filepath.Clean(baseDir) 分桶的进程级去重，覆盖热重载与 API 轮询等每次新建 Discovery 实例的路径；
+// 依赖恢复后自动摘除记录并在空桶时回收内存，且持锁零 I/O（释放锁后统一输出日志）。
 func (d *Discovery) warnMissingDependencies(result *DiscoveryResult) {
-	active := make(map[string]struct{})
-	d.warnMu.Lock()
-	if d.warnSeen == nil {
-		d.warnSeen = make(map[string]struct{})
+	if result == nil {
+		return
 	}
+	scope := ""
+	if d.baseDir != "" {
+		scope = filepath.Clean(d.baseDir)
+	}
+
+	active := make(map[string]missingDepWarn)
 	for svcName, svc := range result.Services {
 		if svc == nil || svc.Config == nil {
 			continue
@@ -236,23 +259,48 @@ func (d *Discovery) warnMissingDependencies(result *DiscoveryResult) {
 		for _, dep := range svc.Config.DependsOn {
 			if _, ok := result.Services[dep]; !ok {
 				key := "dep:" + svcName + "->" + dep
-				active[key] = struct{}{}
-				if _, seen := d.warnSeen[key]; !seen {
-					d.warnSeen[key] = struct{}{}
-					slog.Warn("service depends_on references non-existent service",
-						"service", svcName, "dependency", dep, "config", svc.ConfigPath)
+				active[key] = missingDepWarn{
+					key:        key,
+					svcName:    svcName,
+					dep:        dep,
+					configPath: svc.ConfigPath,
 				}
 			}
 		}
 	}
-	for k := range d.warnSeen {
-		if strings.HasPrefix(k, "dep:") {
-			if _, stillActive := active[k]; !stillActive {
-				delete(d.warnSeen, k)
-			}
+
+	var toWarn []missingDepWarn
+	depWarnDedup.mu.Lock()
+	bucket := depWarnDedup.seen[scope]
+	if len(active) > 0 && bucket == nil {
+		bucket = make(map[string]struct{}, len(active))
+		depWarnDedup.seen[scope] = bucket
+	}
+	for key, item := range active {
+		if _, seen := bucket[key]; !seen {
+			bucket[key] = struct{}{}
+			toWarn = append(toWarn, item)
 		}
 	}
-	d.warnMu.Unlock()
+	if bucket != nil {
+		for k := range bucket {
+			if _, stillActive := active[k]; !stillActive {
+				delete(bucket, k)
+			}
+		}
+		if len(bucket) == 0 {
+			delete(depWarnDedup.seen, scope)
+		}
+	}
+	depWarnDedup.mu.Unlock()
+
+	sort.Slice(toWarn, func(i, j int) bool {
+		return toWarn[i].key < toWarn[j].key
+	})
+	for _, item := range toWarn {
+		slog.Warn("service depends_on references non-existent service",
+			"service", item.svcName, "dependency", item.dep, "config", item.configPath)
+	}
 }
 
 // discoverSystems 扫描 baseDir/systems/ 发现虚拟系统。
@@ -392,23 +440,46 @@ func (d *Discovery) discoverSystems(result *DiscoveryResult) {
 	}
 }
 
-// validateSystemReferences 交叉检查服务引用的虚拟系统是否存在。
+// validateSystemReferences 交叉检查服务与扩展引用的虚拟系统是否存在且有效（K-05-01）。
+// 仅追加 DiscoveryError，不修改 ext.Meta / ext.ParseError，避免触发误保留或破坏列表展示。
 func (d *Discovery) validateSystemReferences(result *DiscoveryResult) {
-	for _, svc := range result.Services {
-		if svc.Config == nil || svc.Config.System == "" {
-			continue
+	if result == nil {
+		return
+	}
+	checkRef := func(configPath, sysName string) {
+		if sysName == "" {
+			return
 		}
-		se, ok := result.Systems[svc.Config.System]
-		if !ok {
+		se, ok := result.Systems[sysName]
+		if !ok || se == nil {
 			result.Errors = append(result.Errors, DiscoveryError{
-				Path:    svc.ConfigPath,
-				Message: "referenced virtual system " + svc.Config.System + " not found in systems/",
+				Path:    configPath,
+				Message: "referenced virtual system " + sysName + " not found in systems/",
 			})
 		} else if se.ParseError != "" {
 			result.Errors = append(result.Errors, DiscoveryError{
-				Path:    svc.ConfigPath,
-				Message: "referenced virtual system " + svc.Config.System + " is invalid: " + se.ParseError,
+				Path:    configPath,
+				Message: "referenced virtual system " + sysName + " is invalid: " + se.ParseError,
 			})
+		}
+	}
+
+	for _, svc := range result.Services {
+		if svc == nil {
+			continue
+		}
+		if svc.Config != nil && svc.Config.System != "" {
+			checkRef(svc.ConfigPath, svc.Config.System)
+		}
+		for _, ext := range svc.Extensions {
+			if ext != nil && ext.Meta != nil && ext.Meta.System != "" {
+				checkRef(ext.ConfigPath, ext.Meta.System)
+			}
+		}
+	}
+	for _, ext := range result.GlobalExts {
+		if ext != nil && ext.Meta != nil && ext.Meta.System != "" {
+			checkRef(ext.ConfigPath, ext.Meta.System)
 		}
 	}
 }

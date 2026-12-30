@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v4"
+
+	"github.com/supdorg/supd/internal/config"
 )
 
 // nestedBlockKeys 这些嵌套配置块一旦出现在 PUT JSON body 中即整块替换（null 则删除；省略则原样保留），
@@ -92,10 +94,11 @@ func isRawEmptyObject(raw json.RawMessage) bool {
 // mergeServiceYAMLAST 按 JSON body 字段存在性合并现有 service.yaml 的 YAML AST（M1 / N-EX-01），
 // 保留未传入顶层键与注释；嵌套块整块替换（null 删除）；执行 6 组带“且省略”守卫的互斥自动清理。
 func mergeServiceYAMLAST(existingYAML []byte, req CreateServiceRequest, rawFields map[string]json.RawMessage) ([]byte, error) {
-	var doc yaml.Node
+	var doc *yaml.Node
 	canMerge := false
 	if len(existingYAML) > 0 {
-		if err := yaml.Unmarshal(existingYAML, &doc); err == nil && doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
+		if parsed, err := config.SafeParseNode(existingYAML, config.DefaultSafeYAMLOptions); err == nil && parsed != nil && parsed.Kind == yaml.DocumentNode && len(parsed.Content) > 0 && parsed.Content[0].Kind == yaml.MappingNode {
+			doc = parsed
 			canMerge = true
 		}
 	}
@@ -213,5 +216,5 @@ func mergeServiceYAMLAST(existingYAML []byte, req CreateServiceRequest, rawField
 		}
 	}
 
-	return yaml.Marshal(&doc)
+	return yaml.Marshal(doc)
 }

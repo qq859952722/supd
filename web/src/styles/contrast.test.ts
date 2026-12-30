@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -73,6 +73,64 @@ describe('theme contrast WCAG AA (E-06-01)', () => {
         const fg = dark[k]
         expect(contrastRatio(fg, bg), `${k} (${fg} on ${bg})`).toBeGreaterThanOrEqual(4.5)
       }
+    }
+  })
+
+  it('inverse text on accent-warning background meets WCAG AA (>= 4.5:1) in both themes (E-06-01)', () => {
+    for (const [label, vars] of [['dark', dark], ['light', light]] as const) {
+      const fg = vars['--color-text-inverse']
+      const bg = vars['--color-accent-warning']
+      expect(fg, `${label} --color-text-inverse missing`).toBeTruthy()
+      expect(bg, `${label} --color-accent-warning missing`).toBeTruthy()
+      expect(
+        contrastRatio(fg, bg),
+        `${label} --color-text-inverse (${fg}) on --color-accent-warning (${bg})`,
+      ).toBeGreaterThanOrEqual(4.5)
+    }
+  })
+
+  it('forbids hardcoded non-dark Tailwind palette classes in business components (E-06-01)', () => {
+    const srcRoot = resolve(__dirname, '..')
+    // 显式棘轮豁免表（只降不升）：仅保留非主题语义的 Linux 发行版品牌识别色点
+    const PALETTE_ALLOWLIST: Record<string, { max: number; reason: string }> = {
+      'pages/Systems.tsx': {
+        max: 5,
+        reason: 'Linux 发行版品牌识别色点（Debian/Ubuntu/Alpine/Arch/默认），非主题语义色',
+      },
+    }
+    const paletteRe =
+      /\b(?:text|bg|border|ring|from|to|via|divide|fill|stroke)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d+\b/g
+
+    const offenders: string[] = []
+    const observedCounts: Record<string, number> = {}
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry)
+        const st = statSync(full)
+        if (st.isDirectory()) {
+          walk(full)
+        } else if (/\.(tsx|ts)$/.test(entry) && !entry.endsWith('.test.ts') && !entry.endsWith('.test.tsx')) {
+          const rel = relative(srcRoot, full).replace(/\\/g, '/')
+          const content = readFileSync(full, 'utf-8')
+          const matches = content.match(paletteRe) ?? []
+          if (matches.length > 0) {
+            observedCounts[rel] = matches.length
+            const allow = PALETTE_ALLOWLIST[rel]
+            if (!allow || matches.length > allow.max) {
+              offenders.push(`${rel} (${matches.length} hits: ${matches.join(', ')})`)
+            }
+          }
+        }
+      }
+    }
+    walk(srcRoot)
+    expect(offenders, `found forbidden hardcoded Tailwind palette classes: ${offenders.join('; ')}`).toEqual([])
+    // 棘轮下限校验：若豁免项数量下降，要求同步收紧 allowlist
+    for (const [rel, allow] of Object.entries(PALETTE_ALLOWLIST)) {
+      expect(
+        observedCounts[rel] ?? 0,
+        `${rel} palette count dropped below allowlist max (${allow.max}); tighten PALETTE_ALLOWLIST`,
+      ).toBe(allow.max)
     }
   })
 

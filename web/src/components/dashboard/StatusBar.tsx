@@ -52,9 +52,9 @@ function formatUptime(seconds: number): string {
 export function StatusBar() {
   const navigate = useNavigate()
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['supd-status'],
+    queryKey: QUERY_KEYS.SUPD_STATUS,
     queryFn: () => apiGet<SupdStatus>('/api/system/status', undefined, true),
-    refetchInterval: 10_000,
+    refetchInterval: REFETCH_INTERVAL.SUPD_STATUS,
   })
 
   // P-03-01: 获取服务列表用于健康度聚合（复用 services-list 缓存）

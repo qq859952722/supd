@@ -2,6 +2,7 @@ import { useState, useMemo, Fragment } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiDelete } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { toast } from '@/components/ui/Toast'
 import { Card, CardContent } from '@/components/ui/Card'
 import { Badge } from '@/components/ui/Badge'
@@ -114,14 +115,14 @@ export default function OrphansPage() {
   } | null>(null)
 
   const { data: orphanData, isLoading: orphanLoading, isFetching: orphanFetching, isError: orphanError, refetch: refetchOrphans } = useQuery({
-    queryKey: ['system-orphans'],
+    queryKey: QUERY_KEYS.ORPHANS_OVERVIEW,
     queryFn: () => apiGet<OrphanOverviewResponse>('/api/system/orphans', undefined, true),
     refetchInterval: 5_000,
   })
 
   // E-10-01 修复：同页接入存储水位、服务目录物理块占用、Top3 子目录、配额与即时刷新
   const { data: storageData, isFetching: storageFetching, isError: storageError, refetch: refetchStorage } = useQuery({
-    queryKey: ['system-storage'],
+    queryKey: QUERY_KEYS.SYSTEM_STORAGE,
     queryFn: () => apiGet<StorageOverviewResponse>('/api/system/storage', undefined, true),
     refetchInterval: activeTab === 'storage' ? 15_000 : false,
   })
@@ -131,7 +132,7 @@ export default function OrphansPage() {
       apiPost('/api/system/storage/refresh', service ? { service } : {}, true),
     onSuccess: () => {
       toast.success('存储占用刷新已完成')
-      queryClient.invalidateQueries({ queryKey: ['system-storage'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SYSTEM_STORAGE })
     },
     onError: (err: unknown) => toast.error(getErrorMessage(err, '刷新存储占用失败')),
   })
@@ -139,7 +140,7 @@ export default function OrphansPage() {
   const forceScanMutation = useMutation({
     mutationFn: () => apiGet<OrphanOverviewResponse>('/api/system/orphans?refresh=true', undefined, true),
     onSuccess: (data) => {
-      queryClient.setQueryData(['system-orphans'], data)
+      queryClient.setQueryData(QUERY_KEYS.ORPHANS_OVERVIEW, data)
       toast.success('已完成即时进程扫描')
     },
     onError: (err: unknown) => toast.error(getErrorMessage(err, '扫描失败')),
@@ -156,8 +157,8 @@ export default function OrphansPage() {
       } else {
         toast.warning(`清理完成（跳过 ${res.skipped} 个）`)
       }
-      queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
-      queryClient.invalidateQueries({ queryKey: ['supd-status'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.ORPHANS_OVERVIEW })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SUPD_STATUS })
     },
     onError: (err: unknown) => toast.error(getErrorMessage(err, '终止脱管进程失败')),
   })
@@ -167,7 +168,7 @@ export default function OrphansPage() {
       apiPost('/api/system/orphans/ignore', payload, true),
     onSuccess: (_data, vars) => {
       toast.success(vars.temporary ? '已加入本次运行期忽略' : `已将 ${vars.command} 加入永久命令白名单`)
-      queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.ORPHANS_OVERVIEW })
     },
     onError: (err: unknown) => toast.error(getErrorMessage(err, '设置忽略失败')),
   })
@@ -182,7 +183,7 @@ export default function OrphansPage() {
     },
     onSuccess: () => {
       toast.success('已取消豁免')
-      queryClient.invalidateQueries({ queryKey: ['system-orphans'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.ORPHANS_OVERVIEW })
     },
     onError: (err: unknown) => toast.error(getErrorMessage(err, '取消豁免失败')),
   })

@@ -448,12 +448,12 @@ export async function getOperationExecution(id: string): Promise<ExecutionDetail
 
 /** 删除单条执行记录（run 级联；关联通知 Topic 不受影响）。 */
 export async function deleteOperationExecution(id: string): Promise<{ ok: boolean }> {
-  return apiDelete<{ ok: boolean }>(`/api/operation-executions/${encodeURIComponent(id)}`)
+  return apiDelete<{ ok: boolean }>(`/api/operation-executions/${encodeURIComponent(id)}`, true)
 }
 
 /** 清空全部执行记录。 */
 export async function deleteAllOperationExecutions(): Promise<{ ok: boolean }> {
-  return apiDelete<{ ok: boolean }>('/api/operation-executions')
+  return apiDelete<{ ok: boolean }>('/api/operation-executions', true)
 }
 
 /** 通知主题行（GET /api/notifications/topics 数组元素）。 */
@@ -542,19 +542,19 @@ export async function getNotificationTopic(id: string, sinceSeq?: number, limit?
 }
 
 export async function markTopicRead(id: string): Promise<{ read_seq: number }> {
-  return apiPost<{ read_seq: number }>(`/api/notifications/topics/${encodeURIComponent(id)}/read`)
+  return apiPost<{ read_seq: number }>(`/api/notifications/topics/${encodeURIComponent(id)}/read`, undefined, true)
 }
 
 export async function markAllRead(): Promise<{ ok: boolean }> {
-  return apiPost<{ ok: boolean }>('/api/notifications/read-all')
+  return apiPost<{ ok: boolean }>('/api/notifications/read-all', undefined, true)
 }
 
 export async function deleteTopic(id: string): Promise<{ ok: boolean }> {
-  return apiDelete<{ ok: boolean }>(`/api/notifications/topics/${encodeURIComponent(id)}`)
+  return apiDelete<{ ok: boolean }>(`/api/notifications/topics/${encodeURIComponent(id)}`, true)
 }
 
 export async function clearAllTopics(): Promise<{ ok: boolean }> {
-  return apiDelete<{ ok: boolean }>('/api/notifications/topics')
+  return apiDelete<{ ok: boolean }>('/api/notifications/topics', true)
 }
 
 export async function pollNotificationChanges(epoch: string, sinceSeq: number, wait: number, signal?: AbortSignal): Promise<ChangesResult> {

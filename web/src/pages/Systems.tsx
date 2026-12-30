@@ -1,8 +1,9 @@
-import { useState, useMemo, useRef } from 'react'
+import { useState, useMemo, useRef, useEffect } from 'react'
 import { useNavigate } from 'react-router'
 import { useEscapeKey } from '@/hooks/useEscapeKey'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPut, apiPost, apiDelete } from '@/lib/api-client'
+import { ApiException, apiGet, apiPut, apiPost, apiDelete } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { useAuthStore } from '@/stores/auth'
 import { toast } from '@/components/ui/Toast'
 import { Card, CardContent } from '@/components/ui/Card'
@@ -102,7 +103,7 @@ export default function SystemsPage() {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
 
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
-    queryKey: ['virtual-systems'],
+    queryKey: QUERY_KEYS.VIRTUAL_SYSTEMS,
     queryFn: () => apiGet<VirtualSystemsResponse>('/api/systems', undefined, true),
   })
 
@@ -524,6 +525,35 @@ export default function SystemsPage() {
 // 创建虚拟系统弹窗：支持「上传压缩包」与「复制已有系统」
 // ============================================================================
 
+// E-03-03: 解析原生 XHR 非 2xx 响应并复用 ApiException 的统一错误码本地化映射
+export function parseXhrErrorMessage(status: number, responseText: string, fallback: string): string {
+  let localized: string | null = null
+  if (responseText) {
+    try {
+      const parsed = JSON.parse(responseText) as {
+        error?: { code?: string; message?: string }
+        code?: string
+        message?: string
+      }
+      const errObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed
+      if (errObj && (errObj.code || errObj.message)) {
+        const exc = new ApiException(status, {
+          code: errObj.code ?? '',
+          message: errObj.message ?? fallback,
+        })
+        localized = exc.message || fallback
+      }
+    } catch {
+      // 非 JSON 响应回退通用提示（保持无 return，符合 M3 守卫）
+    }
+  }
+  if (localized) return localized
+  if (status === 401) {
+    return new ApiException(401, { code: 'AUTH_INVALID', message: '' }).message
+  }
+  return `${fallback} (HTTP ${status})`
+}
+
 function CreateVirtualSystemModal({
   initialMode,
   initialCloneSource,
@@ -546,6 +576,17 @@ function CreateVirtualSystemModal({
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const xhrRef = useRef<XMLHttpRequest | null>(null)
+  const unmountedRef = useRef(false)
+
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      xhrRef.current?.abort()
+      xhrRef.current = null
+    }
+  }, [])
 
   // 复制模式状态
   const [srcName, setSrcName] = useState(initialCloneSource || existingSystems[0]?.name || '')
@@ -597,33 +638,42 @@ function CreateVirtualSystemModal({
     formData.append('file', selectedFile)
 
     const xhr = new XMLHttpRequest()
+    xhrRef.current = xhr
     xhr.open('POST', `/api/systems/import?name=${encodeURIComponent(cleanName)}`)
     const token = useAuthStore.getState().token
     if (token) {
       xhr.setRequestHeader('Authorization', `Bearer ${token}`)
     }
     xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
+      if (!unmountedRef.current && ev.lengthComputable) {
         setUploadProgress(Math.round((ev.loaded / ev.total) * 100))
       }
     }
     xhr.onload = () => {
+      xhrRef.current = null
+      if (unmountedRef.current) return
       setUploading(false)
       if (xhr.status >= 200 && xhr.status < 300) {
         toast.success(`虚拟系统 ${cleanName} 导入成功`)
         onCreated()
-      } else {
-        try {
-          const parsed = JSON.parse(xhr.responseText)
-          toast.error(parsed?.error?.message || `导入失败 (HTTP ${xhr.status})`)
-        } catch {
-          toast.error(`导入失败 (HTTP ${xhr.status})`)
-        }
+        return
       }
+      if (xhr.status === 401) {
+        useAuthStore.getState().logout()
+      }
+      toast.error(parseXhrErrorMessage(xhr.status, xhr.responseText, '导入失败'))
     }
     xhr.onerror = () => {
+      xhrRef.current = null
+      if (unmountedRef.current) return
       setUploading(false)
       toast.error('网络错误：上传中断')
+    }
+    xhr.onabort = () => {
+      xhrRef.current = null
+      if (!unmountedRef.current) {
+        setUploading(false)
+      }
     }
     xhr.send(formData)
   }
@@ -889,7 +939,9 @@ function EditVirtualSystemDrawer({
   const [description, setDescription] = useState(system.description ?? '')
   const [readonly, setReadonly] = useState(!!system.readonly)
   const [inheritNet, setInheritNet] = useState(system.inherit_host_net_files ?? true)
-  const [tmpfsSizeMB, setTmpfsSizeMB] = useState<number>(system.tmpfs_size_mb ?? 512)
+  const [tmpfsSizeDraft, setTmpfsSizeDraft] = useState<string>(
+    String(system.tmpfs_size_mb && system.tmpfs_size_mb > 0 ? system.tmpfs_size_mb : 512),
+  )
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>(() =>
     Object.entries(system.env ?? {}).map(([key, value]) => ({ key, value })),
   )
@@ -908,6 +960,12 @@ function EditVirtualSystemDrawer({
   })
 
   const handleSave = () => {
+    const trimmedTmpfs = tmpfsSizeDraft.trim()
+    const parsedTmpfs = trimmedTmpfs === '' ? Number.NaN : Number(trimmedTmpfs)
+    if (!Number.isInteger(parsedTmpfs) || parsedTmpfs < 16 || parsedTmpfs > 65536) {
+      toast.error('隔离 /tmp 内存盘容量上限必须为 16 ~ 65536 之间的整数')
+      return
+    }
     const envObj: Record<string, string> = {}
     for (const pair of envPairs) {
       const k = pair.key.trim()
@@ -917,7 +975,7 @@ function EditVirtualSystemDrawer({
       description: description.trim(),
       readonly,
       inherit_host_net_files: inheritNet,
-      tmpfs_size_mb: tmpfsSizeMB > 0 ? tmpfsSizeMB : 512,
+      tmpfs_size_mb: parsedTmpfs,
       env: envObj,
       mounts: mounts.filter((m) => {
         const parts = m.split(':')
@@ -1061,8 +1119,8 @@ function EditVirtualSystemDrawer({
                     type="number"
                     min={16}
                     max={65536}
-                    value={tmpfsSizeMB}
-                    onChange={(e) => setTmpfsSizeMB(Number(e.target.value) || 512)}
+                    value={tmpfsSizeDraft}
+                    onChange={(e) => setTmpfsSizeDraft(e.target.value)}
                   />
                   <p className="text-xs text-[var(--color-text-tertiary)]">
                     默认 512 MB，防止虚拟系统内复杂软件向 /tmp 写入大临时文件耗尽宿主机物理内存触发 OOM。

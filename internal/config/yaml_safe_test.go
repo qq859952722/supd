@@ -351,3 +351,83 @@ func TestYAMLSafeUnmarshalLargeDocument(t *testing.T) {
 		t.Fatalf("expected large flat document to parse, got error: %v", err)
 	}
 }
+
+func TestSafeParseNode_EnforcesLimits_H0101(t *testing.T) {
+	t.Run("normal_preserves_comments", func(t *testing.T) {
+		raw := []byte("# top header comment\nsettings:\n  log_level: info # inline comment\n")
+		node, err := SafeParseNode(raw, DefaultSafeYAMLOptions)
+		if err != nil {
+			t.Fatalf("SafeParseNode valid failed: %v", err)
+		}
+		if node == nil || node.Kind != yaml.DocumentNode || len(node.Content) == 0 || node.Content[0].Kind != yaml.MappingNode {
+			t.Fatalf("unexpected root node: %+v", node)
+		}
+		out, err := yaml.Marshal(node)
+		if err != nil {
+			t.Fatalf("yaml.Marshal failed: %v", err)
+		}
+		if !strings.Contains(string(out), "top header comment") || !strings.Contains(string(out), "inline comment") {
+			t.Fatalf("expected comments preserved, got:\n%s", string(out))
+		}
+	})
+
+	t.Run("empty_comment_only_returns_zero_kind", func(t *testing.T) {
+		node, err := SafeParseNode([]byte("# only comment\n"), DefaultSafeYAMLOptions)
+		if err != nil {
+			t.Fatalf("SafeParseNode empty failed: %v", err)
+		}
+		if node == nil || node.Kind != 0 {
+			t.Fatalf("expected Kind==0 for comment-only YAML, got %+v", node)
+		}
+	})
+
+	t.Run("depth_exceeded", func(t *testing.T) {
+		var sb strings.Builder
+		for i := 0; i < 105; i++ {
+			sb.WriteString(strings.Repeat("  ", i) + "k:\n")
+		}
+		sb.WriteString(strings.Repeat("  ", 105) + "v: 1\n")
+		if _, err := SafeParseNode([]byte(sb.String()), DefaultSafeYAMLOptions); err == nil {
+			t.Fatal("expected depth exceeded error")
+		}
+	})
+
+	t.Run("aliases_exceeded", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("base: &base [1, 2]\nitems:\n")
+		for i := 0; i < 55; i++ {
+			sb.WriteString("  - *base\n")
+		}
+		if _, err := SafeParseNode([]byte(sb.String()), DefaultSafeYAMLOptions); err == nil {
+			t.Fatal("expected alias limit error")
+		}
+	})
+
+	t.Run("yaml_bomb_rejected", func(t *testing.T) {
+		bomb := []byte(`
+a: &a ["x", "x", "x", "x", "x", "x", "x", "x", "x", "x"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
+`)
+		if _, err := SafeParseNode(bomb, DefaultSafeYAMLOptions); err == nil {
+			t.Fatal("expected YAML bomb error")
+		}
+	})
+
+	t.Run("multi_document_rejected", func(t *testing.T) {
+		multi := []byte("a: 1\n---\nb: 2\n")
+		if _, err := SafeParseNode(multi, DefaultSafeYAMLOptions); err == nil {
+			t.Fatal("expected multi-document error")
+		}
+	})
+
+	t.Run("custom_tag_rejected", func(t *testing.T) {
+		badTag := []byte("x: !!python/object/apply:os.system ['echo pwn']\n")
+		if _, err := SafeParseNode(badTag, DefaultSafeYAMLOptions); err == nil {
+			t.Fatal("expected custom tag error")
+		}
+	})
+}

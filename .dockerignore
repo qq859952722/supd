@@ -23,6 +23,7 @@ docs/
 # IDE
 .vscode
 .idea
+.workbuddy/
 *.swp
 *.swo
 

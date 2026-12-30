@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
@@ -183,5 +184,48 @@ func TestVirtualSystemHTTPAPI(t *testing.T) {
 	}
 	if imported.Name != "uploaded-deb" || imported.OSID != "debian" || imported.OSName != "Debian GNU/Linux 12 (bookworm)" {
 		t.Fatalf("unexpected imported system: %+v", imported)
+	}
+}
+
+// TestVirtualSystem_RejectsNameOver64Chars_K0501 验证 K-05-01：
+// API ImportSystem / CloneSystem / UpdateSystem 统一拒绝超过 64 字符的虚拟系统名（返回 400）。
+func TestVirtualSystem_RejectsNameOver64Chars_K0501(t *testing.T) {
+	baseDir := t.TempDir()
+	sysDir := filepath.Join(baseDir, "systems", "deb")
+	if err := os.MkdirAll(filepath.Join(sysDir, "rootfs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sysDir, "system.yaml"), []byte("name: deb\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	disc := watch.NewDiscovery(baseDir, "").Scan()
+	srv := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
+	srv.SetVirtualSystemProvider(&CoreVirtualSystemProvider{BaseDir: baseDir, Discovery: disc})
+
+	longName := "a" + strings.Repeat("b", 64) // 65 chars
+
+	// 1. CloneSystem -> 400
+	cloneReq := httptest.NewRequest(http.MethodPost, "/api/systems/deb/clone", bytes.NewBufferString(`{"target_name":"`+longName+`"}`))
+	rr := httptest.NewRecorder()
+	srv.router.ServeHTTP(rr, cloneReq)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("POST clone with 65-char target_name: status=%d want 400 body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 2. ImportSystem (raw body) -> 400
+	impReq := httptest.NewRequest(http.MethodPost, "/api/systems/import?name="+longName, bytes.NewBufferString("dummy"))
+	rr = httptest.NewRecorder()
+	srv.router.ServeHTTP(rr, impReq)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("POST import with 65-char name: status=%d want 400 body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 3. UpdateSystem -> 400
+	updReq := httptest.NewRequest(http.MethodPut, "/api/systems/"+longName, bytes.NewBufferString(`{"description":"x"}`))
+	rr = httptest.NewRecorder()
+	srv.router.ServeHTTP(rr, updReq)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("PUT update with 65-char name: status=%d want 400 body=%s", rr.Code, rr.Body.String())
 	}
 }

@@ -62,20 +62,28 @@ func IsSensitive(name string) bool {
 	return false
 }
 
+// validateEnvKeyValue 统一校验环境变量键值合法性（供 ValidateEnv 与 ValidateSystem 共享，K-05-01）。
+func validateEnvKeyValue(k, v string) error {
+	if strings.TrimSpace(k) == "" {
+		return fmt.Errorf("env: key must not be empty")
+	}
+	if strings.ContainsRune(k, '=') || strings.ContainsRune(k, 0) {
+		return fmt.Errorf("env: key %q contains invalid character ('=' or NUL)", k)
+	}
+	if strings.ContainsRune(v, 0) {
+		return fmt.Errorf("env: value for key %q contains NUL byte", k)
+	}
+	return nil
+}
+
 // ValidateEnv 校验环境变量键名合法性（K-05-001 修复：拒绝空键、含 '=' 或 NUL 字节）。
 func ValidateEnv(ef *EnvFile) error {
 	if ef == nil {
 		return nil
 	}
 	for k, v := range ef.Env {
-		if strings.TrimSpace(k) == "" {
-			return fmt.Errorf("env: key must not be empty")
-		}
-		if strings.ContainsRune(k, '=') || strings.ContainsRune(k, 0) {
-			return fmt.Errorf("env: key %q contains invalid character ('=' or NUL)", k)
-		}
-		if strings.ContainsRune(v.Value, 0) {
-			return fmt.Errorf("env: value for key %q contains NUL byte", k)
+		if err := validateEnvKeyValue(k, v.Value); err != nil {
+			return err
 		}
 	}
 	return nil

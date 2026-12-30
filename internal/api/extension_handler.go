@@ -218,9 +218,8 @@ func (s *Server) handleCreateExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var meta config.ExtensionMeta
-	rawBody, err := decodeJSONBodyWithRaw(r, &meta)
-	if err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	rawBody, ok := decodeJSONBodyWithRawLimit(w, r, &meta, MaxConfigSize)
+	if !ok {
 		return
 	}
 
@@ -268,21 +267,10 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 	}
 	serviceQuery := strings.TrimSpace(r.URL.Query().Get("service"))
 
-	// D-07-001 修复：先读取原始请求体，部分更新时深拷贝现有配置并叠加全部传入字段后校验；超限返回 413
-	r.Body = http.MaxBytesReader(w, r.Body, settingsMaxBodyBytes)
-	rawBody, err := io.ReadAll(r.Body)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if stderrors.As(err, &maxErr) {
-			respondError(w, errors.ErrFileTooLarge, "request body too large")
-			return
-		}
-		respondError(w, errors.ErrInvalidRequest, "failed to read request body: "+err.Error())
-		return
-	}
+	// D-07-001 / D-06-01：先读取受限原始请求体，部分更新时深拷贝现有配置并叠加全部传入字段后校验；超限返回 413
 	var meta config.ExtensionMeta
-	if err := json.Unmarshal(rawBody, &meta); err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	rawBody, ok := decodeJSONBodyWithRawLimit(w, r, &meta, settingsMaxBodyBytes)
+	if !ok {
 		return
 	}
 
@@ -440,8 +428,7 @@ func (s *Server) handleSaveExtensionEnv(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var envFile config.EnvFile
-	if err := decodeJSONBody(r, &envFile); err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	if !decodeJSONBodyLimit(w, r, &envFile, MaxConfigSize, false) {
 		return
 	}
 	if envFile.Env == nil {
@@ -493,9 +480,8 @@ func (s *Server) handleRunExtension(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req RunExtensionRequest
-	// N-01-001 修复：RunExtension 允许空 body（用户可使用默认 action 运行）
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !stderrors.Is(err, io.EOF) {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	// N-01-001 / D-06-01：RunExtension 允许空 body（用户可使用默认 action 运行）并限制 1MB 上限
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, true) {
 		return
 	}
 
@@ -663,19 +649,9 @@ func validateExtensionForExport(extDir, metaPath, entryRoot, finalExtDir string)
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("entry is not a regular file: %s", meta.Entry)
 	}
-	if envPath := filepath.Join(extDir, "env.yaml"); true {
-		if _, err := os.Stat(envPath); err == nil {
-			var env config.EnvFile
-			data, readErr := os.ReadFile(envPath)
-			if readErr != nil {
-				return fmt.Errorf("read env.yaml: %w", readErr)
-			}
-			if err := config.StrictUnmarshal(data, &env, config.DefaultSafeYAMLOptions); err != nil {
-				return fmt.Errorf("parse env.yaml: %w", err)
-			}
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("stat env.yaml: %w", err)
-		}
+	// D-07-02：对称校验扩展 env.yaml（普通文件 + StrictUnmarshal + config.ValidateEnv）
+	if err := validateOptionalEnvFile(filepath.Join(extDir, "env.yaml")); err != nil {
+		return err
 	}
 	return nil
 }
@@ -709,6 +685,12 @@ func (s *Server) handleImportExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+
+	service := strings.TrimSpace(r.FormValue("service"))
+	if service != "" && !isValidServiceName(service) {
+		respondError(w, errors.ErrInvalidRequest, "invalid service name")
+		return
+	}
 
 	// 从压缩包提取 meta.yaml / meta.yml（basename 匹配，可能含子目录下的清单文件）
 	fileContents, err := archive.FileContentFromArchive(file, config.ExtensionMetaFileNames)
@@ -766,10 +748,19 @@ func (s *Server) handleImportExtension(w http.ResponseWriter, r *http.Request) {
 	resp := ExtensionImportPreviewResponse{
 		Name:       meta.Name,
 		ArchiveVer: meta.Version,
+		Service:    service,
 	}
-	if existing, ok := s.extProvider.GetExtension(meta.Name); ok {
-		resp.ExistsLocal = true
-		resp.LocalVer = existing.Version
+	if service != "" {
+		if existing, ok := s.extProvider.GetExtensionForService(service, meta.Name); ok {
+			resp.ExistsLocal = true
+			resp.LocalVer = existing.Version
+		}
+	} else {
+		// F-07-01：全局导入预览仅比对全局扩展命名空间，避免命中其他服务的同名扩展（existing.Service != ""）引发跨作用域误判
+		if existing, ok := s.extProvider.GetExtension(meta.Name); ok && existing.Service == "" {
+			resp.ExistsLocal = true
+			resp.LocalVer = existing.Version
+		}
 	}
 
 	respondJSON(w, http.StatusOK, resp)
@@ -811,7 +802,7 @@ func (s *Server) handleImportExtensionConfirm(w http.ResponseWriter, r *http.Req
 			errors.FieldError{Field: "name", Message: "extension name is required"})
 		return
 	}
-	service := r.FormValue("service")
+	service := strings.TrimSpace(r.FormValue("service"))
 
 	// 安全校验扩展名（防路径穿越）— 扩展名格式与服务名一致 ^[a-z][a-z0-9-]*$
 	safeName := SanitizeFilename(name)
@@ -1025,9 +1016,8 @@ func (s *Server) handleCreateServiceExtension(w http.ResponseWriter, r *http.Req
 	}
 
 	var meta config.ExtensionMeta
-	rawBody, err := decodeJSONBodyWithRaw(r, &meta)
-	if err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	rawBody, ok := decodeJSONBodyWithRawLimit(w, r, &meta, MaxConfigSize)
+	if !ok {
 		return
 	}
 
@@ -1074,9 +1064,8 @@ func (s *Server) handleUpdateServiceExtension(w http.ResponseWriter, r *http.Req
 	}
 
 	var meta config.ExtensionMeta
-	rawBody, err := decodeJSONBodyWithRaw(r, &meta)
-	if err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	rawBody, ok := decodeJSONBodyWithRawLimit(w, r, &meta, MaxConfigSize)
+	if !ok {
 		return
 	}
 	if meta.Name != extName {
@@ -1155,8 +1144,7 @@ func (s *Server) handleSaveServiceExtensionEnv(w http.ResponseWriter, r *http.Re
 	}
 
 	var envFile config.EnvFile
-	if err := decodeJSONBody(r, &envFile); err != nil {
-		respondError(w, errors.ErrInvalidRequest, err.Error())
+	if !decodeJSONBodyLimit(w, r, &envFile, MaxConfigSize, false) {
 		return
 	}
 	if envFile.Env == nil {
@@ -1189,9 +1177,8 @@ func (s *Server) handleRunServiceExtension(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req RunExtensionRequest
-	// N-01-001 修复：RunExtension 允许空 body（用户可使用默认 action 运行）
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !stderrors.Is(err, io.EOF) {
-		respondError(w, errors.ErrInvalidRequest, "invalid request body")
+	// N-01-001 / D-06-01：RunExtension 允许空 body（用户可使用默认 action 运行）并限制 1MB 上限
+	if !decodeJSONBodyLimit(w, r, &req, MaxConfigSize, true) {
 		return
 	}
 

@@ -1,10 +1,14 @@
 package api
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/supdorg/supd/internal/config"
 )
 
 // TestSearchServiceLogs_Boundary1000_AtExactly1000Lines
@@ -132,4 +136,77 @@ func TestSearchServiceLogs_Boundary1000_MixedMatchLines(t *testing.T) {
 			t.Errorf("line %d should contain 'match' keyword, got: %q", i, line)
 		}
 	}
+}
+
+// TestHandleSearchLogs_TimeFilterBeforeLimit_G0101 验证 G-01-01：
+// 旧日志在 since 之前已累积超过 limit 条关键字匹配时，新时间窗口内的真实匹配行不得被截断丢弃；
+// 同时验证未实现 filteredLogSearchProvider 的 Mock Provider 仍回退后置过滤。
+func TestHandleSearchLogs_TimeFilterBeforeLimit_G0101(t *testing.T) {
+	t.Run("file_log_provider_filters_before_limit", func(t *testing.T) {
+		logDir := t.TempDir()
+		svcLogDir := filepath.Join(logDir, "services", "svc1")
+		if err := os.MkdirAll(svcLogDir, 0755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+
+		var sb strings.Builder
+		for i := 0; i < 50; i++ {
+			sb.WriteString("[2026-01-01T10:00:00Z] [error] old ERROR line\n")
+		}
+		for i := 0; i < 5; i++ {
+			sb.WriteString("[2026-01-02T12:00:00.123Z] [error] new ERROR line\n")
+		}
+		sb.WriteString("unstructured ERROR stack continuation\n")
+		sb.WriteString("[2026-01-03T00:00:01Z] [error] future ERROR line\n")
+
+		if err := os.WriteFile(filepath.Join(svcLogDir, "current"), []byte(sb.String()), 0644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		srv := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
+		srv.logProvider = &FileLogProvider{LogDir: logDir}
+
+		rec := doAPICall(t, srv, http.MethodGet,
+			"/api/services/svc1/logs/search?q=ERROR&since=2026-01-02T00:00:00Z&until=2026-01-02T23:59:59Z&limit=20", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp LogSearchResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if resp.Total != 6 || len(resp.Lines) != 6 {
+			t.Fatalf("got total=%d len=%d, want 6 (5 new + 1 unstructured); lines=%+v", resp.Total, len(resp.Lines), resp.Lines)
+		}
+		for _, ll := range resp.Lines {
+			if strings.Contains(ll.Content, "old ERROR") || strings.Contains(ll.Content, "future ERROR") {
+				t.Fatalf("unexpected out-of-window line returned: %q", ll.Content)
+			}
+		}
+	})
+
+	t.Run("mock_provider_fallback_still_filters_time_range", func(t *testing.T) {
+		srv := NewServer(&config.Config{Settings: config.Settings{AuthMode: "none"}})
+		srv.logProvider = &fakeLogProvider{
+			search: []string{
+				"[2026-01-01T10:00:00Z] [error] old ERROR",
+				"[2026-01-02T12:00:00Z] [error] in-window ERROR",
+				"plain ERROR continuation",
+				"[2026-01-03T10:00:00Z] [error] future ERROR",
+			},
+		}
+
+		rec := doAPICall(t, srv, http.MethodGet,
+			"/api/services/svc1/logs/search?q=ERROR&since=2026-01-02T00:00:00Z&until=2026-01-02T23:59:59Z&limit=20", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp LogSearchResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if resp.Total != 2 || len(resp.Lines) != 2 {
+			t.Fatalf("fallback got total=%d len=%d, want 2; lines=%+v", resp.Total, len(resp.Lines), resp.Lines)
+		}
+	})
 }

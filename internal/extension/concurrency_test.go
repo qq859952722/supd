@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -1441,5 +1442,188 @@ func TestTrackerKeyServiceIsolation_RemoveOnlyTargetService(t *testing.T) {
 	}
 	if again := mgr.GetTracker("svcB", "ext", "run", PolicyParallel, 0); again != tb {
 		t.Fatal("svcB tracker must remain untouched")
+	}
+}
+
+// TestActionTracker_DebounceCancelWhileRunningWaitsForRealResult 验证 B-05-01：
+// debounce 到期且任务已进入 execute 后，取消 parentCtx 必须等待 execute 完成收尾并返回真实终态，
+// 不得提前返回 TaskCanceled 丢失 TaskKilled / ExitCode 等终态字段。
+func TestActionTracker_DebounceCancelWhileRunningWaitsForRealResult(t *testing.T) {
+	tracker := NewActionTracker(PolicyDebounce, 20)
+	defer tracker.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	started := make(chan struct{})
+	execFinished := make(chan struct{})
+	done := make(chan struct {
+		res *RunResult
+		err error
+	}, 1)
+
+	go func() {
+		res, err := tracker.Apply(ctx, "run-deb-running", func(execCtx context.Context) (*RunResult, error) {
+			close(started)
+			<-execCtx.Done()
+			// 模拟 SIGTERM -> SIGKILL 收尾耗时
+			time.Sleep(50 * time.Millisecond)
+			close(execFinished)
+			return &RunResult{
+				RunID:     "run-deb-running",
+				State:     TaskKilled,
+				ExitCode:  -1,
+				ResultMsg: "killed",
+			}, nil
+		})
+		done <- struct {
+			res *RunResult
+			err error
+		}{res: res, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("debounce task did not start in time")
+	}
+
+	cancel()
+
+	select {
+	case got := <-done:
+		select {
+		case <-execFinished:
+		default:
+			t.Fatal("Apply returned before execute finished cleanup")
+		}
+		if got.err != nil {
+			t.Fatalf("unexpected err: %v", got.err)
+		}
+		if got.res == nil || got.res.State != TaskKilled || got.res.ExitCode != -1 || got.res.ResultMsg != "killed" {
+			t.Fatalf("got result %+v, want TaskKilled / ExitCode=-1 / ResultMsg=killed", got.res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Apply did not return after execute finished")
+	}
+}
+
+// TestActionTracker_DebounceSameRunIDConcurrentCancelNoDeadlock 验证 B-05-01：
+// 两个并发调用共享同一 runID 时，后者替换前者后前者立刻取消 parentCtx，
+// 前者不得按 runID 字符串误删后者的 debouncePending 导致后者永久死锁。
+func TestActionTracker_DebounceSameRunIDConcurrentCancelNoDeadlock(t *testing.T) {
+	const rounds = 30
+	for i := 0; i < rounds; i++ {
+		tracker := NewActionTracker(PolicyDebounce, 30)
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		doneA := make(chan *RunResult, 1)
+		go func() {
+			res, _ := tracker.Apply(ctxA, "same-run", func(ctx context.Context) (*RunResult, error) {
+				return &RunResult{RunID: "same-run", State: TaskSuccess, ResultMsg: "A"}, nil
+			})
+			doneA <- res
+		}()
+
+		// 等待 A 挂入 debouncePending
+		deadline := time.Now().Add(time.Second)
+		for !tracker.HasRunning() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if !tracker.HasRunning() {
+			cancelA()
+			tracker.Stop()
+			t.Fatalf("round %d: A did not enter debouncePending", i)
+		}
+
+		// B 使用相同 runID 替换 A；同时取消 A 的 parentCtx 制造 <-resultCh 与 <-parentCtx.Done() 竞争
+		doneB := make(chan *RunResult, 1)
+		go func() {
+			res, _ := tracker.Apply(context.Background(), "same-run", func(ctx context.Context) (*RunResult, error) {
+				if ctx.Err() != nil {
+					return &RunResult{RunID: "same-run", State: TaskCanceled, ResultMsg: "unexpectedly canceled"}, ctx.Err()
+				}
+				return &RunResult{RunID: "same-run", State: TaskSuccess, ResultMsg: "B"}, nil
+			})
+			doneB <- res
+		}()
+		cancelA()
+
+		select {
+		case resA := <-doneA:
+			if resA == nil || resA.State != TaskCanceled {
+				tracker.Stop()
+				t.Fatalf("round %d: A got %+v, want TaskCanceled", i, resA)
+			}
+		case <-time.After(1 * time.Second):
+			tracker.Stop()
+			t.Fatalf("round %d: A deadlocked", i)
+		}
+
+		select {
+		case resB := <-doneB:
+			if resB == nil || resB.State != TaskSuccess || resB.ResultMsg != "B" {
+				tracker.Stop()
+				t.Fatalf("round %d: B got %+v, want TaskSuccess(B)", i, resB)
+			}
+		case <-time.After(1 * time.Second):
+			tracker.Stop()
+			t.Fatalf("round %d: B deadlocked (likely cleared by A matching same runID)", i)
+		}
+
+		tracker.Stop()
+	}
+}
+
+// TestActionTracker_DebounceCancelWhilePendingReturnsImmediately 验证 B-05-01：
+// 仍在防抖等待期取消 parentCtx 时立即返回 TaskCanceled，且 execute 永不被调用。
+func TestActionTracker_DebounceCancelWhilePendingReturnsImmediately(t *testing.T) {
+	tracker := NewActionTracker(PolicyDebounce, 5000)
+	defer tracker.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var executed atomic.Int32
+	done := make(chan struct {
+		res *RunResult
+		err error
+	}, 1)
+
+	go func() {
+		res, err := tracker.Apply(ctx, "run-deb-pending", func(execCtx context.Context) (*RunResult, error) {
+			executed.Add(1)
+			return &RunResult{RunID: "run-deb-pending", State: TaskSuccess}, nil
+		})
+		done <- struct {
+			res *RunResult
+			err error
+		}{res: res, err: err}
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for !tracker.HasRunning() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !tracker.HasRunning() {
+		cancel()
+		t.Fatal("task did not enter debouncePending")
+	}
+
+	cancel()
+
+	select {
+	case got := <-done:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", got.err)
+		}
+		if got.res == nil || got.res.State != TaskCanceled {
+			t.Fatalf("res = %+v, want TaskCanceled", got.res)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Apply did not return promptly when canceled during debounce wait")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if executed.Load() != 0 {
+		t.Fatalf("execute called %d times, want 0", executed.Load())
 	}
 }

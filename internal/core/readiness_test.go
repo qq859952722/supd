@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,6 +78,45 @@ func TestNotifyChecker_Timeout(t *testing.T) {
 
 	if err := checker.Check(ctx); err == nil {
 		t.Error("Check should return error on timeout")
+	}
+}
+
+// TestNotifyChecker_CloseWriterCloseWriterFdConcurrentNoRace 验证 C-04-01：
+// 并发调用 WriterFd() / CloseWriter() / Close() 零 Data Race。
+func TestNotifyChecker_CloseWriterCloseWriterFdConcurrentNoRace(t *testing.T) {
+	cfg := &config.ReadinessConfig{
+		Type:            "fd_notify",
+		Fd:              3,
+		IntervalSeconds: 1,
+		TimeoutSeconds:  1,
+	}
+
+	for i := 0; i < 50; i++ {
+		checker, err := NewNotifyChecker(cfg)
+		if err != nil {
+			t.Fatalf("round %d: NewNotifyChecker: %v", i, err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = checker.WriterFd()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = checker.CloseWriter()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = checker.Close()
+		}()
+		close(start)
+		wg.Wait()
+		_ = checker.Close()
 	}
 }
 

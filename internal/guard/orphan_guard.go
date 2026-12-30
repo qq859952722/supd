@@ -215,6 +215,7 @@ func NewOrphanGuard(baseDir string, cfg config.OrphanGuardConfig, snapEngine *Pr
 	env := DetectRuntimeEnv()
 	myPID := os.Getpid()
 	myPGID, _ := syscall.Getpgid(myPID)
+	cfg.IgnoreCommands = append([]string(nil), cfg.IgnoreCommands...)
 	g := &OrphanGuard{
 		baseDir:       baseDir,
 		supdPID:       myPID,
@@ -347,6 +348,7 @@ func (g *OrphanGuard) IsActive() bool {
 
 // UpdateConfig 运行期热更新孤儿治理配置，无需重启 supd。
 func (g *OrphanGuard) UpdateConfig(cfg config.OrphanGuardConfig) {
+	cfg.IgnoreCommands = append([]string(nil), cfg.IgnoreCommands...)
 	g.mu.Lock()
 	g.cfg = cfg
 	g.recomputeActiveLocked()

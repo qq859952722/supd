@@ -138,6 +138,9 @@ func validateService(sc *ServiceConfig) error {
 		if !serviceNameRegex.MatchString(sc.System) {
 			return fmt.Errorf("system: invalid value %q, must match ^[a-z][a-z0-9-]*$", sc.System)
 		}
+		if len(sc.System) > 64 {
+			return fmt.Errorf("system: length %d exceeds max 64 characters", len(sc.System))
+		}
 		if sc.Runtime != "" {
 			return fmt.Errorf("system and runtime are mutually exclusive: outer runtime %q is not visible inside virtual system %q", sc.Runtime, sc.System)
 		}

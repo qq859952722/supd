@@ -21,6 +21,10 @@ const maxNotificationsPerTopic = 500
 var ErrTopicNotFound = errors.New("topic not found")
 var errRunNotFound = errors.New("operation run not found")
 
+// errLateNotificationDropped 标识操作 Topic 不存在或已关闭时主动丢弃迟到通知（A-10-02）。
+// 该错误仅用于通知 writer.execute 跳过 GlobalSeq 推进与 recordSuccess，不计入存储故障。
+var errLateNotificationDropped = errors.New("late notification dropped")
+
 func newAuthoritativeCommand(run func(db *sql.DB) error) *command {
 	return &command{run: run, result: make(chan error, 1), bumpSeq: true}
 }
@@ -279,7 +283,7 @@ func ensureDefaultTopic(tx *sql.Tx, kind, sourceName string) (string, error) {
 // TryAppendToOperationTopic 在单写者事务内校验操作 Topic 存在且未关闭后追加通知，完全非阻塞（A-10-01）。
 // 消除 stdout reader goroutine 中的同步 DB 查询，同时消除查后关闭的 TOCTOU。
 func (s *Store) TryAppendToOperationTopic(executionID string, in NotificationInput, onLate func()) bool {
-	c := &command{result: make(chan error, 1), bumpSeq: true}
+	c := &command{bumpSeq: true}
 	c.run = func(db *sql.DB) error {
 		tx, err := db.Begin()
 		if err != nil {
@@ -302,7 +306,7 @@ func (s *Store) TryAppendToOperationTopic(executionID string, in NotificationInp
 				if onLate != nil {
 					onLate()
 				}
-				return nil
+				return errLateNotificationDropped
 			}
 			return err
 		}
@@ -310,7 +314,7 @@ func (s *Store) TryAppendToOperationTopic(executionID string, in NotificationInp
 			if onLate != nil {
 				onLate()
 			}
-			return nil
+			return errLateNotificationDropped
 		}
 		in.TopicID = topicID
 		if err := appendInTx(tx, in); err != nil {

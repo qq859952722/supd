@@ -117,7 +117,7 @@ const (
 
 	// 任务相关
 	// MsgRunNotFound RUN_NOT_FOUND 默认消息
-	MsgRunNotFound = "run not found; 请使用 GET /api/runs 查看任务列表"
+	MsgRunNotFound = "run not found; 请使用 GET /api/extensions/runs 查看任务列表"
 	// MsgRunAlreadyDone RUN_ALREADY_DONE 默认消息
 	MsgRunAlreadyDone = "run already done; 任务已完成，无法取消"
 

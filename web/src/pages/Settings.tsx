@@ -2,17 +2,22 @@
 // 单页滚动 + 左侧分段锚点导航（不用 tab），覆盖 config.yaml 全部字段
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useLocation } from 'react-router'
 import { apiGet, apiPut, apiPost, apiDelete, apiUpload, apiFetchRaw } from '@/lib/api-client'
+import { QUERY_KEYS, invalidateAfterReload } from '@/lib/query-keys'
 import { toast } from '@/components/ui/Toast'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from '@/components/ui/Dialog'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { SkeletonCard } from '@/components/ui/Skeleton'
 import { TokenManager } from '@/components/settings/TokenManager'
 import { EnvEditorDialog } from '@/components/settings/EnvEditor'
 import { t } from '@/lib/i18n'
-import { Save, Plus, Trash2, Info, AlertTriangle, Upload, Loader2, RefreshCw } from 'lucide-react'
+import { Save, Plus, Trash2, Info, AlertTriangle, Upload, Loader2, RefreshCw, X } from 'lucide-react'
 import { useState, useEffect, useRef } from 'react'
 import { getErrorMessage } from '@/lib/error-utils'
 import type { OrphanGuardConfig, StorageGuardConfig } from '@/types/guard'
@@ -55,7 +60,24 @@ export interface SettingsData {
   }
 }
 
-// F-06-002 / F-06-01：保存前跨字段联动校验（纯函数，供 SettingsPage 与单测共享）
+function checkIntRange(
+  value: number | undefined,
+  label: string,
+  min: number,
+  max?: number,
+): { level: 'error'; message: string } | null {
+  if (value === undefined) return null
+  if (Number.isNaN(value) || !Number.isInteger(value)) {
+    return { level: 'error', message: `${label}必须为有效整数` }
+  }
+  if (value < min || (max !== undefined && value > max)) {
+    const rangeMsg = max !== undefined ? `必须在 ${min} ~ ${max} 之间` : `必须 >= ${min}`
+    return { level: 'error', message: `${label}${rangeMsg}（当前: ${value}）` }
+  }
+  return null
+}
+
+// F-06-002 / F-06-01 / E-03-03 / K-04-01：保存前全量字段与跨字段联动校验（纯函数，供 SettingsPage 与单测共享）
 export function validateSettingsBeforeSave(
   formState: Partial<SettingsData>,
   authTokenConfigured: boolean,
@@ -66,6 +88,22 @@ export function validateSettingsBeforeSave(
       message: '当前认证模式为 always_token 但尚未配置 Token，保存后将无法访问 API。请先在下方"Token 管理"生成 Token。',
     }
   }
+
+  // K-04-01：8 个通用正数配置项禁止显式填 0 或空值（NaN），防止被后端默认值静默覆盖
+  const positiveChecks: Array<{ level: 'error'; message: string } | null> = [
+    checkIntRange(formState.log_max_size_mb, '单个日志文件最大大小', 1, 1024),
+    checkIntRange(formState.log_max_files, '日志文件最大数量', 1, 100),
+    checkIntRange(formState.shutdown_grace_seconds, '关闭宽限期', 1, 300),
+    checkIntRange(formState.extension_default_timeout_seconds, '扩展默认超时', 1, 1799),
+    checkIntRange(formState.extension_hard_limit_seconds, '扩展硬性超时上限', 1, 1800),
+    checkIntRange(formState.run_history_retention_seconds, '运行历史保留时长', 60, 2592000),
+    checkIntRange(formState.file_history_versions, '文件历史版本保留数', 1, 200),
+    checkIntRange(formState.max_upload_size_mb, '最大上传文件大小', 1, 1024),
+  ]
+  for (const err of positiveChecks) {
+    if (err) return err
+  }
+
   // F-06-01 修复：前后端一致的跨字段联动校验（后端要求 hardLimit > defTimeout）
   const defTimeout = formState.extension_default_timeout_seconds ?? 600
   const hardLimit = formState.extension_hard_limit_seconds ?? 1800
@@ -75,6 +113,83 @@ export function validateSettingsBeforeSave(
       message: `扩展硬性超时上限必须大于默认超时 (${defTimeout}s) 且 <= 1800s`,
     }
   }
+
+  // 默认重启策略校验（对齐 internal/config/validate.go:validateRestartDefaults）
+  const restart = formState.defaults?.restart
+  if (restart) {
+    const restartChecks: Array<{ level: 'error'; message: string } | null> = [
+      checkIntRange(restart.backoff_ms, '退避初始时间', 1, 60000),
+      checkIntRange(restart.max_backoff_ms, '退避最大时间', 1, 300000),
+      checkIntRange(restart.multiplier, '退避倍率', 1, 10),
+      checkIntRange(restart.max_retries, '最大重试次数', 0, 100),
+      checkIntRange(restart.reset_after_seconds, '重置计数时间', 0, 86400),
+    ]
+    for (const err of restartChecks) {
+      if (err) return err
+    }
+    const backoff = restart.backoff_ms ?? 1000
+    const maxBackoff = restart.max_backoff_ms ?? 30000
+    if (maxBackoff < backoff) {
+      return {
+        level: 'error',
+        message: `退避最大时间 (${maxBackoff}ms) 必须 >= 退避初始时间 (${backoff}ms)`,
+      }
+    }
+  }
+
+  // 容器进程治理校验（对齐 internal/config/validate.go:validateOrphanGuardSettings & ValidateOrphanIgnoreCommands）
+  const og = formState.orphan_guard
+  if (og) {
+    if (og.scan_interval_seconds !== undefined) {
+      const scanVal = og.scan_interval_seconds
+      if (Number.isNaN(scanVal) || !Number.isInteger(scanVal)) {
+        return { level: 'error', message: '巡检频率必须为有效整数' }
+      }
+      if (scanVal !== 0 && (scanVal < 10 || scanVal > 3600)) {
+        return {
+          level: 'error',
+          message: `巡检频率必须为 0（自适应）或 10 ~ 3600 秒之间（当前: ${scanVal}）`,
+        }
+      }
+    }
+    const ogChecks: Array<{ level: 'error'; message: string } | null> = [
+      checkIntRange(og.grace_period_seconds, '自动清理前宽限观察期', 5, 3600),
+      checkIntRange(og.confirm_seconds, '二次确认延迟', 1, 30),
+      checkIntRange(og.kill_timeout_seconds, 'SIGTERM→SIGKILL 升级超时', 1, 60),
+      checkIntRange(og.max_memory_mb, '单孤儿树内存熔断上限', 0),
+      checkIntRange(og.max_lifetime_minutes, '孤儿最大存活熔断', 0),
+      checkIntRange(og.max_orphan_count, '孤儿数量上限熔断', 0),
+    ]
+    for (const err of ogChecks) {
+      if (err) return err
+    }
+    if (Array.isArray(og.ignore_commands)) {
+      for (const cmd of og.ignore_commands) {
+        if (/[*?[\]/\\\s]/.test(cmd.trim())) {
+          return {
+            level: 'error',
+            message: `命令白名单项 "${cmd}" 无效：仅支持精确进程名，不支持通配符、路径分隔符或空白字符`,
+          }
+        }
+      }
+    }
+  }
+
+  // 服务空间防爆盘校验（对齐 internal/config/validate.go:validateStorageGuardSettings）
+  const sg = formState.storage_guard
+  if (sg) {
+    const sgChecks: Array<{ level: 'error'; message: string } | null> = [
+      checkIntRange(sg.disk_warn_percent, '磁盘预警水位', 50, 98),
+      checkIntRange(sg.disk_critical_percent, '磁盘紧急水位', 51, 99),
+      checkIntRange(sg.write_trigger_mb, '写增量触发阈值', 10, 102400),
+      checkIntRange(sg.min_rescan_minutes, '重扫冷却时间', 1, 1440),
+      checkIntRange(sg.default_service_quota_mb, '全局默认单服务配额', 0),
+    ]
+    for (const err of sgChecks) {
+      if (err) return err
+    }
+  }
+
   const warnPct = formState.storage_guard?.disk_warn_percent ?? 85
   const critPct = formState.storage_guard?.disk_critical_percent ?? 95
   if (critPct <= warnPct || critPct > 99) {
@@ -86,13 +201,11 @@ export function validateSettingsBeforeSave(
   return null
 }
 
-// 左侧锚点导航分段
-const sections = [
+// F-06-01：左侧锚点导航分段（严格与右侧 DOM 渲染顺序 1:1 一致，导出供组件与单测共享）
+export const SETTINGS_SECTIONS = [
   { id: 'general', label: '基本设置' },
   { id: 'log', label: '日志设置' },
   { id: 'shutdown', label: '关闭与扩展' },
-  { id: 'orphan', label: '进程治理' },
-  { id: 'storage', label: '服务空间防爆盘' },
   { id: 'upload', label: '文件上传' },
   { id: 'restart', label: '默认重启策略' },
   { id: 'envfiles', label: '环境变量文件' },
@@ -100,8 +213,10 @@ const sections = [
   { id: 'token', label: 'Token 管理' },
   { id: 'env', label: '全局环境变量' },
   { id: 'runtime', label: '运行时配置' },
+  { id: 'orphan', label: '进程治理' },
+  { id: 'storage', label: '服务空间防爆盘' },
   { id: 'about', label: '关于' },
-]
+] as const
 
 // R-009 修复：重载配置按钮，调用 POST /api/reload 触发热重载
 interface ReloadResponse {
@@ -123,11 +238,8 @@ function ReloadConfigButton() {
       } else {
         toast.success(`配置已重载（${data.services} 个服务，${data.global_extensions} 个全局扩展）`)
       }
-      // 刷新所有相关查询
-      queryClient.invalidateQueries({ queryKey: ['settings'] })
-      queryClient.invalidateQueries({ queryKey: ['services-list'] })
-      queryClient.invalidateQueries({ queryKey: ['extensions'] })
-      queryClient.invalidateQueries({ queryKey: ['supd-status'] })
+      // 刷新所有受热重载影响的核心查询缓存（G-03-01）
+      void invalidateAfterReload(queryClient)
     },
     onError: (err: unknown) => {
       toast.error(getErrorMessage(err, '配置重载失败'))
@@ -153,26 +265,57 @@ function ReloadConfigButton() {
 
 export default function SettingsPage() {
   const queryClient = useQueryClient()
+  const location = useLocation()
   const [formState, setFormState] = useState<Partial<SettingsData>>({})
+  const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({})
   const [initialized, setInitialized] = useState(false)
-  const [activeSection, setActiveSection] = useState('general')
+  const [activeSection, setActiveSection] = useState<string>(SETTINGS_SECTIONS[0].id)
+  const [inlineSaveError, setInlineSaveError] = useState<string | null>(null)
   const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({})
+  const programmaticScrollRef = useRef<{ id: string; until: number } | null>(null)
+
+  const getNumericValue = (key: string, value: number | undefined, fallback: number): string => {
+    const draft = numericDrafts[key]
+    if (draft !== undefined) {
+      return draft
+    }
+    if (value === undefined) return String(fallback)
+    if (Number.isNaN(value)) return ''
+    return String(value)
+  }
+
+  const handleNumericChange = (
+    key: string,
+    raw: string,
+    applyValue: (num: number) => void,
+  ) => {
+    setInlineSaveError(null)
+    setNumericDrafts((prev) => ({ ...prev, [key]: raw }))
+    const trimmed = raw.trim()
+    if (trimmed === '') {
+      applyValue(Number.NaN)
+      return
+    }
+    const parsed = Number(trimmed)
+    applyValue(Number.isFinite(parsed) ? parsed : Number.NaN)
+  }
 
   // E-01-003 修复：添加 isError 分支
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['settings'],
+    queryKey: QUERY_KEYS.SETTINGS,
     queryFn: () => apiGet<SettingsData>('/api/settings', undefined, true),
   })
 
   // 系统状态（用于"关于"区块）
   const { data: systemStatus } = useQuery({
-    queryKey: ['supd-status'],
+    queryKey: QUERY_KEYS.SUPD_STATUS,
     queryFn: () => apiGet<{ version: string; start_time: string; uptime_seconds: number; http_listen: string; auth_mode: string; work_dir: string }>('/api/system/status', undefined, true),
   })
 
   useEffect(() => {
     if (data && !initialized) {
       setFormState(data)
+      setNumericDrafts({})
       setInitialized(true)
     }
   }, [data, initialized])
@@ -180,6 +323,8 @@ export default function SettingsPage() {
   const saveMutation = useMutation({
     mutationFn: (settings: Partial<SettingsData>) => apiPut('/api/settings', settings, true),
     onSuccess: () => {
+      setNumericDrafts({})
+      setInlineSaveError(null)
       // REQ-2.9.10: 仅 http_listen 与 extension_dirs 改动需重启 supd，其余字段热生效
       const needsRestart = ['http_listen', 'extension_dirs'].some(
         (k) => JSON.stringify((formState as Record<string, unknown>)[k]) !== JSON.stringify((data as unknown as Record<string, unknown> | undefined)?.[k])
@@ -189,16 +334,17 @@ export default function SettingsPage() {
       } else {
         toast.success('设置已保存')
       }
-      queryClient.invalidateQueries({ queryKey: ['settings'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SETTINGS })
     },
     onError: (err: unknown) => {
       // F-06-001 修复：显示后端返回的具体错误信息
       const msg = getErrorMessage(err, '设置保存失败')
       toast.error(msg)
-      // F-06-009 修复：保存失败时回滚 formState 到最新的服务端数据
+      // F-06-009 修复：保存失败时回滚 formState 与数字草稿到最新的服务端数据
       // 否则用户再次点击保存会再次提交相同错误数据，且 UI 显示的"已修改"状态与实际不符
       if (data) {
         setFormState(data)
+        setNumericDrafts({})
       }
     },
   })
@@ -206,8 +352,25 @@ export default function SettingsPage() {
   // E-03-002 修复：保存按钮禁用状态（避免用户重复点击触发多次保存请求）
   const isSaving = saveMutation.isPending
 
-  // F-06-002 / F-06-01 / §9 #7：保存前跨字段联动校验（always_token 无 Token 时显示内联红字并滚向 #token）
-  const [inlineSaveError, setInlineSaveError] = useState<string | null>(null)
+  const scrollToSection = (id: string, behavior: ScrollBehavior = 'smooth') => {
+    const el = sectionRefs.current[id]
+    const scrollContainer = document.querySelector('main')
+    if (el && scrollContainer) {
+      const top =
+        el.getBoundingClientRect().top -
+        scrollContainer.getBoundingClientRect().top +
+        scrollContainer.scrollTop -
+        80
+      programmaticScrollRef.current = {
+        id,
+        until: Date.now() + (behavior === 'smooth' ? 600 : 150),
+      }
+      scrollContainer.scrollTo({ top: Math.max(0, top), behavior })
+      setActiveSection(id)
+    }
+  }
+
+  // F-06-002 / F-06-01 / §9 #7：保存前全量校验（always_token 无 Token 时显示内联红字并滚向 #token）
   const handleSave = () => {
     const validation = validateSettingsBeforeSave(formState, Boolean(data?.auth_token_configured))
     if (validation) {
@@ -227,34 +390,75 @@ export default function SettingsPage() {
     saveMutation.mutate(formState)
   }
 
+  // F-06-01：数据就绪挂载 DOM 后响应 /settings#orphan 等 hash 锚点滚动
+  useEffect(() => {
+    if (!initialized || !location.hash) return
+    const rawHash = location.hash.slice(1)
+    let targetId = rawHash
+    try {
+      targetId = decodeURIComponent(rawHash)
+    } catch {
+      targetId = rawHash
+    }
+    if (!SETTINGS_SECTIONS.some((s) => s.id === targetId)) return
+    const rafId = window.requestAnimationFrame(() => {
+      scrollToSection(targetId, 'auto')
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [initialized, location.hash])
+
   // 滚动监听高亮当前段 — 滚动容器是 <main>，非 window
   useEffect(() => {
+    if (!initialized) return
     const scrollContainer = document.querySelector('main')
     if (!scrollContainer) return
+    const clearProgrammaticLock = () => {
+      programmaticScrollRef.current = null
+    }
     const handler = () => {
+      const lock = programmaticScrollRef.current
+      if (lock) {
+        if (Date.now() < lock.until) {
+          setActiveSection(lock.id)
+          return
+        }
+        programmaticScrollRef.current = null
+      }
+      const canScroll = scrollContainer.scrollHeight > scrollContainer.clientHeight + 4
+      const atBottom =
+        canScroll &&
+        scrollContainer.scrollTop + scrollContainer.clientHeight >= scrollContainer.scrollHeight - 4
+      if (atBottom) {
+        const lastSection = SETTINGS_SECTIONS[SETTINGS_SECTIONS.length - 1]
+        if (lastSection) {
+          setActiveSection(lastSection.id)
+        }
+        return
+      }
       const containerTop = scrollContainer.getBoundingClientRect().top
-      for (const s of sections) {
+      let current: string = SETTINGS_SECTIONS[0].id
+      for (const s of SETTINGS_SECTIONS) {
         const el = sectionRefs.current[s.id]
         if (el) {
           const rect = el.getBoundingClientRect()
           if (rect.top - containerTop <= 120) {
-            setActiveSection(s.id)
+            current = s.id
           }
         }
       }
+      setActiveSection(current)
     }
     scrollContainer.addEventListener('scroll', handler, { passive: true })
-    return () => scrollContainer.removeEventListener('scroll', handler)
-  }, [])
-
-  const scrollToSection = (id: string) => {
-    const el = sectionRefs.current[id]
-    const scrollContainer = document.querySelector('main')
-    if (el && scrollContainer) {
-      const top = el.getBoundingClientRect().top - scrollContainer.getBoundingClientRect().top + scrollContainer.scrollTop - 80
-      scrollContainer.scrollTo({ top, behavior: 'smooth' })
+    scrollContainer.addEventListener('wheel', clearProgrammaticLock, { passive: true })
+    scrollContainer.addEventListener('pointerdown', clearProgrammaticLock, { passive: true })
+    scrollContainer.addEventListener('touchstart', clearProgrammaticLock, { passive: true })
+    return () => {
+      scrollContainer.removeEventListener('scroll', handler)
+      scrollContainer.removeEventListener('wheel', clearProgrammaticLock)
+      scrollContainer.removeEventListener('pointerdown', clearProgrammaticLock)
+      scrollContainer.removeEventListener('touchstart', clearProgrammaticLock)
     }
-  }
+  }, [initialized])
 
   if (isLoading) {
     return <SkeletonCard />
@@ -299,12 +503,22 @@ export default function SettingsPage() {
   }
 
   const updateRestartDefaults = (patch: Partial<RestartDefaults>) => {
-    setFormState({
-      ...formState,
-      defaults: {
-        ...formState.defaults,
-        restart: { ...restartDefaults, ...patch },
-      },
+    setFormState((prev) => {
+      const currentRestart = prev.defaults?.restart ?? {
+        policy: 'always',
+        backoff_ms: 1000,
+        max_backoff_ms: 30000,
+        multiplier: 2,
+        max_retries: 0,
+        reset_after_seconds: 300,
+      }
+      return {
+        ...prev,
+        defaults: {
+          ...prev.defaults,
+          restart: { ...currentRestart, ...patch },
+        },
+      }
     })
   }
 
@@ -319,7 +533,7 @@ export default function SettingsPage() {
       {/* 左侧分段锚点导航 — REQ-2.9.10: 不用 tab */}
       <nav className="sticky top-4 h-fit w-48 shrink-0">
         <ul className="space-y-1">
-          {sections.map((s) => (
+          {SETTINGS_SECTIONS.map((s) => (
             <li key={s.id}>
               <button
                 onClick={() => scrollToSection(s.id)}
@@ -344,8 +558,30 @@ export default function SettingsPage() {
           <ReloadConfigButton />
         </div>
 
+        {inlineSaveError && (
+          <div
+            role="alert"
+            className="sticky top-2 z-10 rounded-md border border-[var(--color-border-error)] bg-[var(--color-surface-primary)] shadow-sm overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-2 bg-[var(--color-surface-error)] px-3 py-2 text-xs font-medium text-[var(--color-text-error)]">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{inlineSaveError}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭错误提示"
+                onClick={() => setInlineSaveError(null)}
+                className="rounded p-0.5 text-[var(--color-text-error)] hover:bg-[var(--color-surface-hover)] shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 基础设置 */}
-        <div ref={(el) => { sectionRefs.current.general = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="general" ref={(el) => { sectionRefs.current.general = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>{t.settings.general}</CardTitle>
@@ -367,7 +603,10 @@ export default function SettingsPage() {
                 <Select
                   options={authModeOptions}
                   value={formState.auth_mode ?? 'local_skip'}
-                  onChange={(e) => setFormState({ ...formState, auth_mode: e.target.value })}
+                  onChange={(e) => {
+                    setInlineSaveError(null)
+                    setFormState((prev) => ({ ...prev, auth_mode: e.target.value }))
+                  }}
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">none=不认证，local_skip=本地网络跳过认证，always_token=始终需要 Token（保存后动态生效）</p>
               </div>
@@ -384,17 +623,12 @@ export default function SettingsPage() {
                 {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                 {t.settings.save}
               </Button>
-              {inlineSaveError && (
-                <p className="text-xs font-medium text-[var(--color-text-error)]" role="alert">
-                  {inlineSaveError}
-                </p>
-              )}
             </CardContent>
           </Card>
         </div>
 
         {/* 日志设置 */}
-        <div ref={(el) => { sectionRefs.current.log = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="log" ref={(el) => { sectionRefs.current.log = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>{t.settings.logSettings}</CardTitle>
@@ -406,7 +640,7 @@ export default function SettingsPage() {
                 <Select
                   options={logLevelOptions}
                   value={formState.log_level ?? 'info'}
-                  onChange={(e) => setFormState({ ...formState, log_level: e.target.value })}
+                  onChange={(e) => setFormState((prev) => ({ ...prev, log_level: e.target.value }))}
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">控制日志输出的详细程度：debug 最详细，error 仅错误</p>
               </div>
@@ -416,8 +650,12 @@ export default function SettingsPage() {
                   type="number"
                   min={1}
                   max={1024}
-                  value={formState.log_max_size_mb ?? 10}
-                  onChange={(e) => setFormState({ ...formState, log_max_size_mb: Number(e.target.value) })}
+                  value={getNumericValue('log_max_size_mb', formState.log_max_size_mb, 10)}
+                  onChange={(e) =>
+                    handleNumericChange('log_max_size_mb', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, log_max_size_mb: num })),
+                    )
+                  }
                   placeholder="默认: 10"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：MB。达到此大小后日志文件将轮转</p>
@@ -428,9 +666,13 @@ export default function SettingsPage() {
                   type="number"
                   min={1}
                   max={100}
-                  value={formState.log_max_files ?? 7}
-                  onChange={(e) => setFormState({ ...formState, log_max_files: Number(e.target.value) })}
-                  placeholder="默认: 7"
+                  value={getNumericValue('log_max_files', formState.log_max_files, 5)}
+                  onChange={(e) =>
+                    handleNumericChange('log_max_files', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, log_max_files: num })),
+                    )
+                  }
+                  placeholder="默认: 5"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">日志轮转后保留的文件数量，超出后最旧的文件将被删除</p>
               </div>
@@ -443,7 +685,7 @@ export default function SettingsPage() {
         </div>
 
         {/* 关机/扩展执行 */}
-        <div ref={(el) => { sectionRefs.current.shutdown = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="shutdown" ref={(el) => { sectionRefs.current.shutdown = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>{t.settings.shutdownSettings}</CardTitle>
@@ -456,8 +698,12 @@ export default function SettingsPage() {
                   type="number"
                   min={1}
                   max={300}
-                  value={formState.shutdown_grace_seconds ?? 30}
-                  onChange={(e) => setFormState({ ...formState, shutdown_grace_seconds: Number(e.target.value) })}
+                  value={getNumericValue('shutdown_grace_seconds', formState.shutdown_grace_seconds, 30)}
+                  onChange={(e) =>
+                    handleNumericChange('shutdown_grace_seconds', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, shutdown_grace_seconds: num })),
+                    )
+                  }
                   placeholder="默认: 30"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：秒。supd 关闭时等待服务停止的最大时间</p>
@@ -467,9 +713,13 @@ export default function SettingsPage() {
                 <Input
                   type="number"
                   min={1}
-                  max={1800}
-                  value={formState.extension_default_timeout_seconds ?? 600}
-                  onChange={(e) => setFormState({ ...formState, extension_default_timeout_seconds: Number(e.target.value) })}
+                  max={1799}
+                  value={getNumericValue('extension_default_timeout_seconds', formState.extension_default_timeout_seconds, 600)}
+                  onChange={(e) =>
+                    handleNumericChange('extension_default_timeout_seconds', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, extension_default_timeout_seconds: num })),
+                    )
+                  }
                   placeholder="默认: 600"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：秒。扩展执行未指定超时时的默认值</p>
@@ -480,8 +730,12 @@ export default function SettingsPage() {
                   type="number"
                   min={1}
                   max={1800}
-                  value={formState.extension_hard_limit_seconds ?? 1800}
-                  onChange={(e) => setFormState({ ...formState, extension_hard_limit_seconds: Number(e.target.value) })}
+                  value={getNumericValue('extension_hard_limit_seconds', formState.extension_hard_limit_seconds, 1800)}
+                  onChange={(e) =>
+                    handleNumericChange('extension_hard_limit_seconds', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, extension_hard_limit_seconds: num })),
+                    )
+                  }
                   placeholder="默认: 1800"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：秒。扩展执行的最大允许时间，不可超过此上限（30分钟）</p>
@@ -492,8 +746,12 @@ export default function SettingsPage() {
                   type="number"
                   min={60}
                   max={2592000}
-                  value={formState.run_history_retention_seconds ?? 604800}
-                  onChange={(e) => setFormState({ ...formState, run_history_retention_seconds: Number(e.target.value) })}
+                  value={getNumericValue('run_history_retention_seconds', formState.run_history_retention_seconds, 604800)}
+                  onChange={(e) =>
+                    handleNumericChange('run_history_retention_seconds', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, run_history_retention_seconds: num })),
+                    )
+                  }
                   placeholder="默认: 604800"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：秒。扩展运行历史记录的保留时长（604800秒 = 7天）</p>
@@ -504,8 +762,12 @@ export default function SettingsPage() {
                   type="number"
                   min={1}
                   max={200}
-                  value={formState.file_history_versions ?? 50}
-                  onChange={(e) => setFormState({ ...formState, file_history_versions: Number(e.target.value) })}
+                  value={getNumericValue('file_history_versions', formState.file_history_versions, 50)}
+                  onChange={(e) =>
+                    handleNumericChange('file_history_versions', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, file_history_versions: num })),
+                    )
+                  }
                   placeholder="默认: 50"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">文件编辑历史保留的版本数量，超出后最旧版本将被删除</p>
@@ -519,7 +781,7 @@ export default function SettingsPage() {
         </div>
 
         {/* 文件上传 */}
-        <div ref={(el) => { sectionRefs.current.upload = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="upload" ref={(el) => { sectionRefs.current.upload = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>文件上传</CardTitle>
@@ -532,8 +794,12 @@ export default function SettingsPage() {
                   type="number"
                   min={1}
                   max={1024}
-                  value={formState.max_upload_size_mb ?? 100}
-                  onChange={(e) => setFormState({ ...formState, max_upload_size_mb: Number(e.target.value) })}
+                  value={getNumericValue('max_upload_size_mb', formState.max_upload_size_mb, 100)}
+                  onChange={(e) =>
+                    handleNumericChange('max_upload_size_mb', e.target.value, (num) =>
+                      setFormState((prev) => ({ ...prev, max_upload_size_mb: num })),
+                    )
+                  }
                   placeholder="默认: 100"
                 />
                 <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：MB。通过 Web 界面上传文件的大小上限</p>
@@ -547,7 +813,7 @@ export default function SettingsPage() {
         </div>
 
         {/* 默认重启策略 — REQ-2.3.1 defaults.restart */}
-        <div ref={(el) => { sectionRefs.current.restart = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="restart" ref={(el) => { sectionRefs.current.restart = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>默认重启策略</CardTitle>
@@ -568,10 +834,14 @@ export default function SettingsPage() {
                   <label className="text-sm font-medium text-[var(--color-text-primary)]">退避初始时间</label>
                   <Input
                     type="number"
-                    min={0}
+                    min={1}
                     max={60000}
-                    value={restartDefaults.backoff_ms}
-                    onChange={(e) => updateRestartDefaults({ backoff_ms: Number(e.target.value) })}
+                    value={getNumericValue('restart.backoff_ms', restartDefaults.backoff_ms, 1000)}
+                    onChange={(e) =>
+                      handleNumericChange('restart.backoff_ms', e.target.value, (num) =>
+                        updateRestartDefaults({ backoff_ms: num }),
+                      )
+                    }
                     placeholder="默认: 1000"
                   />
                   <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：毫秒。首次重试等待时间</p>
@@ -580,10 +850,14 @@ export default function SettingsPage() {
                   <label className="text-sm font-medium text-[var(--color-text-primary)]">退避最大时间</label>
                   <Input
                     type="number"
-                    min={100}
+                    min={1}
                     max={300000}
-                    value={restartDefaults.max_backoff_ms}
-                    onChange={(e) => updateRestartDefaults({ max_backoff_ms: Number(e.target.value) })}
+                    value={getNumericValue('restart.max_backoff_ms', restartDefaults.max_backoff_ms, 30000)}
+                    onChange={(e) =>
+                      handleNumericChange('restart.max_backoff_ms', e.target.value, (num) =>
+                        updateRestartDefaults({ max_backoff_ms: num }),
+                      )
+                    }
                     placeholder="默认: 30000"
                   />
                   <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：毫秒。重试等待的上限</p>
@@ -594,9 +868,13 @@ export default function SettingsPage() {
                     type="number"
                     min={1}
                     max={10}
-                    step={0.1}
-                    value={restartDefaults.multiplier}
-                    onChange={(e) => updateRestartDefaults({ multiplier: Number(e.target.value) })}
+                    step={1}
+                    value={getNumericValue('restart.multiplier', restartDefaults.multiplier, 2)}
+                    onChange={(e) =>
+                      handleNumericChange('restart.multiplier', e.target.value, (num) =>
+                        updateRestartDefaults({ multiplier: num }),
+                      )
+                    }
                     placeholder="默认: 2"
                   />
                   <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">每次重试等待时间的增长倍数</p>
@@ -607,8 +885,12 @@ export default function SettingsPage() {
                     type="number"
                     min={0}
                     max={100}
-                    value={restartDefaults.max_retries}
-                    onChange={(e) => updateRestartDefaults({ max_retries: Number(e.target.value) })}
+                    value={getNumericValue('restart.max_retries', restartDefaults.max_retries, 0)}
+                    onChange={(e) =>
+                      handleNumericChange('restart.max_retries', e.target.value, (num) =>
+                        updateRestartDefaults({ max_retries: num }),
+                      )
+                    }
                     placeholder="默认: 0"
                   />
                   <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">0 表示无限重试</p>
@@ -619,8 +901,12 @@ export default function SettingsPage() {
                     type="number"
                     min={0}
                     max={86400}
-                    value={restartDefaults.reset_after_seconds}
-                    onChange={(e) => updateRestartDefaults({ reset_after_seconds: Number(e.target.value) })}
+                    value={getNumericValue('restart.reset_after_seconds', restartDefaults.reset_after_seconds, 300)}
+                    onChange={(e) =>
+                      handleNumericChange('restart.reset_after_seconds', e.target.value, (num) =>
+                        updateRestartDefaults({ reset_after_seconds: num }),
+                      )
+                    }
                     placeholder="默认: 300"
                   />
                   <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">单位：秒。运行多久后重置重试计数</p>
@@ -635,7 +921,7 @@ export default function SettingsPage() {
         </div>
 
         {/* env_files 全局环境变量加载顺序 */}
-        <div ref={(el) => { sectionRefs.current.envfiles = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="envfiles" ref={(el) => { sectionRefs.current.envfiles = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>全局环境变量文件</CardTitle>
@@ -683,7 +969,7 @@ export default function SettingsPage() {
         </div>
 
         {/* extension_dirs 全局扩展目录 */}
-        <div ref={(el) => { sectionRefs.current.extdirs = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="extdirs" ref={(el) => { sectionRefs.current.extdirs = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>扩展目录</CardTitle>
@@ -732,12 +1018,12 @@ export default function SettingsPage() {
         </div>
 
         {/* Token 管理 */}
-        <div ref={(el) => { sectionRefs.current.token = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="token" ref={(el) => { sectionRefs.current.token = el }} style={{ scrollMarginTop: '80px' }}>
           <TokenManager tokenConfigured={data?.auth_token_configured} authMode={data?.auth_mode} />
         </div>
 
         {/* 全局环境变量 */}
-        <div ref={(el) => { sectionRefs.current.env = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="env" ref={(el) => { sectionRefs.current.env = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <div className="flex items-center justify-between">
@@ -755,7 +1041,7 @@ export default function SettingsPage() {
         </div>
 
         {/* 运行时配置 */}
-        <div ref={(el) => { sectionRefs.current.runtime = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="runtime" ref={(el) => { sectionRefs.current.runtime = el }} style={{ scrollMarginTop: '80px' }}>
           <RuntimeSettings />
         </div>
 
@@ -810,12 +1096,14 @@ export default function SettingsPage() {
                     type="number"
                     min={0}
                     max={3600}
-                    value={formState.orphan_guard?.scan_interval_seconds ?? 0}
+                    value={getNumericValue('orphan.scan_interval_seconds', formState.orphan_guard?.scan_interval_seconds, 0)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), scan_interval_seconds: Number(e.target.value) || 0 },
-                      }))
+                      handleNumericChange('orphan.scan_interval_seconds', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), scan_interval_seconds: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -825,12 +1113,14 @@ export default function SettingsPage() {
                     type="number"
                     min={5}
                     max={3600}
-                    value={formState.orphan_guard?.grace_period_seconds ?? 30}
+                    value={getNumericValue('orphan.grace_period_seconds', formState.orphan_guard?.grace_period_seconds, 30)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), grace_period_seconds: Number(e.target.value) || 30 },
-                      }))
+                      handleNumericChange('orphan.grace_period_seconds', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), grace_period_seconds: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -839,12 +1129,14 @@ export default function SettingsPage() {
                   <Input
                     type="number"
                     min={0}
-                    value={formState.orphan_guard?.max_memory_mb ?? 0}
+                    value={getNumericValue('orphan.max_memory_mb', formState.orphan_guard?.max_memory_mb, 0)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_memory_mb: Number(e.target.value) || 0 },
-                      }))
+                      handleNumericChange('orphan.max_memory_mb', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_memory_mb: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -853,12 +1145,14 @@ export default function SettingsPage() {
                   <Input
                     type="number"
                     min={0}
-                    value={formState.orphan_guard?.max_lifetime_minutes ?? 0}
+                    value={getNumericValue('orphan.max_lifetime_minutes', formState.orphan_guard?.max_lifetime_minutes, 0)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_lifetime_minutes: Number(e.target.value) || 0 },
-                      }))
+                      handleNumericChange('orphan.max_lifetime_minutes', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_lifetime_minutes: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -866,14 +1160,17 @@ export default function SettingsPage() {
                   <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">二次确认延迟（秒，过滤短命子进程）</label>
                   <Input
                     type="number"
-                    min={0}
-                    max={300}
-                    value={formState.orphan_guard?.confirm_seconds ?? 5}
+                    min={1}
+                    max={30}
+                    placeholder="默认: 3"
+                    value={getNumericValue('orphan.confirm_seconds', formState.orphan_guard?.confirm_seconds, 3)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), confirm_seconds: Number(e.target.value) || 0 },
-                      }))
+                      handleNumericChange('orphan.confirm_seconds', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), confirm_seconds: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -882,13 +1179,15 @@ export default function SettingsPage() {
                   <Input
                     type="number"
                     min={1}
-                    max={300}
-                    value={formState.orphan_guard?.kill_timeout_seconds ?? 5}
+                    max={60}
+                    value={getNumericValue('orphan.kill_timeout_seconds', formState.orphan_guard?.kill_timeout_seconds, 5)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), kill_timeout_seconds: Number(e.target.value) || 5 },
-                      }))
+                      handleNumericChange('orphan.kill_timeout_seconds', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), kill_timeout_seconds: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -897,12 +1196,14 @@ export default function SettingsPage() {
                   <Input
                     type="number"
                     min={0}
-                    value={formState.orphan_guard?.max_orphan_count ?? 0}
+                    value={getNumericValue('orphan.max_orphan_count', formState.orphan_guard?.max_orphan_count, 0)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_orphan_count: Number(e.target.value) || 0 },
-                      }))
+                      handleNumericChange('orphan.max_orphan_count', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          orphan_guard: { ...(prev.orphan_guard ?? ({} as OrphanGuardConfig)), max_orphan_count: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -939,11 +1240,12 @@ export default function SettingsPage() {
 
               <div>
                 <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">
-                  命令白名单（逗号分隔，支持通配符，如 dbus-daemon, gpg-agent）
+                  命令白名单（逗号分隔，精确进程名，不支持通配符，如 dbus-daemon, gpg-agent）
                 </label>
                 <Input
                   value={(formState.orphan_guard?.ignore_commands ?? []).join(', ')}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setInlineSaveError(null)
                     setFormState((prev) => ({
                       ...prev,
                       orphan_guard: {
@@ -954,7 +1256,7 @@ export default function SettingsPage() {
                           .filter(Boolean),
                       },
                     }))
-                  }
+                  }}
                   placeholder="dbus-daemon, gpg-agent"
                 />
               </div>
@@ -1002,24 +1304,28 @@ export default function SettingsPage() {
                       type="number"
                       min={50}
                       max={98}
-                      value={formState.storage_guard?.disk_warn_percent ?? 85}
+                      value={getNumericValue('storage.disk_warn_percent', formState.storage_guard?.disk_warn_percent, 85)}
                       onChange={(e) =>
-                        setFormState((prev) => ({
-                          ...prev,
-                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), disk_warn_percent: Number(e.target.value) || 85 },
-                        }))
+                        handleNumericChange('storage.disk_warn_percent', e.target.value, (num) =>
+                          setFormState((prev) => ({
+                            ...prev,
+                            storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), disk_warn_percent: num },
+                          })),
+                        )
                       }
                     />
                     <Input
                       type="number"
                       min={51}
                       max={99}
-                      value={formState.storage_guard?.disk_critical_percent ?? 95}
+                      value={getNumericValue('storage.disk_critical_percent', formState.storage_guard?.disk_critical_percent, 95)}
                       onChange={(e) =>
-                        setFormState((prev) => ({
-                          ...prev,
-                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), disk_critical_percent: Number(e.target.value) || 95 },
-                        }))
+                        handleNumericChange('storage.disk_critical_percent', e.target.value, (num) =>
+                          setFormState((prev) => ({
+                            ...prev,
+                            storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), disk_critical_percent: num },
+                          })),
+                        )
                       }
                     />
                   </div>
@@ -1031,23 +1337,28 @@ export default function SettingsPage() {
                       type="number"
                       min={10}
                       max={102400}
-                      value={formState.storage_guard?.write_trigger_mb ?? 100}
+                      value={getNumericValue('storage.write_trigger_mb', formState.storage_guard?.write_trigger_mb, 100)}
                       onChange={(e) =>
-                        setFormState((prev) => ({
-                          ...prev,
-                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), write_trigger_mb: Number(e.target.value) || 100 },
-                        }))
+                        handleNumericChange('storage.write_trigger_mb', e.target.value, (num) =>
+                          setFormState((prev) => ({
+                            ...prev,
+                            storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), write_trigger_mb: num },
+                          })),
+                        )
                       }
                     />
                     <Input
                       type="number"
                       min={1}
-                      value={formState.storage_guard?.min_rescan_minutes ?? 15}
+                      max={1440}
+                      value={getNumericValue('storage.min_rescan_minutes', formState.storage_guard?.min_rescan_minutes, 15)}
                       onChange={(e) =>
-                        setFormState((prev) => ({
-                          ...prev,
-                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), min_rescan_minutes: Number(e.target.value) || 15 },
-                        }))
+                        handleNumericChange('storage.min_rescan_minutes', e.target.value, (num) =>
+                          setFormState((prev) => ({
+                            ...prev,
+                            storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), min_rescan_minutes: num },
+                          })),
+                        )
                       }
                     />
                   </div>
@@ -1057,12 +1368,14 @@ export default function SettingsPage() {
                   <Input
                     type="number"
                     min={0}
-                    value={formState.storage_guard?.default_service_quota_mb ?? 0}
+                    value={getNumericValue('storage.default_service_quota_mb', formState.storage_guard?.default_service_quota_mb, 0)}
                     onChange={(e) =>
-                      setFormState((prev) => ({
-                        ...prev,
-                        storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), default_service_quota_mb: Number(e.target.value) || 0 },
-                      }))
+                      handleNumericChange('storage.default_service_quota_mb', e.target.value, (num) =>
+                        setFormState((prev) => ({
+                          ...prev,
+                          storage_guard: { ...(prev.storage_guard ?? ({} as StorageGuardConfig)), default_service_quota_mb: num },
+                        })),
+                      )
                     }
                   />
                 </div>
@@ -1078,7 +1391,7 @@ export default function SettingsPage() {
         </div>
 
         {/* 关于 — REQ-2.9.10 */}
-        <div ref={(el) => { sectionRefs.current.about = el }} style={{ scrollMarginTop: '80px' }}>
+        <div id="about" ref={(el) => { sectionRefs.current.about = el }} style={{ scrollMarginTop: '80px' }}>
           <Card>
             <CardHeader>
               <CardTitle>关于</CardTitle>
@@ -1168,9 +1481,11 @@ function RuntimeSettings() {
   const [uploadAlias, setUploadAlias] = useState('')
   const [uploadFile, setUploadFile] = useState<File | null>(null)
   const uploadFileInputRef = useRef<HTMLInputElement>(null)
+  // E-09-04: 删除上传运行时二次确认弹窗（替代原生 window.confirm）
+  const [pendingDeleteRuntime, setPendingDeleteRuntime] = useState<string | null>(null)
 
   const { data: runtimesData, isLoading, isError: runtimesError, refetch: refetchRuntimes } = useQuery({
-    queryKey: ['settings-runtimes'],
+    queryKey: QUERY_KEYS.SETTINGS_RUNTIMES,
     queryFn: () => apiGet<RuntimesResponse>('/api/runtimes', undefined, true),
   })
 
@@ -1180,8 +1495,8 @@ function RuntimeSettings() {
     mutationFn: (updated: Record<string, string>) => apiPut('/api/settings/runtimes', updated, true),
     onSuccess: () => {
       toast.success('运行时配置已保存')
-      queryClient.invalidateQueries({ queryKey: ['settings-runtimes'] })
-      queryClient.invalidateQueries({ queryKey: ['runtimes'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SETTINGS_RUNTIMES })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.RUNTIMES })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '保存运行时配置失败')) },
   })
@@ -1197,8 +1512,8 @@ function RuntimeSettings() {
       setUploadAlias('')
       setUploadFile(null)
       if (uploadFileInputRef.current) uploadFileInputRef.current.value = ''
-      queryClient.invalidateQueries({ queryKey: ['settings-runtimes'] })
-      queryClient.invalidateQueries({ queryKey: ['runtimes'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SETTINGS_RUNTIMES })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.RUNTIMES })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '上传运行时失败')) },
   })
@@ -1207,9 +1522,10 @@ function RuntimeSettings() {
   const deleteRuntimeMutation = useMutation({
     mutationFn: (alias: string) => apiDelete(`/api/runtimes/${encodeURIComponent(alias)}`, true),
     onSuccess: () => {
+      setPendingDeleteRuntime(null)
       toast.success('运行时已删除')
-      queryClient.invalidateQueries({ queryKey: ['settings-runtimes'] })
-      queryClient.invalidateQueries({ queryKey: ['runtimes'] })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.SETTINGS_RUNTIMES })
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.RUNTIMES })
     },
     onError: (err: unknown) => { toast.error(getErrorMessage(err, '删除运行时失败')) },
   })
@@ -1256,6 +1572,7 @@ function RuntimeSettings() {
   }
 
   return (
+    <>
     <Card>
       <CardHeader>
         <CardTitle>{t.settings.runtime}</CardTitle>
@@ -1293,15 +1610,15 @@ function RuntimeSettings() {
                   <Button
                     variant="danger"
                     size="sm"
-                    onClick={() => {
-                      if (window.confirm(`确认删除运行时文件 "${rt.alias}"？此操作不可撤销。`)) {
-                        deleteRuntimeMutation.mutate(rt.alias)
-                      }
-                    }}
+                    onClick={() => setPendingDeleteRuntime(rt.alias)}
                     disabled={deleteRuntimeMutation.isPending}
                     title="删除运行时文件"
                   >
-                    {deleteRuntimeMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                    {deleteRuntimeMutation.isPending && deleteRuntimeMutation.variables === rt.alias ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
                   </Button>
                 )}
               </div>
@@ -1375,5 +1692,45 @@ function RuntimeSettings() {
         </div>
       </CardContent>
     </Card>
+    <Dialog
+      open={!!pendingDeleteRuntime}
+      onOpenChange={(open) => {
+        if (!open && !deleteRuntimeMutation.isPending) setPendingDeleteRuntime(null)
+      }}
+    >
+      <DialogContent showClose={!deleteRuntimeMutation.isPending}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
+            确认删除运行时文件
+          </DialogTitle>
+          <DialogDescription>
+            确认删除运行时文件 &ldquo;{pendingDeleteRuntime}&rdquo;？此操作不可撤销。
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            variant="default"
+            size="sm"
+            onClick={() => setPendingDeleteRuntime(null)}
+            disabled={deleteRuntimeMutation.isPending}
+          >
+            {t.common.cancel}
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={deleteRuntimeMutation.isPending}
+            onClick={() => {
+              if (pendingDeleteRuntime) deleteRuntimeMutation.mutate(pendingDeleteRuntime)
+            }}
+          >
+            {deleteRuntimeMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+            确认删除
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   )
 }

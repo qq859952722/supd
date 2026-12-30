@@ -32,7 +32,7 @@ var importCmd = &cobra.Command{
 func init() {
 	importCmd.Flags().BoolVar(&importYes, "yes", false, "自动确认导入，不提示")
 	importCmd.Flags().BoolVar(&importExtension, "extension", false, "作为扩展归档导入（未指定时自动嗅探 meta.yaml/service.yaml）")
-	importCmd.Flags().StringVar(&importService, "service", "", "导入服务级扩展时的目标服务名（仅扩展导入有效）")
+	importCmd.Flags().StringVarP(&importService, "service", "s", "", "导入服务级扩展时的目标服务名（仅扩展导入有效）")
 }
 
 // detectArchiveIsExtension 嗅探 .tar.gz 归档是扩展包（含 meta.yaml 且无 service.yaml）还是服务包。
@@ -63,17 +63,26 @@ func detectArchiveIsExtension(path string) bool {
 // runImport 执行 import 命令
 // REQ-F-039: supd import <path> [--yes] [--extension] [--service <svc>]
 func runImport(cmd *cobra.Command, args []string) error {
+	// P-02-02：本地文件存在性与非目录检查前置于连通性检查
+	path := args[0]
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("文件 %s 不存在", path)
+		}
+		return fmt.Errorf("无法访问文件 %s: %w", path, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("路径 %s 是目录而非归档文件", path)
+	}
+
 	client := getAPIClient()
 	if err := client.CheckSupdRunning(); err != nil {
 		return err
 	}
 
-	path := args[0]
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return fmt.Errorf("文件 %s 不存在", path)
-	}
-
-	isExt := importExtension || importService != "" || detectArchiveIsExtension(path)
+	svc := strings.TrimSpace(importService)
+	isExt := importExtension || svc != "" || detectArchiveIsExtension(path)
 	if isExt {
 		return runImportExtension(cmd, client, path)
 	}
@@ -81,26 +90,36 @@ func runImport(cmd *cobra.Command, args []string) error {
 }
 
 func runImportExtension(cmd *cobra.Command, client *APIClient, path string) error {
+	svc := strings.TrimSpace(importService)
 	var preview struct {
 		Name        string `json:"name"`
 		ExistsLocal bool   `json:"exists_local"`
 		ArchiveVer  string `json:"archive_version"`
 		LocalVer    string `json:"local_version"`
+		Service     string `json:"service"`
 	}
-	if err := client.PostMultipartFile("/api/extensions/import", "file", path, nil, &preview); err != nil {
+	var previewFields map[string]string
+	if svc != "" {
+		previewFields = map[string]string{"service": svc}
+	}
+	if err := client.PostMultipartFile("/api/extensions/import", "file", path, previewFields, &preview); err != nil {
 		return fmt.Errorf("扩展导入预览失败: %w", err)
 	}
 	if preview.Name == "" {
 		return fmt.Errorf("归档中未找到有效的扩展名称")
 	}
 	// F-07-03 修复：无论是否指定 --yes 均输出版本对比信息，--yes 仅跳过交互确认
-	if importService != "" {
-		infof("即将导入服务级扩展: %s (目标服务: %s)", preview.Name, importService)
+	if svc != "" {
+		infof("即将导入服务级扩展: %s (目标服务: %s)", preview.Name, svc)
 	} else {
 		infof("即将导入扩展: %s", preview.Name)
 	}
 	if preview.ExistsLocal {
-		infof("注意: 本地已存在同名扩展（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", preview.LocalVer, preview.ArchiveVer)
+		if svc != "" {
+			infof("注意: 本地服务 %s 已存在同名扩展（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", svc, preview.LocalVer, preview.ArchiveVer)
+		} else {
+			infof("注意: 本地已存在同名扩展（本地版本: %s -> 归档版本: %s），确认后将备份并覆盖", preview.LocalVer, preview.ArchiveVer)
+		}
 	}
 	if !importYes {
 		if !confirmImportPrompt(cmd) {
@@ -109,8 +128,8 @@ func runImportExtension(cmd *cobra.Command, client *APIClient, path string) erro
 		}
 	}
 	fields := map[string]string{"name": preview.Name}
-	if importService != "" {
-		fields["service"] = importService
+	if svc != "" {
+		fields["service"] = svc
 	}
 	var result map[string]any
 	if err := client.PostMultipartFile("/api/extensions/import/confirm", "file", path, fields, &result); err != nil {

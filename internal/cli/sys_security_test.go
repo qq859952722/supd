@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/supdorg/supd/internal/config"
@@ -258,4 +259,22 @@ func TestRunSysImport_RealTarArchive_H0601(t *testing.T) {
 			t.Fatalf("expected failed import dir to be cleaned up, lstat err=%v", err)
 		}
 	})
+}
+
+// TestRunSysImportAndClone_RejectNameOver64Chars_K0501 验证 K-05-01：
+// 离线 CLI supd sys import / clone 统一拒绝超过 64 字符的虚拟系统名。
+func TestRunSysImportAndClone_RejectNameOver64Chars_K0501(t *testing.T) {
+	longName := "a" + strings.Repeat("b", 64) // 65 chars
+	if err := runSysImport(nil, []string{longName, "/nonexistent.tar"}); err == nil || !strings.Contains(err.Error(), "64") {
+		t.Fatalf("runSysImport(65 chars) err = %v, want 64-char limit error", err)
+	}
+	if err := runSysClone(nil, []string{"src", longName}); err == nil || !strings.Contains(err.Error(), "64") {
+		t.Fatalf("runSysClone(dst 65 chars) err = %v, want 64-char limit error", err)
+	}
+	if err := runSysClone(nil, []string{longName, "dst"}); err == nil || !strings.Contains(err.Error(), "64") {
+		t.Fatalf("runSysClone(src 65 chars) err = %v, want 64-char limit error", err)
+	}
+	if err := runSysShell(nil, []string{longName}); err == nil || !strings.Contains(err.Error(), "64") {
+		t.Fatalf("runSysShell(65 chars) err = %v, want 64-char limit error", err)
+	}
 }

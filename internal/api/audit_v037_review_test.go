@@ -618,3 +618,67 @@ func TestCloneSystem_Permissions0755AndConflict409(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeYAMLAST_RejectsUnsafeExistingYAML_H0101(t *testing.T) {
+	// 构造深度 120 层的恶意既有 YAML（超过 DefaultSafeYAMLOptions.MaxDepth=100）
+	// 头部注入 # KEEP-IF-MERGED 注释：若误用裸 yaml.Unmarshal 走合并分支会保留该注释；
+	// 经 SafeParseNode 拒绝后回退干净重建则不保留该注释。
+	var deepBuf strings.Builder
+	deepBuf.WriteString("# KEEP-IF-MERGED\nname: demo\nsettings:\n  log_level: warn\n")
+	for i := 0; i < 120; i++ {
+		deepBuf.WriteString(strings.Repeat("  ", i) + "deep_evil:\n")
+	}
+	deepBuf.WriteString(strings.Repeat("  ", 120) + "leaf: boom\n")
+	deepYAML := []byte(deepBuf.String())
+
+	// 构造 YAML bomb（指数别名展开）
+	bombYAML := []byte(`# KEEP-IF-MERGED
+name: demo
+settings:
+  log_level: warn
+a: &a ["x", "x", "x", "x", "x", "x", "x", "x", "x", "x"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
+`)
+
+	req := CreateServiceRequest{
+		Name:    "demo",
+		Command: config.CommandArgs{"/bin/true"},
+	}
+	rawFields := map[string]json.RawMessage{
+		"name":    json.RawMessage(`"demo"`),
+		"command": json.RawMessage(`["/bin/true"]`),
+	}
+	cfg := &config.Config{Settings: config.Settings{LogLevel: "info"}}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+		bad  string
+	}{
+		{"deep_nested_120", deepYAML, "deep_evil"},
+		{"yaml_bomb", bombYAML, "&f"},
+	} {
+		t.Run("service_"+tc.name, func(t *testing.T) {
+			out, err := mergeServiceYAMLAST(tc.data, req, rawFields)
+			if err != nil {
+				t.Fatalf("mergeServiceYAMLAST failed: %v", err)
+			}
+			if strings.Contains(string(out), tc.bad) || strings.Contains(string(out), "KEEP-IF-MERGED") {
+				t.Fatalf("mergeServiceYAMLAST accepted unsafe existing YAML (%s) instead of falling back to clean rebuild", tc.name)
+			}
+		})
+		t.Run("config_"+tc.name, func(t *testing.T) {
+			out, err := mergeConfigYAMLAST(tc.data, cfg)
+			if err != nil {
+				t.Fatalf("mergeConfigYAMLAST failed: %v", err)
+			}
+			if strings.Contains(string(out), tc.bad) || strings.Contains(string(out), "KEEP-IF-MERGED") {
+				t.Fatalf("mergeConfigYAMLAST accepted unsafe existing YAML (%s) instead of falling back to clean rebuild", tc.name)
+			}
+		})
+	}
+}

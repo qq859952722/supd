@@ -1053,3 +1053,207 @@ func TestStore_ExpectedBusinessErrorsDoNotTripStoreUnavailable(t *testing.T) {
 		}
 	})
 }
+
+func TestStore_TryAppendToOperationTopic_LateDropDoesNotBumpSeqOrClearStoreError(t *testing.T) {
+	createExec := func(t *testing.T, s *Store, execID string) string {
+		t.Helper()
+		topicID, err := s.CreateExecution(testCtx(), CreateExecutionInput{
+			ExecutionID:    execID,
+			OperationID:    "op-test",
+			OperationLabel: "op-test",
+			CreatedAt:      nowMillis(),
+		})
+		if err != nil {
+			t.Fatalf("CreateExecution(%s) failed: %v", execID, err)
+		}
+		return topicID
+	}
+	waitBarrier := func(t *testing.T, s *Store) {
+		t.Helper()
+		if _, err := s.MarkReadToLast(testCtx(), "barrier-missing-topic"); !errors.Is(err, ErrTopicNotFound) {
+			t.Fatalf("barrier MarkReadToLast err = %v, want ErrTopicNotFound", err)
+		}
+	}
+
+	t.Run("closed_topic_does_not_bump_seq_or_wake_waiter", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		topicID := createExec(t, s, "exec-closed-late")
+		if err := s.CloseTopic(testCtx(), topicID, nowMillis()); err != nil {
+			t.Fatalf("CloseTopic failed: %v", err)
+		}
+
+		seqBefore := s.GlobalSeq()
+		waitCtx, cancelWait := context.WithTimeout(testCtx(), 150*time.Millisecond)
+		defer cancelWait()
+		waitCh := s.WaitForGlobalChange(waitCtx, seqBefore)
+
+		lateCh := make(chan struct{}, 1)
+		ok := s.TryAppendToOperationTopic("exec-closed-late", NotificationInput{
+			Level:      "info",
+			Content:    "late msg",
+			SourceType: SrcTypeSystem,
+		}, func() {
+			lateCh <- struct{}{}
+		})
+		if !ok {
+			t.Fatal("TryAppendToOperationTopic returned false")
+		}
+		select {
+		case <-lateCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("onLate callback was not invoked")
+		}
+		// 单 writer 屏障，确保 writer.execute 完整结束（含 post-run seq/error 更新）
+		waitBarrier(t, s)
+
+		if got := s.GlobalSeq(); got != seqBefore {
+			t.Fatalf("GlobalSeq = %d, want unchanged %d after late drop on closed topic", got, seqBefore)
+		}
+		select {
+		case <-waitCh:
+			if waitCtx.Err() == nil {
+				t.Fatal("WaitForGlobalChange woke up despite late notification being dropped")
+			}
+		case <-time.After(40 * time.Millisecond):
+		}
+	})
+
+	t.Run("missing_topic_does_not_bump_seq_or_trip_store_unavailable", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		seqBefore := s.GlobalSeq()
+		const n = consecutiveFailThreshold + 5
+		lateCh := make(chan struct{}, n)
+		for i := 0; i < n; i++ {
+			if ok := s.TryAppendToOperationTopic("nonexistent-exec", NotificationInput{
+				Level:      "info",
+				Content:    "late missing",
+				SourceType: SrcTypeSystem,
+			}, func() {
+				lateCh <- struct{}{}
+			}); !ok {
+				t.Fatalf("iter %d: TryAppendToOperationTopic returned false", i)
+			}
+		}
+		for i := 0; i < n; i++ {
+			select {
+			case <-lateCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("only received %d/%d onLate callbacks", i, n)
+			}
+		}
+		waitBarrier(t, s)
+
+		if got := s.GlobalSeq(); got != seqBefore {
+			t.Fatalf("GlobalSeq = %d, want unchanged %d", got, seqBefore)
+		}
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil after nonexistent topic late drops", se)
+		}
+	})
+
+	t.Run("late_drop_does_not_clear_real_store_unavailable", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		openTopicID := createExec(t, s, "exec-open-err")
+		closedTopicID := createExec(t, s, "exec-closed-err")
+		if err := s.CloseTopic(testCtx(), closedTopicID, nowMillis()); err != nil {
+			t.Fatalf("CloseTopic failed: %v", err)
+		}
+
+		for i := 0; i < consecutiveFailThreshold; i++ {
+			err := s.AppendNotification(testCtx(), NotificationInput{
+				TopicID:    openTopicID,
+				Level:      "invalid-level",
+				Content:    "bad",
+				SourceType: SrcTypeSystem,
+			})
+			if err == nil {
+				t.Fatalf("iter %d: expected SQLite CHECK error", i)
+			}
+		}
+		if se := s.StoreError(); se == nil || se.Code != "store_unavailable" {
+			t.Fatalf("StoreError = %+v, want store_unavailable", se)
+		}
+
+		lateCh := make(chan struct{}, 1)
+		if ok := s.TryAppendToOperationTopic("exec-closed-err", NotificationInput{
+			Level:      "info",
+			Content:    "late while degraded",
+			SourceType: SrcTypeSystem,
+		}, func() {
+			lateCh <- struct{}{}
+		}); !ok {
+			t.Fatal("TryAppendToOperationTopic returned false")
+		}
+		select {
+		case <-lateCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("onLate not called")
+		}
+		waitBarrier(t, s)
+
+		if se := s.StoreError(); se == nil || se.Code != "store_unavailable" {
+			t.Fatalf("StoreError = %+v, want store_unavailable preserved after late drop", se)
+		}
+	})
+
+	t.Run("open_topic_normal_write_bumps_seq_wakes_waiter_and_clears_store_error", func(t *testing.T) {
+		s := mustOpen(t, t.TempDir())
+		defer s.Close(5 * time.Second)
+
+		openTopicID := createExec(t, s, "exec-open-ok")
+		for i := 0; i < consecutiveFailThreshold; i++ {
+			if err := s.AppendNotification(testCtx(), NotificationInput{
+				TopicID:    openTopicID,
+				Level:      "invalid-level",
+				Content:    "bad",
+				SourceType: SrcTypeSystem,
+			}); err == nil {
+				t.Fatalf("iter %d: expected SQLite CHECK error", i)
+			}
+		}
+		if se := s.StoreError(); se == nil || se.Code != "store_unavailable" {
+			t.Fatalf("StoreError = %+v, want store_unavailable", se)
+		}
+
+		seqBefore := s.GlobalSeq()
+		waitCtx, cancelWait := context.WithTimeout(testCtx(), 2*time.Second)
+		defer cancelWait()
+		waitCh := s.WaitForGlobalChange(waitCtx, seqBefore)
+
+		lateCalled := false
+		if ok := s.TryAppendToOperationTopic("exec-open-ok", NotificationInput{
+			Level:      "info",
+			Content:    "normal recovery write",
+			SourceType: SrcTypeSystem,
+		}, func() {
+			lateCalled = true
+		}); !ok {
+			t.Fatal("TryAppendToOperationTopic returned false")
+		}
+
+		select {
+		case <-waitCh:
+			if waitCtx.Err() != nil {
+				t.Fatalf("WaitForGlobalChange timed out: %v", waitCtx.Err())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WaitForGlobalChange did not wake up on normal write")
+		}
+		if lateCalled {
+			t.Fatal("onLate must not be called for open topic")
+		}
+		if got := s.GlobalSeq(); got != seqBefore+1 {
+			t.Fatalf("GlobalSeq = %d, want %d", got, seqBefore+1)
+		}
+		// recordSuccess 必须发生在 signalChange 之前，唤醒当下即可见恢复态
+		if se := s.StoreError(); se != nil {
+			t.Fatalf("StoreError = %+v, want nil immediately upon wakeup after normal write", se)
+		}
+	})
+}

@@ -30,6 +30,13 @@ const maxRuntimeHeaderRead = 4096
 // wasmMagic WebAssembly 二进制文件 magic（\0asm）。
 var wasmMagic = []byte{0x00, 0x61, 0x73, 0x6d}
 
+// looksLikeSharedObjectName 判断文件名是否符合共享库命名习惯（*.so / *.so.*）。
+// 仅应用于 ELF 分支，避免误伤名为 *.so 的合法 shebang 脚本（A-12-1 / A-12-02）。
+func looksLikeSharedObjectName(name string) bool {
+	base := filepath.Base(name)
+	return strings.HasSuffix(base, ".so") || strings.Contains(base, ".so.")
+}
+
 // ClassifyRuntimeFile 判定 path 是否为可直接启动的运行时候选。
 //
 // 规则（按顺序）：
@@ -64,11 +71,10 @@ func ClassifyRuntimeFile(path string) error {
 	head := header[:n]
 
 	if bytes.HasPrefix(head, []byte("\x7fELF")) {
-		// A-12-1 修复：仅对 ELF 文件应用共享库命名排除（避免误伤名为 *.so 的合法 shebang 脚本，
+		// A-12-1 / A-12-02：仅对 ELF 文件应用共享库命名排除（避免误伤名为 *.so 的合法 shebang 脚本，
 		// 同时拦截带 PT_INTERP 与 +x 位的 libc.so.6）。
-		base := filepath.Base(path)
-		if strings.HasSuffix(base, ".so") || strings.Contains(base, ".so.") {
-			return fmt.Errorf("runtime file %q looks like a shared library", base)
+		if looksLikeSharedObjectName(path) {
+			return fmt.Errorf("runtime file %q looks like a shared library", filepath.Base(path))
 		}
 		// ELF 判定需完整文件作 ReaderAt。
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -85,16 +91,25 @@ func ClassifyRuntimeFile(path string) error {
 	return errors.New("not an executable file or script")
 }
 
+// ClassifyRuntimeUpload 判定指定文件名的上传内容是否为可直接启动的运行时内容（A-12-02）。
+// 在 ELF 分支对称执行共享库命名排除（*.so / *.so.*），shebang 脚本分支不做 .so 命名拦截。
+func ClassifyRuntimeUpload(name string, data []byte) error {
+	return classifyRuntimeContent(name, data)
+}
+
 // ClassifyRuntimeBytes 判定上传内容是否为可直接启动的运行时内容。
 // 与 ClassifyRuntimeFile 不同，数据已在内存中，无需检查执行位（调用方
-// 负责设置文件权限）。供运行时上传接口复用严格格式分类。
+// 负责设置文件权限）。保留无名重载以兼容既有调用。
 func ClassifyRuntimeBytes(data []byte) error {
-	return classifyRuntimeContent(data)
+	return classifyRuntimeContent("", data)
 }
 
 // classifyRuntimeContent 判定上传字节是否为可直接启动的运行时内容。
-func classifyRuntimeContent(data []byte) error {
+func classifyRuntimeContent(name string, data []byte) error {
 	if bytes.HasPrefix(data, []byte("\x7fELF")) {
+		if name != "" && looksLikeSharedObjectName(name) {
+			return fmt.Errorf("runtime file %q looks like a shared library", filepath.Base(name))
+		}
 		return classifyELFReader(bytes.NewReader(data))
 	}
 	if isShebang(data) {

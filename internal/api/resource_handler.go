@@ -163,7 +163,8 @@ func (s *Server) handleServiceResources(w http.ResponseWriter, r *http.Request) 
 	var treePIDs []int
 	if s.snapEngine != nil {
 		snap := s.snapEngine.Snapshot(false)
-		env := guard.DetectRuntimeEnv()
+		var env guard.RuntimeEnvInfo
+		guard.PopulateMemoryStats(&env)
 		totalMemMB := env.HostMemTotalMB
 		if env.ContainerMemLimitMB > 0 {
 			totalMemMB = env.ContainerMemLimitMB

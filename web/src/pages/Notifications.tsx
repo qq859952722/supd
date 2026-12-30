@@ -17,6 +17,9 @@ import {
 } from '@/lib/api-client'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from '@/components/ui/Dialog'
 import { Select } from '@/components/ui/Select'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { toast } from '@/components/ui/Toast'
@@ -185,7 +188,10 @@ export default function NotificationsPage() {
 
   // 删除单个（二次确认）
   const [confirmDelete, setConfirmDelete] = useState<TopicItem | null>(null)
+  const [deletingTopic, setDeletingTopic] = useState(false)
   const handleDelete = async (item: TopicItem) => {
+    if (deletingTopic) return
+    setDeletingTopic(true)
     try {
       await deleteTopic(item.id)
       if (selectedId === item.id) {
@@ -195,13 +201,18 @@ export default function NotificationsPage() {
       invalidateAll()
     } catch (err) {
       toast.error(getErrorMessage(err, t.notifications.delete))
+    } finally {
+      setDeletingTopic(false)
+      setConfirmDelete(null)
     }
-    setConfirmDelete(null)
   }
 
   // 清空全部（二次确认）
   const [confirmClear, setConfirmClear] = useState(false)
+  const [clearingAll, setClearingAll] = useState(false)
   const handleClearAll = async () => {
+    if (clearingAll) return
+    setClearingAll(true)
     try {
       await clearAllTopics()
       setSelectedId(null)
@@ -209,8 +220,10 @@ export default function NotificationsPage() {
       invalidateAll()
     } catch (err) {
       toast.error(getErrorMessage(err, t.notifications.clearAll))
+    } finally {
+      setClearingAll(false)
+      setConfirmClear(false)
     }
-    setConfirmClear(false)
   }
 
   return (
@@ -444,50 +457,65 @@ export default function NotificationsPage() {
         )}
       </div>
 
-      {/* 删除确认（内联浮动 Dialog） */}
-      {confirmDelete && (
-        <div className="fixed left-1/2 top-16 z-50 w-96 -translate-x-1/2 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-primary)] shadow-xl">
-          <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-3 py-2">
-            <div className="flex items-center gap-2">
+      {/* 删除确认 */}
+      <Dialog
+        open={!!confirmDelete}
+        onOpenChange={(open) => {
+          if (!open && !deletingTopic) setConfirmDelete(null)
+        }}
+      >
+        <DialogContent showClose={!deletingTopic}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
-              <span className="text-sm font-medium text-[var(--color-text-primary)]">{t.notifications.confirmDelete}</span>
-            </div>
-          </div>
-          <div className="p-3">
-            <p className="text-xs text-[var(--color-text-secondary)]">{confirmDelete.source_name}</p>
-            <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">{t.notifications.confirmDeleteDesc}</p>
-          </div>
-          <div className="flex justify-end gap-2 border-t border-[var(--color-border-primary)] px-3 py-2">
-            <Button variant="default" size="sm" onClick={() => setConfirmDelete(null)}>{t.common.cancel}</Button>
-            <Button variant="danger" size="sm" onClick={() => handleDelete(confirmDelete)} disabled={isFetching}>
-              <Trash2 className="h-3 w-3" />
+              {t.notifications.confirmDelete}
+            </DialogTitle>
+            <DialogDescription>{confirmDelete?.source_name}</DialogDescription>
+          </DialogHeader>
+          <p className="text-xs text-[var(--color-text-tertiary)]">{t.notifications.confirmDeleteDesc}</p>
+          <DialogFooter>
+            <Button variant="default" size="sm" onClick={() => setConfirmDelete(null)} disabled={deletingTopic}>
+              {t.common.cancel}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deletingTopic}
+              onClick={() => { if (confirmDelete) void handleDelete(confirmDelete) }}
+            >
+              {deletingTopic ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
               {t.notifications.delete}
             </Button>
-          </div>
-        </div>
-      )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 清空确认 */}
-      {confirmClear && (
-        <div className="fixed left-1/2 top-16 z-50 w-96 -translate-x-1/2 rounded-lg border border-[var(--color-border-error)] bg-[var(--color-surface-primary)] shadow-xl">
-          <div className="flex items-center justify-between border-b border-[var(--color-border-primary)] px-3 py-2">
-            <div className="flex items-center gap-2">
+      <Dialog
+        open={confirmClear}
+        onOpenChange={(open) => {
+          if (!open && !clearingAll) setConfirmClear(false)
+        }}
+      >
+        <DialogContent showClose={!clearingAll}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--color-text-error)]" />
-              <span className="text-sm font-medium text-[var(--color-text-primary)]">{t.notifications.confirmClearAll}</span>
-            </div>
-          </div>
-          <div className="p-3">
-            <p className="text-xs text-[var(--color-text-tertiary)]">{t.notifications.confirmDeleteDesc}</p>
-          </div>
-          <div className="flex justify-end gap-2 border-t border-[var(--color-border-primary)] px-3 py-2">
-            <Button variant="default" size="sm" onClick={() => setConfirmClear(false)}>{t.common.cancel}</Button>
-            <Button variant="danger" size="sm" onClick={handleClearAll}>
-              <Eraser className="h-3 w-3" />
+              {t.notifications.confirmClearAll}
+            </DialogTitle>
+            <DialogDescription>{t.notifications.confirmDeleteDesc}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="default" size="sm" onClick={() => setConfirmClear(false)} disabled={clearingAll}>
+              {t.common.cancel}
+            </Button>
+            <Button variant="danger" size="sm" disabled={clearingAll} onClick={() => void handleClearAll()}>
+              {clearingAll ? <Loader2 className="h-3 w-3 animate-spin" /> : <Eraser className="h-3 w-3" />}
               {t.notifications.clearAll}
             </Button>
-          </div>
-        </div>
-      )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

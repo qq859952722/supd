@@ -3,6 +3,7 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiLongPoll } from '@/lib/api-client'
+import { QUERY_KEYS } from '@/lib/query-keys'
 import { Badge } from '@/components/ui/Badge'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table'
 import { Button } from '@/components/ui/Button'
@@ -319,13 +320,13 @@ export default function CronTasksPage() {
   // 获取定时任务条目
   // E-01-001 修复：添加 isError 处理，请求失败时显示错误提示而非静默忽略
   const { data: cronData, isLoading, isError } = useQuery({
-    queryKey: ['cron-extensions'],
+    queryKey: QUERY_KEYS.CRON_EXTENSIONS,
     queryFn: () => apiGet<CronEntry[] | null>('/api/cron'),
   })
 
   // 获取扩展列表（用于补充 last_run_at / last_status）
   const { data: extData } = useQuery({
-    queryKey: ['extensions-for-cron'],
+    queryKey: QUERY_KEYS.EXTENSIONS_FOR_CRON,
     queryFn: () => apiGet<ExtSummary[] | null>('/api/extensions'),
   })
 
@@ -794,12 +795,13 @@ export default function CronTasksPage() {
 
 // 运行日志查看对话框
 function CronRunLogDialog({ runId, onClose }: { runId: string; onClose: () => void }) {
-  const { data: logsData, isLoading } = useQuery({
+  const { data: logsData, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['cron-run-logs', runId],
     queryFn: async () => {
       const resp = await apiGet<{ lines: string[]; next_pos: number; has_more: boolean }>(
         `/api/extensions/runs/${encodeURIComponent(runId)}/logs`,
         { since_pos: 0 },
+        true,
       )
       return resp
     },
@@ -837,6 +839,11 @@ function CronRunLogDialog({ runId, onClose }: { runId: string; onClose: () => vo
             <div className="flex items-center justify-center py-8 text-sm text-[var(--color-text-tertiary)]">
               <Loader2 className="h-4 w-4 animate-spin mr-2" />
               {t.common.loading}
+            </div>
+          ) : isError ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-8 text-sm text-[var(--color-text-error)]">
+              <span>加载运行日志失败</span>
+              <Button size="sm" variant="default" disabled={isFetching} onClick={() => refetch()}>重试</Button>
             </div>
           ) : lines.length > 0 ? (
             <pre className="whitespace-pre-wrap break-all text-xs font-mono text-[var(--color-text-secondary)] leading-relaxed">
