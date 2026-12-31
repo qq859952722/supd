@@ -142,10 +142,20 @@ SUPD_LOG_DIR=/tmp/supd-logs ./supd --workdir test_workdir run  # 服务启动（
 | 12-30 | **v0.4.2 发版：Stage 1～Stage 5（`Batch Y1.1`～`Y5.2`）全量收口与 PATCH 发布** | 更新 `README.md`、`version-upgrade-guide.md`、`session-notes.md` 至 `v0.4.2`；保留忽略目录 `tmp/audit/` 不入库；提交 `main` 并打 annotated tag `v0.4.2`，重跑 `make all` 注入干净版本 `v0.4.2` 后推送 GitHub（触发 Release CI） | [notes/2026-12-30.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-30.md) |
 | 12-30 | **v0.4.3 发版：Monaco 本地化打包 + 仪表盘 `vv` 双前缀修复** | `MonacoEditor.tsx` 显式引入本地 `monaco-editor` 与 `editor`/`json`/`yaml` Worker 并调用 `loader.config({ monaco })`，彻底移除公网 `cdn.jsdelivr.net` 依赖；修复 `SystemResources.tsx` 运行时间卡片 `vv` 双前缀；补齐 2 个单测文件的 `MonacoEditor` mock；前端 39/39 全绿、`make all` 嵌入并推送 `v0.4.3` | [notes/2026-12-30.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-30.md) |
 | 12-30 | **v0.4.4 发版：修复 `monaco-yaml` 与 `monaco-editor@0.55.1` Worker 兼容性** | 浏览器复验发现 `monaco-editor@0.55.1` 的 `editor.createWebWorker` 不再识别 `monaco-yaml@5.5.1` 传入的 `label`/`moduleId`/`createData`；在 `MonacoEditor.tsx` 桥接转交本地 `yaml.worker`，浏览器实测零 CDN、0 控制台错误、`yaml.worker` 200 OK；发布 `v0.4.4` 并推送 GitHub | [notes/2026-12-30.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-30.md) |
+| 12-31 | **v0.4.4 审计三轮深度复核 + 通用治理规范/反模式库/审计方案 v4.2 升级（0 业务源码改动）** | 完成 `tmp/audit/审计报告_v0.4.4_复核修订版.md` 三轮一手源码复核与机械对账（原报 59 项精确对账 43 保留+16 剔除，加 12 新发现合计 55 项：🟠16/🟡37/🔵2，纠偏 6 处修复陷阱并锁定 4 主题 6 批次方案）；将提炼的通用方法论按职责合入 `AGENTS.md`（§4.3 减法收敛 + §4.5 #10～#12）、`docs/devlog/anti-patterns.md`（新增实测可检出母题 M6/M7）及 `tmp/audit_plan.md`（升 v4.2：横切矩阵双扫/邻域反查/修法对抗预演/机械集合守恒/D-01 106 修正）；刻意不向 `core-mechanisms.md` 或规格书写入未落地设计 | [notes/2026-12-31.md](file:///mnt/inas/dev/supd/docs/devlog/notes/2026-12-31.md) |
 
 ---
 
-## 七、最近会话重点（2026-12-30：Batch Y5.2 CI 交付、规格同步与仓库卫生 / Stage 5 最终收尾）
+## 七、最近会话重点（2026-12-31：v0.4.4 审计三轮深度复核 + 通用治理规范/反模式库/审计方案 v4.2 升级）
+
+- **审计复核终版定稿（`tmp/audit/审计报告_v0.4.4_复核修订版.md`）**：完成原报 59 项全量一手源码与功能矩阵复核，机械校验 100% 集合守恒（43 保留 + 12 独立新发现 = 55 项，16 剔除/归档）；纠偏 6 处高危修复陷阱（`B-04-02` 3s 跳过 `SIGKILL`、`K-03-2` 无锁 Data Race、`A-03-02` 作用域误判、`B-05-01` 指针主键、`A-13-1`、`A-08-01`/`D-04-1` 夹具）；`C-04-1` 核实规格 §2.14.6 已有明文并转型为 PID 文件锁竞态；锁定 4 主题 Sink 收敛 + 档位 2 共 6 批次路线图。
+- **治理文档按职能分层沉淀（0 业务源码改动）**：
+  - `AGENTS.md`：仅写入模块无关通用原则（§4.3 减法收敛边界、§4.5 #9 补写入口/并行度下界/顽固对象测试、新增 §4.5 #10 Context 域隔离与嵌套超时收尾余量、#11 在途态守恒与对称锁/快照不可变、#12 多入口横切矩阵对齐与配对清理守恒）。
+  - `docs/devlog/anti-patterns.md`：新增 M6（语言零值/浅拷贝与边界解析负向陷阱）与 M7（Context 域错配/嵌套超时倒置/在途态提前摘除），全部附本仓实测通过的 `grep -rnE` 检出命令。
+  - `tmp/audit_plan.md`（v4.2）：新增 Phase 1 横切矩阵对齐核查、Phase 2 剔除前邻域反查/合并独立性/规格先搜与调用可达性/修法对抗预演五问、Phase 4 机械集合守恒校验、嗅探库 D 组（30 类）及 D-01 104→106 修正。
+- **知识库防污染**：未将尚未实施的具体功能设计写入 `docs/devlog/notes/core-mechanisms.md` 或 `docs/需求规格说明_v1.7.md`，避免知识库与当前代码状态失真。
+
+### 更早会话重点（2026-12-30：Batch Y5.2 CI 交付、规格同步与仓库卫生 / Stage 5 最终收尾）
 
 - **方案评估与全仓同模式排查**：核实 `Batch_Y5.2_整改方案.md` 6 项均准确且遵守 0 业务代码改动约束；同模式排查额外发现 `README.md` 还有 3 处（L35-51 方式一 `init`/`run` 与 L308-323 Docker 部署）残留旧 `--user 0:0` 必选表述并同步收口；同时核验其余 3 份 workflow（`ci.yml`/`coverage.yml`/`rootfs-release.yml`）、`build-wolfi-rootfs.sh` 与 Skill `03_modification_matrix.md` 均无漂移或矛盾。
 - **`R-03-01` + `R-03-02` + `R-EX-01`（`.github/workflows/release.yml`、`build-push.yml`、`README.md`）**：统一 `release.yml` Release Notes 与 `README.md` 全部 4 处容器示例为默认 `root` 运行（附 `--user supd` 降权说明），`README.md:73` 升至 `Node.js 24+ + pnpm`；两份发布 workflow 顶层补 `permissions: { contents: read }` 并引入统一 `ALPINE_VERSION: "3.21"` / `ALPINE_CACHE_TAG: "alpine321"` 联动缓存键与编译容器，不改动 `tjs-cache` 资产命名。
